@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AdminClient } from '@flagship/admin-client';
-import { run, type Io } from '@flagship/cli';
+import { ALIASES, COMMANDS, run, type Io } from '@flagship/cli';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { testApp, type TestApp } from '../test/app.js';
 import { PASSWORD } from '../test/session.js';
@@ -21,6 +21,26 @@ interface Ran {
   json: () => any;
 }
 
+/** Commands that have succeeded against the server, and those that have with --json. */
+const succeeded = new Set<string>();
+const succeededJson = new Set<string>();
+
+/** The command an argv selects: the longest command path its leading words spell. */
+function commandOf(argv: readonly string[]): string | undefined {
+  const words: string[] = [];
+  for (const a of argv) {
+    if (a.startsWith('-')) break;
+    words.push(words.length === 0 ? (ALIASES[a] ?? a) : a);
+  }
+  let best: readonly string[] | undefined;
+  for (const c of COMMANDS) {
+    if (c.path.every((p, i) => words[i] === p) && c.path.length > (best?.length ?? 0)) {
+      best = c.path;
+    }
+  }
+  return best?.join(' ');
+}
+
 /** Runs the CLI in-process against the real server, with its own config file. */
 async function cli(argv: string[], opts: { stdin?: string; env?: Record<string, string> } = {}) {
   const out: string[] = [];
@@ -33,6 +53,11 @@ async function cli(argv: string[], opts: { stdin?: string; env?: Record<string, 
     cwd: dir,
   };
   const status = await run(argv, io);
+  const command = commandOf(argv);
+  if (command !== undefined && status === 0) {
+    succeeded.add(command);
+    if (argv.includes('--json')) succeededJson.add(command);
+  }
   const r: Ran = {
     status,
     stdout: out.join('\n'),
@@ -423,6 +448,45 @@ describe('the flagship CLI against the server', () => {
     expect((await ok(['export', '--json'])).json().flags).toHaveLength(2);
   });
 
+  it('pulls a flag into a file, plans and applies an edit, and then has nothing to do', async () => {
+    const pulled = await ok([
+      'pull',
+      '--flag',
+      'banner',
+      '--environments',
+      'development',
+      '--source',
+      'acme/shop/flags.yaml',
+      '--out',
+      'flags.yaml',
+      '--json',
+    ]);
+    expect(pulled.json()).toMatchObject({ project: 'shop', flags: ['banner'], file: 'flags.yaml' });
+    expect((await ok(['plan', '--json'])).json().summary).toMatchObject({ unchanged: 1 });
+
+    const text = readFileSync(join(dir, 'flags.yaml'), 'utf8');
+    expect(text).toContain('    name: Banner\n');
+    writeFileSync(
+      join(dir, 'flags.yaml'),
+      text.replace('    name: Banner\n', '    name: Banner from code\n'),
+    );
+    const planned = await ok(['plan']);
+    expect(planned.stdout).toContain('~ update flag banner');
+    expect(planned.stdout).toContain('~ name: "Banner" -> "Banner from code"');
+    const applied = await ok(['apply', '--json']);
+    expect(applied.json().applied.map((a: { step: string }) => a.step)).toEqual([
+      'metadata',
+      'record',
+    ]);
+    expect((await ok(['flag', 'get', 'banner', '--json'])).json()).toMatchObject({
+      name: 'Banner from code',
+      managedBy: { source: 'acme/shop/flags.yaml' },
+    });
+    const idle = await ok(['apply', '--json']);
+    expect(idle.json().applied).toEqual([]);
+    expect((await ok(['apply'])).stdout).toBe('Nothing to apply.');
+  });
+
   it('scans a repository with a scoped token and shows the references', async () => {
     const minted = (await root.createApiToken({
       body: {
@@ -542,6 +606,102 @@ describe('the flagship CLI against the server', () => {
     await ok(['profile', 'remove', 'ci']);
   });
 
+  it('answers in JSON from every command', async () => {
+    const j = async (argv: string[]) => (await ok([...argv, '--json'])).json();
+
+    expect(await j(['profile', 'list'])).toMatchObject({
+      current: 'default',
+      profiles: [{ name: 'default' }, { name: 'ed' }],
+    });
+    expect(await j(['profile', 'show', 'ed'])).toMatchObject({ name: 'ed', project: 'shop' });
+    expect(
+      await j(['profile', 'set', '--profile', 'scratch', '--server', server, '-p', 'shop']),
+    ).toMatchObject({ name: 'scratch', server, project: 'shop' });
+    expect(await j(['profile', 'use', 'scratch'])).toEqual({ current: 'scratch' });
+    expect(await j(['profile', 'use', 'default'])).toEqual({ current: 'default' });
+    expect(await j(['profile', 'remove', 'scratch'])).toEqual({
+      removed: 'scratch',
+      current: 'default',
+    });
+
+    expect(await j(['flag', 'create', 'json-demo'])).toMatchObject({ key: 'json-demo' });
+    expect(await j(['flag', 'update', 'json-demo', '--name', 'JSON demo'])).toMatchObject({
+      name: 'JSON demo',
+      version: 2,
+    });
+    const on = await j(['flag', 'on', 'json-demo']);
+    expect(on.environments.development.enabled).toBe(true);
+    const off = await j(['flag', 'off', 'json-demo']);
+    expect(off.environments.development.enabled).toBe(false);
+    const file = write('json-demo.json', {
+      ...off.environments.development,
+      enabled: true,
+      fallthrough: { variant: 'on' },
+    });
+    const targeted = await j(['flag', 'target', 'json-demo', '--file', file]);
+    expect(targeted.environments.development).toMatchObject({
+      enabled: true,
+      fallthrough: { variant: 'on' },
+    });
+    expect(await j(['flag', 'archive', 'json-demo'])).toMatchObject({ archived: true });
+    expect(await j(['flag', 'restore', 'json-demo'])).toMatchObject({ archived: false });
+
+    expect(await j(['segment', 'create', 'json-seg', '--include', 'u1'])).toMatchObject({
+      key: 'json-seg',
+      included: ['u1'],
+    });
+    expect(await j(['segment', 'get', 'json-seg'])).toMatchObject({ key: 'json-seg', version: 1 });
+    expect(await j(['segment', 'delete', 'json-seg'])).toEqual({
+      deleted: 'json-seg',
+      environment: 'development',
+      version: 1,
+    });
+
+    await root.setRequiredApprovals({
+      path: { project: 'shop', environment: 'production' },
+      body: { requiredApprovals: 1 },
+    });
+    const proposed = await j([
+      'cr',
+      'propose',
+      'segment',
+      'json-cr',
+      '-e',
+      'production',
+      '--profile',
+      'ed',
+      '--title',
+      'A segment for the JSON test',
+    ]);
+    const id = proposed.id as string;
+    const listed = await j(['cr', 'list', '--status', 'open']);
+    expect(listed.changeRequests.map((c: { id: string }) => c.id)).toContain(id);
+    expect(await j(['cr', 'comment', id, '--comment', 'Reading it'])).toMatchObject({ id });
+    expect(await j(['cr', 'request-changes', id, '--comment', 'Not yet'])).toMatchObject({
+      approvals: { changesRequestedBy: ['Admin'] },
+    });
+    expect(await j(['cr', 'approve', id])).toMatchObject({ canApply: true });
+    expect(await j(['cr', 'close', id, '--reason', 'Done testing'])).toMatchObject({
+      status: 'closed',
+    });
+    await root.setRequiredApprovals({
+      path: { project: 'shop', environment: 'production' },
+      body: { requiredApprovals: 0 },
+    });
+
+    expect(
+      await j(['scan', 'repo', '--repository', 'acme/json', '--branch', 'main']),
+    ).toMatchObject({ uploaded: true });
+    const refs = await j(['refs', 'list']);
+    expect(refs.branches).toMatchObject([{ repository: 'acme/json', branch: 'main' }]);
+    expect(await j(['refs', 'delete', '--repository', 'acme/json', '--branch', 'main'])).toEqual({
+      deleted: { repository: 'acme/json', branch: 'main' },
+    });
+    expect((await j(['refs', 'list'])).branches).toEqual([]);
+
+    expect(await j(['codegen', '--out', 'gen/json.ts'])).toMatchObject({ file: 'gen/json.ts' });
+  });
+
   it('logs out, ending the session on the server', async () => {
     const before = JSON.parse(readFileSync(configFile, 'utf8')).profiles.ed.session;
     const out = await ok(['logout', '--profile', 'ed', '--json']);
@@ -559,5 +719,11 @@ describe('the flagship CLI against the server', () => {
     expect(r.stderr).toContain('run: chmod 600');
     chmodSync(configFile, 0o600);
     await ok(['whoami']);
+  });
+
+  it('ran every command against the server, each with --json at least once', () => {
+    const all = COMMANDS.map((c) => c.path.join(' '));
+    expect(all.filter((c) => !succeeded.has(c))).toEqual([]);
+    expect(all.filter((c) => !succeededJson.has(c))).toEqual([]);
   });
 });
