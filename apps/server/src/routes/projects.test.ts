@@ -109,6 +109,7 @@ describe('API keys', () => {
       project: 'default',
       environment: 'production',
       keyKind: 'server',
+      protected: false,
     });
     const used = await admin.request('GET', url);
     expect(used.json().keys[0].lastUsedAt).not.toBeNull();

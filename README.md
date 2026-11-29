@@ -170,6 +170,31 @@ $ pnpm --filter @flagship/admin dev   # UI on :5173, proxying to a server on :80
 | `@flagship/admin-client`     | tooling     | the admin API over `fetch`, one typed method per operation, generated from `GET /api/openapi.json`; errors are `AdminApiError` with the server's code                |
 | `@flagship/cli`              | terminals   | the `flagship` command: profiles, flags, segments, change requests, `eval` with a trace, `export`, flags as code; `--json` everywhere                                |
 
+### Local overrides and offline files
+
+Both SDKs can serve values set on your machine, and can run with no server at all.
+
+```ts
+// Node: override a few flags while developing against a shared development environment.
+const flags = new FlagshipClient({
+  sdkKey: process.env.FLAGSHIP_SDK_KEY,
+  baseUrl: 'https://flags.example.com',
+  overrides: { 'new-checkout': true },
+  overridesFile: 'flags.local.yaml', // JSON or YAML, re-read when it changes; wins over `overrides`
+});
+
+// Node: evaluate a saved ruleset in tests or CI, with no key and no network.
+const offline = new FlagshipClient({ offlineFile: 'test/ruleset.json' });
+
+// Browser: fixed values for tests and stories, or overrides from a debugging panel.
+const web = createClient({ context, offline: { 'new-checkout': true } });
+web.setOverrides({ 'homepage-hero': 'video' });
+```
+
+- Overridden flags are served for every context with reason `OVERRIDE`. They send no exposures, so experiment results stay clean, and they keep the usual type checks.
+- **Overrides are refused for protected environments.** Every SDK answer says whether the key's environment needs approvals (`x-flagship-environment-protected`, and `protected` in `/sdk/v1/evaluate` and `/sdk/v1/environment`). Overrides apply only while it says `false`: a production key, or a server too old to say, evaluates the rules as usual, and the SDK reports `OverrideRefusedError` (Node) or calls `warn` (browser); `overridesActive` says which. The SDK checks again on every poll, reconnect and refetch, so protecting an environment turns overrides off within one round trip.
+- An offline file is the JSON that `GET /sdk/v1/ruleset` or `GET /api/projects/:p/environments/:e/ruleset` returns. Offline mode takes no key, so a saved ruleset can't be tied to a live environment. A `checksum` in the file is verified. A bad edit keeps the last good ruleset and emits `LocalFileError` or `ChecksumError`. Offline clients send no events, and `track()` returns `false`.
+
 ## Command line
 
 `@flagship/cli` installs a `flagship` command (Node 22.12 or later) over the admin API. Every
@@ -357,6 +382,7 @@ Scopes: `flags`, `segments`, `change-requests` and `experiments` each `:read` an
 | `GET /api/projects/:p/webhooks/:id/deliveries?status=&event=&cursor=`       | the delivery log, newest first, keyset-paged (admin)                                                       |
 | `GET /api/projects/:p/webhooks/:id/deliveries/:d`                           | one delivery with its payload and every attempt (admin)                                                    |
 | `POST .../deliveries/:d/replay, POST .../webhooks/:id/replay`               | send one finished delivery again, or every one in a window not yet replayed (admin)                        |
+| `GET /sdk/v1/environment`                                                   | project, environment, key kind and whether the environment is `protected` (server and client keys)         |
 | `GET /sdk/v1/ruleset`                                                       | snapshot with ETag and `checksum` (server keys)                                                            |
 | `GET /sdk/v1/stream`                                                        | SSE: `put`, then `patch` per change, each with `checksum`                                                  |
 | `POST /sdk/v1/evaluate`                                                     | values for a context (client keys see client-side flags only)                                              |

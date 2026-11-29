@@ -81,6 +81,7 @@ describe('POST /sdk/v1/evaluate', () => {
     const flags = { 'web-banner': { value: false, variant: 'off', reason: 'DEFAULT' } };
     expect(body).toEqual({
       version: expect.any(Number),
+      protected: false,
       flags,
       checksum: evaluationChecksum(flags),
     });

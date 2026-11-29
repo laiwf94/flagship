@@ -14,6 +14,7 @@ export type ErrorCode = string;
 export interface Detail<T> {
   value: T;
   variant?: string;
+  /** What the server said, OVERRIDE for a local override, or OFFLINE for an offline value. */
   reason: string;
   errorCode?: ErrorCode;
 }
@@ -26,10 +27,29 @@ interface Evaluated {
 }
 
 export interface BrowserClientOptions {
-  /** A client key (fsc_...). It is public by design: it can only read evaluated values. */
-  clientKey: string;
-  baseUrl: string;
+  /** A client key (fsc_...). It is public by design: it can only read evaluated values. Left out with `offline`. */
+  clientKey?: string;
+  /** Left out with `offline`. */
+  baseUrl?: string;
   context: Context;
+  /**
+   * Serve these values and never touch the network: for tests, stories and
+   * working offline. Takes no client key, so it can't be pointed at an
+   * environment, and sends no events. Values are the same for every context.
+   */
+  offline?: Record<string, Value>;
+  /**
+   * Values to serve for these flags whatever the server says, with reason
+   * OVERRIDE. With a client key they apply only while the server says the
+   * key's environment is not protected (needs no approvals), so a production
+   * key never serves them. Overridden flags send no exposures.
+   */
+  overrides?: Record<string, Value>;
+  /**
+   * Where to report that overrides were refused, for example console.warn.
+   * Says nothing by default; `overridesActive` tells too.
+   */
+  warn?: (message: string) => void;
   /** Refetch when flags change, over Server-Sent Events (default true). */
   streaming?: boolean;
   /** Send counts of served variants (default true). */
@@ -79,8 +99,20 @@ export class BrowserClient {
   private conversions: Conversion[] = [];
   private closed = false;
   private readonly o: Required<
-    Omit<BrowserClientOptions, 'EventSource' | 'sendBeacon' | 'context' | 'subtle'>
+    Omit<
+      BrowserClientOptions,
+      | 'EventSource'
+      | 'sendBeacon'
+      | 'context'
+      | 'subtle'
+      | 'clientKey'
+      | 'baseUrl'
+      | 'offline'
+      | 'overrides'
+    >
   > & {
+    clientKey: string;
+    baseUrl: string;
     EventSource: typeof EventSource | undefined;
     sendBeacon: ((url: string, data: Blob) => boolean) | undefined;
     subtle: SubtleCrypto | undefined;
@@ -92,16 +124,34 @@ export class BrowserClient {
   resyncs = 0;
   /** First exposures and conversions discarded because the buffer was full. */
   droppedEvents = 0;
+  private readonly offline: boolean;
+  private overrides: Record<string, Value> = {};
+  /** True offline, else what the server last said (undefined until it has answered). */
+  private overridesAllowed: boolean | undefined;
   private readonly onHide = () => {
     if (document.visibilityState === 'hidden') this.beacon();
   };
 
   constructor(options: BrowserClientOptions) {
-    if (!options.clientKey.startsWith('fsc_')) {
-      throw new TypeError(
-        'clientKey must be a client key (fsc_...); never ship a server key to a browser',
-      );
+    this.offline = options.offline !== undefined;
+    if (this.offline) {
+      if (options.clientKey !== undefined || options.baseUrl !== undefined) {
+        throw new TypeError(
+          'offline makes no requests: leave out clientKey and baseUrl, so offline values are never tied to a live environment',
+        );
+      }
+    } else {
+      if (options.clientKey?.startsWith('fsc_') !== true) {
+        throw new TypeError(
+          'clientKey must be a client key (fsc_...); never ship a server key to a browser',
+        );
+      }
+      if (options.baseUrl === undefined) {
+        throw new TypeError('baseUrl is required unless offline is set');
+      }
     }
+    if (options.overrides !== undefined)
+      this.overrides = checkValues(options.overrides, 'overrides');
     this.context = options.context;
     this.o = {
       streaming: true,
@@ -111,8 +161,10 @@ export class BrowserClient {
       maxEvents: 1000,
       retryMs: { initial: 1000, max: 30_000 },
       fetch: globalThis.fetch.bind(globalThis),
+      warn: () => undefined,
       ...options,
-      baseUrl: options.baseUrl.replace(/\/+$/, ''),
+      clientKey: options.clientKey ?? '',
+      baseUrl: (options.baseUrl ?? '').replace(/\/+$/, ''),
       EventSource: options.EventSource ?? globalThis.EventSource,
       sendBeacon:
         options.sendBeacon ??
@@ -121,6 +173,20 @@ export class BrowserClient {
           : undefined),
       subtle: options.subtle ?? (globalThis.crypto as Crypto | undefined)?.subtle,
     };
+    if (options.offline !== undefined) {
+      const values = checkValues(options.offline, 'offline');
+      for (const [k, value] of Object.entries(values)) {
+        Object.defineProperty(this.flags, k, {
+          value: { value, reason: 'OFFLINE' },
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      this.overridesAllowed = true;
+      this.loaded = true;
+      return;
+    }
     void this.refresh();
     if (this.o.streaming && this.o.EventSource !== undefined) this.listen(this.o.EventSource);
     // Conversions are sent even with sendExposures off, so the timer always runs.
@@ -147,7 +213,34 @@ export class BrowserClient {
   /** Switches to another user and loads their values. Responses for the old one are ignored. */
   async identify(context: Context): Promise<void> {
     this.context = context;
-    await this.refresh();
+    if (!this.offline) await this.refresh();
+  }
+
+  /** True when overrides are being served: offline, or the server said the environment is not protected. */
+  get overridesActive(): boolean {
+    return this.overridesAllowed === true;
+  }
+
+  /** The overrides that apply when allowed. */
+  getOverrides(): Record<string, Value> {
+    return { ...this.overrides };
+  }
+
+  /**
+   * Replaces the overrides, for example from a debugging panel, and tells
+   * listeners which flags they change. Throws a TypeError for a bad key.
+   */
+  setOverrides(overrides: Record<string, Value>): void {
+    const before = this.overrides;
+    this.overrides = checkValues(overrides, 'overrides');
+    if (this.overridesAllowed !== true) {
+      this.warnRefused();
+      return;
+    }
+    const keys = [...new Set([...Object.keys(before), ...Object.keys(this.overrides)])].filter(
+      (k) => JSON.stringify(ownValue(before, k)) !== JSON.stringify(ownValue(this.overrides, k)),
+    );
+    if (this.loaded && keys.length > 0) for (const l of this.listeners) l(keys);
   }
 
   on(listener: Listener): () => void {
@@ -161,6 +254,16 @@ export class BrowserClient {
     check: (v: Value) => boolean = () => true,
   ): Detail<T> {
     if (!this.loaded) return { value: fallback, reason: 'ERROR', errorCode: 'PROVIDER_NOT_READY' };
+    if (this.overridesAllowed === true && Object.hasOwn(this.overrides, key)) {
+      const value = this.overrides[key] as Value;
+      if (!check(value)) return { value: fallback, reason: 'ERROR', errorCode: 'TYPE_MISMATCH' };
+      const d: Detail<T> = { value: value as T, reason: 'OVERRIDE' };
+      const served = Object.hasOwn(this.flags, key) ? this.flags[key] : undefined;
+      if (served?.variant !== undefined && JSON.stringify(served.value) === JSON.stringify(value)) {
+        d.variant = served.variant;
+      }
+      return d;
+    }
     const e = Object.hasOwn(this.flags, key) ? this.flags[key] : undefined;
     if (e === undefined) return { value: fallback, reason: 'ERROR', errorCode: 'FLAG_NOT_FOUND' };
     if (e.reason === 'ERROR' || e.value === undefined) {
@@ -199,7 +302,8 @@ export class BrowserClient {
    * the buffer is full, or the client is closed.
    */
   track(event: string, value?: number): boolean {
-    if (this.closed || !EVENT_KEY.test(event) || !validContextKey(this.context.key)) return false;
+    if (this.closed || this.offline || !EVENT_KEY.test(event) || !validContextKey(this.context.key))
+      return false;
     if (value !== undefined && !(Number.isFinite(value) && Math.abs(value) <= 1e15)) return false;
     if (this.firstExposures.size + this.conversions.length >= this.o.maxEvents) {
       this.droppedEvents++;
@@ -211,11 +315,28 @@ export class BrowserClient {
     return true;
   }
 
-  /** Every flag value for the current context, for debugging panels. */
+  /** Every flag value for the current context, overrides included, for debugging panels. */
   all(): Record<string, Value> {
     const out: Record<string, Value> = {};
     for (const [k, e] of Object.entries(this.flags)) if (e.value !== undefined) out[k] = e.value;
+    if (this.overridesAllowed === true) {
+      for (const [k, v] of Object.entries(this.overrides)) {
+        Object.defineProperty(out, k, {
+          value: v,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
     return out;
+  }
+
+  private warnRefused(): void {
+    if (this.overridesAllowed !== false || Object.keys(this.overrides).length === 0) return;
+    this.o.warn(
+      'flagship: overrides are not applied because the client key belongs to a protected environment (one that needs approvals)',
+    );
   }
 
   private listen(ES: typeof EventSource): void {
@@ -248,6 +369,7 @@ export class BrowserClient {
         version: number;
         flags: Record<string, Evaluated>;
         checksum?: unknown;
+        protected?: unknown;
       };
       const actual =
         typeof body.checksum === 'string'
@@ -260,14 +382,29 @@ export class BrowserClient {
         return;
       }
       this.checksumFailures = 0;
-      const before = this.flags;
+      const before = this.all();
+      const beforeFlags = this.flags;
+      // Anything but an explicit false (an older server says nothing) counts as protected.
+      const allowed = body.protected === false;
+      const refusedNow = !allowed && this.overridesAllowed !== false;
+      this.overridesAllowed = allowed;
+      if (refusedNow) this.warnRefused();
       this.flags = body.flags;
       this.version = body.version;
       const first = !this.loaded;
       this.loaded = true;
       if (first) for (const w of this.readyWaiters.splice(0)) w();
-      const keys = [...new Set([...Object.keys(before), ...Object.keys(body.flags)])].filter(
-        (k) => JSON.stringify(before[k]) !== JSON.stringify(body.flags[k]),
+      const after = this.all();
+      const keys = [
+        ...new Set([
+          ...Object.keys(beforeFlags),
+          ...Object.keys(body.flags),
+          ...Object.keys(this.overrides),
+        ]),
+      ].filter(
+        (k) =>
+          JSON.stringify(ownValue(before, k)) !== JSON.stringify(ownValue(after, k)) ||
+          JSON.stringify(ownValue(beforeFlags, k)) !== JSON.stringify(ownValue(body.flags, k)),
       );
       if (!first && keys.length > 0) for (const l of this.listeners) l(keys);
     } catch {
@@ -350,8 +487,9 @@ export class BrowserClient {
     }
   }
 
-  /** Sends pending exposure counts, first exposures and conversions. */
+  /** Sends pending exposure counts, first exposures and conversions. Does nothing offline. */
   async flush(): Promise<void> {
+    if (this.offline) return;
     const requests = packEvents(this.take(), 200_000);
     for (let i = 0; i < requests.length; i++) {
       try {
@@ -382,7 +520,7 @@ export class BrowserClient {
    * beacon at about 64 KB, so large batches go as several.
    */
   private beacon(): void {
-    if (this.o.sendBeacon === undefined) return;
+    if (this.o.sendBeacon === undefined || this.offline) return;
     const requests = packEvents(this.take(), 60_000);
     const url = `${this.o.baseUrl}/sdk/v1/events?key=${encodeURIComponent(this.o.clientKey)}`;
     for (let i = 0; i < requests.length; i++) {
@@ -434,6 +572,45 @@ interface EventBatch {
 }
 
 const EVENT_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+/** Flag keys have the same format as event keys. */
+const FLAG_KEY = EVENT_KEY;
+
+function ownValue<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+/** Checks a map of flag keys to JSON values, copying it so later edits by the caller don't leak in. */
+function checkValues(input: unknown, source: string): Record<string, Value> {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new TypeError(`${source} must map flag keys to values`);
+  }
+  const out: Record<string, Value> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (!FLAG_KEY.test(key))
+      throw new TypeError(`${source}: ${JSON.stringify(key)} is not a valid flag key`);
+    if (!isJson(value, 0)) throw new TypeError(`${source}: the value for ${key} is not JSON`);
+    Object.defineProperty(out, key, {
+      value: JSON.parse(JSON.stringify(value)) as Value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+function isJson(v: unknown, depth: number): v is Value {
+  if (depth > 64) return false;
+  if (v === null || typeof v === 'string' || typeof v === 'boolean') return true;
+  if (typeof v === 'number') return Number.isFinite(v);
+  if (Array.isArray(v)) return v.every((x) => isJson(x, depth + 1));
+  if (typeof v === 'object') {
+    const proto = Object.getPrototypeOf(v) as unknown;
+    if (proto !== Object.prototype && proto !== null) return false;
+    return Object.values(v).every((x) => isJson(x, depth + 1));
+  }
+  return false;
+}
 const SEEN_LIMIT = 1000;
 
 /** The server takes context keys of 1 to 1,024 characters. */

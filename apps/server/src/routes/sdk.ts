@@ -80,12 +80,24 @@ function lastEventId(request: FastifyRequest): number | undefined {
 }
 
 /**
+ * Tells an SDK whether its environment needs approvals for changes. SDKs
+ * apply local overrides only when this says false, so a production key never
+ * serves a value someone set on their machine. It is sent on every answer, so
+ * an SDK notices on its next poll or reconnect when an environment becomes
+ * protected.
+ */
+export const PROTECTED_HEADER = 'x-flagship-environment-protected';
+
+/**
  * SDK routes are called from other origins (browser apps using a client
  * key), never with cookies, so CORS is open and credentials are off.
  */
 function cors(reply: FastifyReply): void {
   void reply.header('access-control-allow-origin', '*');
-  void reply.header('access-control-expose-headers', 'etag, retry-after, x-request-id');
+  void reply.header(
+    'access-control-expose-headers',
+    `etag, retry-after, x-request-id, ${PROTECTED_HEADER}`,
+  );
 }
 
 export function sdkRoutes(ctx: Context, deps: SdkDeps) {
@@ -109,6 +121,7 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
       'x-accel-buffering': 'no',
       'x-request-id': request.id,
       'access-control-allow-origin': '*',
+      [PROTECTED_HEADER]: String(id.environmentProtected),
     });
     // Ask EventSource to wait a little before reconnecting after a drop.
     res.write('retry: 2000\n\n');
@@ -151,13 +164,21 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
     // Lets an SDK (or a person with curl) confirm which environment a key belongs to.
     sdk.get('/environment', async (request) => {
       const id = await authenticateSdk(ctx.keys, request, ['server', 'client']);
-      return { project: id.projectKey, environment: id.environmentKey, keyKind: id.kind };
+      return {
+        project: id.projectKey,
+        environment: id.environmentKey,
+        keyKind: id.kind,
+        protected: id.environmentProtected,
+      };
     });
 
     sdk.get('/ruleset', async (request, reply) => {
       const id = await authenticateSdk(ctx.keys, request, ['server']);
       const snapshot = await deps.cache.get(id.environmentId);
-      void reply.header('etag', snapshot.etag).header('cache-control', 'no-cache');
+      void reply
+        .header('etag', snapshot.etag)
+        .header('cache-control', 'no-cache')
+        .header(PROTECTED_HEADER, String(id.environmentProtected));
       if (request.headers['if-none-match'] === snapshot.etag) return reply.status(304).send();
       return reply.type('application/json; charset=utf-8').send(snapshot.json);
     });
@@ -185,9 +206,12 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
             ? { reason: e.reason, errorCode: e.errorCode }
             : { value: e.value, variant: e.variant, reason: e.reason };
       }
-      void reply.header('cache-control', 'no-store');
+      void reply
+        .header('cache-control', 'no-store')
+        .header(PROTECTED_HEADER, String(id.environmentProtected));
       return {
         version: snapshot.version,
+        protected: id.environmentProtected,
         flags,
         checksum: evaluationChecksum(flags, nativeSha256),
       };

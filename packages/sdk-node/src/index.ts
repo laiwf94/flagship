@@ -1,4 +1,10 @@
-export { AuthError, ChecksumError, FlagshipClient } from './client.js';
+export {
+  AuthError,
+  ChecksumError,
+  FlagshipClient,
+  LocalFileError,
+  OverrideRefusedError,
+} from './client.js';
 export type {
   ChangeEvent,
   ClientOptions,

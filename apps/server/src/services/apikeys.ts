@@ -28,6 +28,11 @@ export interface KeyIdentity {
   environmentKey: string;
   projectId: string;
   projectKey: string;
+  /**
+   * The environment needs approvals for changes. SDKs refuse local overrides
+   * against a protected environment, so production keys can't be overridden.
+   */
+  environmentProtected: boolean;
 }
 
 function hashKey(raw: string): Buffer {
@@ -163,6 +168,7 @@ export class KeyAuthenticator {
         'api_keys.revoked_at',
         'environments.id as environment_id',
         'environments.key as environment_key',
+        'environments.required_approvals',
         'projects.id as project_id',
         'projects.key as project_key',
       ])
@@ -187,6 +193,7 @@ export class KeyAuthenticator {
       environmentKey: row.environment_key,
       projectId: row.project_id,
       projectKey: row.project_key,
+      environmentProtected: row.required_approvals > 0,
     };
   }
 }

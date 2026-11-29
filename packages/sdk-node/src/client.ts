@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { readFileSync, statSync, type Stats } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import {
   RulesetDigest,
   evaluate,
   keySchema,
   own,
+  parseYaml,
   validateFlag,
   validateRuleset,
   validateSegment,
@@ -24,10 +27,33 @@ export interface Logger {
 }
 
 export interface ClientOptions {
-  /** A server key (fss_...) for the environment to evaluate. */
-  sdkKey: string;
-  /** Where the flagship server is, e.g. https://flags.example.com */
-  baseUrl: string;
+  /** A server key (fss_...) for the environment to evaluate. Left out with `offlineFile`. */
+  sdkKey?: string;
+  /** Where the flagship server is, e.g. https://flags.example.com. Left out with `offlineFile`. */
+  baseUrl?: string;
+  /**
+   * Evaluate a saved ruleset (the JSON `GET /sdk/v1/ruleset` answers) and
+   * never touch the network: for tests, CI and working offline. Takes no SDK
+   * key, so it can't be pointed at an environment. Sends no events. The file
+   * is read again when it changes (see `watchFiles`).
+   */
+  offlineFile?: string;
+  /**
+   * Values to serve for these flags whatever the rules say, for every
+   * context, with reason OVERRIDE. With an SDK key they apply only while the
+   * server says the key's environment is not protected (needs no approvals),
+   * so a production key never serves them. Overridden flags send no exposures.
+   */
+  overrides?: Record<string, JsonValue>;
+  /**
+   * A JSON or YAML file mapping flag keys to override values, read again
+   * when it changes. Its values win over `overrides` and `setOverrides()`.
+   */
+  overridesFile?: string;
+  /** Read `offlineFile` and `overridesFile` again when they change (true). */
+  watchFiles?: boolean;
+  /** How often watched files are checked for changes (500 ms). */
+  watchIntervalMs?: number;
   /** Receive changes over SSE (default). When false, poll with ETags. */
   streaming?: boolean;
   /** Poll interval when streaming is off or the stream is down (30 s). */
@@ -68,6 +94,7 @@ export type ErrorCode =
 export interface Detail<T> {
   value: T;
   variant?: string;
+  /** The evaluator's reason, or OVERRIDE for a local override. */
   reason: string;
   ruleId?: string;
   errorCode?: ErrorCode;
@@ -90,6 +117,15 @@ export class AuthError extends Error {}
 
 /** The ruleset or a patch did not match the checksum the server sent with it. */
 export class ChecksumError extends Error {}
+
+/** Overrides were set but the key's environment is protected, so they are not applied. */
+export class OverrideRefusedError extends Error {}
+
+/** An offline or overrides file could not be read or is not valid. */
+export class LocalFileError extends Error {}
+
+/** The header the server answers with; `false` is the only value that allows overrides. */
+const PROTECTED_HEADER = 'x-flagship-environment-protected';
 
 const sha256 = (text: string): Uint8Array => createHash('sha256').update(text, 'utf8').digest();
 
@@ -147,10 +183,29 @@ export class FlagshipClient extends EventEmitter<Events> {
   private seen = new Set<string>();
   private conversions: Conversion[] = [];
   private flushing: Promise<void> | null = null;
-  private readonly o: Required<Omit<ClientOptions, 'logger' | 'fetch'>> & {
+  private readonly o: Required<
+    Omit<
+      ClientOptions,
+      'logger' | 'fetch' | 'sdkKey' | 'baseUrl' | 'offlineFile' | 'overrides' | 'overridesFile'
+    >
+  > & {
+    sdkKey: string;
+    baseUrl: string;
     logger: Logger;
     fetch: typeof fetch;
   };
+  private readonly offline: boolean;
+  /** Overrides from the options and setOverrides(). */
+  private codeOverrides: Record<string, JsonValue> = {};
+  /** Overrides from `overridesFile`, which win over the others. */
+  private fileOverrides: Record<string, JsonValue> = {};
+  private overrides: Record<string, JsonValue> = {};
+  /**
+   * Whether overrides may be served: true offline, else what the server last
+   * said about the environment (undefined until it has answered).
+   */
+  private overridesAllowed: boolean | undefined;
+  private readonly watched: NodeJS.Timeout[] = [];
   /** Exposure counts discarded because the buffer was full. */
   droppedExposures = 0;
   /** First exposures and conversions discarded because the buffer was full. */
@@ -164,8 +219,22 @@ export class FlagshipClient extends EventEmitter<Events> {
 
   constructor(options: ClientOptions) {
     super();
-    if (!/^fss_/.test(options.sdkKey)) {
-      throw new TypeError('sdkKey must be a server key (fss_...); browsers use @flagship/browser');
+    this.offline = options.offlineFile !== undefined;
+    if (this.offline) {
+      if (options.sdkKey !== undefined || options.baseUrl !== undefined) {
+        throw new TypeError(
+          'offlineFile makes no requests: leave out sdkKey and baseUrl, so a saved ruleset is never tied to a live environment',
+        );
+      }
+    } else {
+      if (options.sdkKey === undefined || !/^fss_/.test(options.sdkKey)) {
+        throw new TypeError(
+          'sdkKey must be a server key (fss_...); browsers use @flagship/browser',
+        );
+      }
+      if (options.baseUrl === undefined) {
+        throw new TypeError('baseUrl is required unless offlineFile is set');
+      }
     }
     this.o = {
       streaming: true,
@@ -178,13 +247,46 @@ export class FlagshipClient extends EventEmitter<Events> {
       maxExposureKeys: 10_000,
       maxEvents: 10_000,
       maxSeenContexts: 10_000,
+      watchFiles: true,
+      watchIntervalMs: 500,
       ...options,
-      baseUrl: options.baseUrl.replace(/\/+$/, ''),
+      sdkKey: options.sdkKey ?? '',
+      baseUrl: (options.baseUrl ?? '').replace(/\/+$/, ''),
       logger: options.logger ?? silent,
       fetch: options.fetch ?? globalThis.fetch.bind(globalThis),
     };
     // Unhandled 'error' events would crash the process; errors are reported, never thrown.
     this.on('error', () => undefined);
+    if (options.overrides !== undefined) {
+      this.codeOverrides = checkOverrides(options.overrides, 'overrides');
+    }
+    try {
+      if (options.overridesFile !== undefined) {
+        const file = options.overridesFile;
+        // Watching starts before the first read, so an edit made meanwhile isn't missed.
+        this.watch(file, () => {
+          this.reloadOverridesFile(file);
+        });
+        this.fileOverrides = readOverridesFile(file);
+      }
+      this.overrides = { ...this.codeOverrides, ...this.fileOverrides };
+      if (options.offlineFile !== undefined) {
+        const file = options.offlineFile;
+        this.overridesAllowed = true;
+        // Offline is as connected as it gets: the status is ready from the start.
+        this.pollOk = true;
+        this.watch(file, () => {
+          this.reloadOfflineFile(file);
+        });
+        if (!this.accept(readRulesetFile(file), file)) {
+          throw new LocalFileError(`${file} does not match the checksum it carries`);
+        }
+        return;
+      }
+    } catch (err) {
+      this.unwatchAll();
+      throw err;
+    }
     if (this.o.streaming) void this.streamLoop();
     else this.schedulePoll(0);
     // Conversions are sent even with sendExposures off, so the timer always runs.
@@ -201,6 +303,29 @@ export class FlagshipClient extends EventEmitter<Events> {
   /** The ruleset version in use, or undefined before the first one arrives. */
   get version(): number | undefined {
     return this.ruleset?.version;
+  }
+
+  /**
+   * True when overrides are being served: offline, or the server has said
+   * the key's environment is not protected.
+   */
+  get overridesActive(): boolean {
+    return this.overridesAllowed === true;
+  }
+
+  /**
+   * Replaces the overrides set in code (the `overrides` option). Values from
+   * `overridesFile` still win. Emits `change` for the flags whose served
+   * value may have changed. Throws a TypeError for an invalid flag key.
+   */
+  setOverrides(overrides: Record<string, JsonValue>): void {
+    this.codeOverrides = checkOverrides(overrides, 'overrides');
+    this.applyOverrides();
+  }
+
+  /** The overrides in effect when allowed: code ones, then the file's on top. */
+  getOverrides(): Record<string, JsonValue> {
+    return { ...this.overrides };
   }
 
   /** Checksum of the ruleset in use (see RulesetDigest in @flagship/core). */
@@ -231,6 +356,9 @@ export class FlagshipClient extends EventEmitter<Events> {
 
   /** Full evaluation result; `fallback` is returned on any error. */
   detail<T extends JsonValue>(flagKey: string, context: Context, fallback: T): Detail<T> {
+    if (this.overridesAllowed === true && Object.hasOwn(this.overrides, flagKey)) {
+      return this.overridden(flagKey) as Detail<T>;
+    }
     if (this.ruleset === undefined) {
       return { value: fallback, reason: 'ERROR', errorCode: 'PROVIDER_NOT_READY' };
     }
@@ -240,6 +368,16 @@ export class FlagshipClient extends EventEmitter<Events> {
     if (e.reason === 'SPLIT') this.recordFirstExposure(flagKey, e.variant, context.key);
     const d: Detail<T> = { value: e.value as T, variant: e.variant, reason: e.reason };
     if (e.ruleId !== undefined) d.ruleId = e.ruleId;
+    return d;
+  }
+
+  private overridden(flagKey: string): Detail<JsonValue> {
+    const value = this.overrides[flagKey] as JsonValue;
+    const d: Detail<JsonValue> = { value, reason: 'OVERRIDE' };
+    const flag = this.ruleset === undefined ? undefined : own(this.ruleset.flags, flagKey);
+    const text = JSON.stringify(value);
+    const variant = flag?.variants.find((v) => JSON.stringify(v.value) === text);
+    if (variant !== undefined) d.variant = variant.key;
     return d;
   }
 
@@ -297,6 +435,10 @@ export class FlagshipClient extends EventEmitter<Events> {
    */
   track(event: string, context: Context, value?: number): boolean {
     if (this.state === 'closed') return false;
+    if (this.offline) {
+      this.o.logger.warn('track() records nothing offline', { event });
+      return false;
+    }
     if (!keySchema.safeParse(event).success || !validContextKey(context.key)) {
       this.o.logger.warn('track() ignored an invalid event', { event });
       return false;
@@ -325,11 +467,112 @@ export class FlagshipClient extends EventEmitter<Events> {
     if (this.state === 'closed') return;
     this.setStatus('closed');
     this.lifetime.abort();
+    this.unwatchAll();
     this.streamAbort?.abort();
     if (this.pollTimer !== null) clearTimeout(this.pollTimer);
     if (this.flushTimer !== null) clearInterval(this.flushTimer);
     this.exposureRetryAt = 0;
     await this.flush();
+  }
+
+  /**
+   * Polls the file's stat (editors often save by writing a new file and
+   * renaming it, which fs.watch loses track of) and reloads when it differs
+   * from the stat taken before the last read. fs.watchFile isn't used: it
+   * takes its first stat later, so an edit made right after loading could
+   * become its baseline and never be reported.
+   */
+  private watch(file: string, reload: () => void): void {
+    if (!this.o.watchFiles) return;
+    const id = (st: Stats | undefined) =>
+      st === undefined ? 'missing' : `${st.ino}:${st.size}:${st.mtimeMs}`;
+    let last = id(statSync(file, { throwIfNoEntry: false }));
+    let busy = false;
+    const timer = setInterval(() => {
+      if (busy) return;
+      busy = true;
+      void stat(file)
+        .then(
+          (st) => id(st),
+          () => 'missing',
+        )
+        .then((next) => {
+          if (next === last || this.isClosed()) return;
+          last = next;
+          reload();
+        })
+        .finally(() => {
+          busy = false;
+        });
+    }, this.o.watchIntervalMs);
+    timer.unref();
+    this.watched.push(timer);
+  }
+
+  private unwatchAll(): void {
+    for (const timer of this.watched.splice(0)) clearInterval(timer);
+  }
+
+  private reloadOfflineFile(file: string): void {
+    let raw: unknown;
+    try {
+      raw = readRulesetFile(file);
+    } catch (err) {
+      // Keep the ruleset in use: a half-written file must not wipe it.
+      this.o.logger.error('could not reload the offline file', { file, error: String(err) });
+      this.emit('error', err as Error);
+      return;
+    }
+    this.accept(raw, file);
+  }
+
+  private reloadOverridesFile(file: string): void {
+    try {
+      this.fileOverrides = readOverridesFile(file);
+    } catch (err) {
+      this.o.logger.error('could not reload the overrides file', { file, error: String(err) });
+      this.emit('error', err as Error);
+      return;
+    }
+    this.applyOverrides();
+  }
+
+  /** Recomputes the overrides in effect and reports the flags whose value may differ. */
+  private applyOverrides(): void {
+    const before = this.overrides;
+    this.overrides = { ...this.codeOverrides, ...this.fileOverrides };
+    if (this.overridesAllowed !== true) {
+      this.warnRefused();
+      return;
+    }
+    const flags = [...new Set([...Object.keys(before), ...Object.keys(this.overrides)])].filter(
+      (k) => JSON.stringify(own(before, k)) !== JSON.stringify(own(this.overrides, k)),
+    );
+    if (flags.length > 0) this.emit('change', { version: this.version ?? 0, flags, segments: [] });
+  }
+
+  /**
+   * Takes what the server said about the environment. Anything but an
+   * explicit "false" (an older server sends nothing) counts as protected.
+   */
+  private learnProtection(res: Response): void {
+    const allowed = res.headers.get(PROTECTED_HEADER) === 'false';
+    if (allowed === this.overridesAllowed) return;
+    const was = this.overridesAllowed === true;
+    this.overridesAllowed = allowed;
+    if (!allowed) this.warnRefused();
+    const flags = Object.keys(this.overrides);
+    if (was !== allowed && flags.length > 0 && this.ruleset !== undefined) {
+      this.emit('change', { version: this.ruleset.version, flags, segments: [] });
+    }
+  }
+
+  private warnRefused(): void {
+    if (this.overridesAllowed !== false || Object.keys(this.overrides).length === 0) return;
+    const message =
+      'overrides are not applied: the SDK key belongs to a protected environment (one that needs approvals)';
+    this.o.logger.error(message);
+    this.emit('error', new OverrideRefusedError(message));
   }
 
   private pendingEvents(): number {
@@ -505,6 +748,7 @@ export class FlagshipClient extends EventEmitter<Events> {
           throw new AuthError(`the server refused the SDK key (${res.status})`);
         }
         if (!res.ok || res.body === null) throw new Error(`stream answered ${res.status}`);
+        this.learnProtection(res);
         this.streamConnected = true;
         this.stopPolling();
         const parser = new SseParser();
@@ -574,8 +818,9 @@ export class FlagshipClient extends EventEmitter<Events> {
     this.pollTimer.unref();
   }
 
-  /** One ETag-conditional fetch of the ruleset. */
+  /** One ETag-conditional fetch of the ruleset. Does nothing offline. */
   async poll(): Promise<void> {
+    if (this.offline) return;
     try {
       const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/ruleset`, {
         headers: this.headers(this.etag === undefined ? {} : { 'if-none-match': this.etag }),
@@ -584,6 +829,7 @@ export class FlagshipClient extends EventEmitter<Events> {
           AbortSignal.timeout(this.o.requestTimeoutMs),
         ]),
       });
+      if (res.ok || res.status === 304) this.learnProtection(res);
       if (res.status === 304) {
         this.pollOk = true;
       } else if (res.ok) {
@@ -604,7 +850,7 @@ export class FlagshipClient extends EventEmitter<Events> {
   }
 
   private recordExposure(flag: string, variant: string): void {
-    if (!this.o.sendExposures || this.state === 'closed') return;
+    if (!this.o.sendExposures || this.offline || this.state === 'closed') return;
     const key = `${flag}\u0000${variant}`;
     const n = this.exposures.get(key);
     if (n !== undefined) this.exposures.set(key, n + 1);
@@ -613,7 +859,7 @@ export class FlagshipClient extends EventEmitter<Events> {
   }
 
   private recordFirstExposure(flag: string, variant: string, contextKey: string): void {
-    if (!this.o.sendExposures || this.state === 'closed') return;
+    if (!this.o.sendExposures || this.offline || this.state === 'closed') return;
     const key = `${flag}\u0000${contextKey}`;
     if (this.seen.has(key) || !validContextKey(contextKey)) return;
     if (this.pendingEvents() >= this.o.maxEvents) {
@@ -773,6 +1019,86 @@ export function packEvents(batch: EventBatch): Partial<EventBatch>[] {
   for (const c of batch.conversions) add('conversions', c);
   finish();
   return out;
+}
+
+/** Checks an overrides map: flag keys as the server allows them, JSON values. */
+function checkOverrides(input: unknown, source: string): Record<string, JsonValue> {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new TypeError(`${source} must map flag keys to values`);
+  }
+  const out: Record<string, JsonValue> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (!keySchema.safeParse(key).success) {
+      throw new TypeError(`${source}: ${JSON.stringify(key)} is not a valid flag key`);
+    }
+    if (value === undefined || !isJson(value)) {
+      throw new TypeError(`${source}: the value for ${key} is not JSON`);
+    }
+    Object.defineProperty(out, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+function isJson(v: unknown, depth = 0): v is JsonValue {
+  if (depth > 64) return false;
+  if (v === null || typeof v === 'string' || typeof v === 'boolean') return true;
+  if (typeof v === 'number') return Number.isFinite(v);
+  if (Array.isArray(v)) return v.every((x) => isJson(x, depth + 1));
+  if (typeof v === 'object') {
+    const proto = Object.getPrototypeOf(v) as unknown;
+    if (proto !== Object.prototype && proto !== null) return false;
+    return Object.values(v).every((x) => isJson(x, depth + 1));
+  }
+  return false;
+}
+
+function readText(file: string): string {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch (err) {
+    throw new LocalFileError(`could not read ${file}: ${(err as Error).message}`);
+  }
+}
+
+/** A saved ruleset: JSON as `GET /sdk/v1/ruleset` answers. Checked by `accept`. */
+function readRulesetFile(file: string): unknown {
+  const text = readText(file);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new LocalFileError(`${file} is not JSON: ${(err as Error).message}`);
+  }
+  const checked = validateRuleset(raw);
+  if (!checked.ok) {
+    const first = checked.issues[0];
+    throw new LocalFileError(
+      `${file} is not a valid ruleset${first === undefined ? '' : `: ${JSON.stringify(first)}`}`,
+    );
+  }
+  return raw;
+}
+
+/** JSON for .json files, the YAML subset @flagship/core reads for anything else. */
+function readOverridesFile(file: string): Record<string, JsonValue> {
+  const text = readText(file);
+  let raw: unknown;
+  try {
+    raw = file.endsWith('.json') ? JSON.parse(text) : parseYaml(text).value;
+  } catch (err) {
+    throw new LocalFileError(`${file}: ${(err as Error).message}`);
+  }
+  if (raw === null) return {};
+  try {
+    return checkOverrides(raw, file);
+  } catch (err) {
+    throw new LocalFileError((err as Error).message);
+  }
 }
 
 /** The server takes context keys of 1 to 1,024 characters. */

@@ -519,6 +519,48 @@ version the browser SDK re-posts its context. `identify()` bumps a sequence numb
 answers for an older sequence are dropped, so a slow response for the previous user can't
 overwrite the current one.
 
+## Local overrides and offline mode
+
+Developers want to see a flag's other value without editing a shared environment, and tests
+want fixed values with no server. Both SDKs support this, with one rule: **a value set on
+someone's machine is never served under a protected environment's key**.
+
+- **Who decides.** The server, because only it knows. An environment is protected when it needs
+  approvals (`required_approvals > 0`), the same test that makes direct targeting edits go
+  through change requests. Keys don't carry their environment, so the key lookup joins
+  `environments` and returns `environmentProtected`. Every SDK answer then states it: the
+  `x-flagship-environment-protected` header on `/ruleset` (also on a 304), `/stream` and
+  `/evaluate`, exposed through CORS, plus `protected` in the `/evaluate` and `/environment`
+  bodies. The browser reads the body because the header depends on CORS.
+- **Fail closed.** Only an explicit `false` enables overrides. A missing header (an older server),
+  `true` or anything else means protected. Before the server has answered, nothing is
+  overridden. The SDK learns again on every poll, stream connection and refetch, so making an
+  environment protected disables overrides within one round trip: the next poll for polling
+  clients, the next reconnect for a stream, the next version bump or `identify()` in a browser.
+  When the state flips, listeners get a `change` for the overridden keys. A refusal is reported
+  once per flip (`OverrideRefusedError` on Node, the `warn` option in the browser), never thrown.
+- **What an override does.** It replaces the evaluation for every context, with reason `OVERRIDE`
+  and the variant key whose value matches, when there is one. The type check still applies.
+  No exposure or first exposure is recorded, so overrides can't leak into experiment results.
+  Flags that don't exist yet can be overridden, which lets code land before its flag.
+- **Sources.** On Node, `overrides` in code (replaced with `setOverrides()`), and `overridesFile`,
+  a JSON or YAML map (the YAML subset from `@flagship/core`) that wins over code. In the
+  browser, `overrides` and `setOverrides()`. Keys must be valid flag keys and values must be
+  JSON. The client keeps its own copy.
+- **Offline.** `offlineFile` (Node) is a saved ruleset: the JSON from `GET /sdk/v1/ruleset` or the
+  admin API's ruleset route. It is validated like a streamed snapshot, and its `checksum` is
+  verified when present. `offline` (browser) is a map of values, served with reason `OFFLINE`
+  for any context. Offline mode refuses an SDK key or base URL at construction, so it can't be
+  mistaken for a live environment. Overrides are always allowed offline. Offline clients open
+  no connection, send no events, and `track()` returns `false`.
+- **Watching files.** The SDK polls the file's stat (inode, size, mtime) every 500 ms
+  (`watchIntervalMs`) on an unref'd timer, so it never keeps the process alive. It doesn't use
+  `fs.watch`, because editors often save by writing a new file and renaming it, which `fs.watch`
+  loses track of. It doesn't use `fs.watchFile` either: that takes its first stat
+  asynchronously, so an edit made right after loading becomes its baseline and is never
+  reported. The baseline here is a stat taken before the first read. A read or parse failure
+  keeps the last good content and emits `LocalFileError`. `close()` stops the timers.
+
 ## API keys
 
 Server keys are `fss_` and client keys `fsc_`, followed by 256 random bits in base64url. Only

@@ -17,6 +17,12 @@ export class StubServer {
   eventsStatus = 202;
   streamStatus = 200;
   rulesetRequests = 0;
+  /**
+   * What the server says about the key's environment in the
+   * x-flagship-environment-protected header; undefined sends none, as a
+   * server from before the header did.
+   */
+  protected: boolean | undefined = false;
   /** Send checksums with snapshots and patches, as the real server does. */
   checksums = true;
   /** Replaces the checksum sent with snapshots, to simulate a corrupted one. */
@@ -56,15 +62,19 @@ export class StubServer {
       res.writeHead(401).end();
       return;
     }
+    const env: Record<string, string> =
+      this.protected === undefined
+        ? {}
+        : { 'x-flagship-environment-protected': String(this.protected) };
     if (req.url === '/sdk/v1/ruleset') {
       this.rulesetRequests++;
       const etag = `"${this.ruleset.version}"`;
       if (req.headers['if-none-match'] === etag) {
-        res.writeHead(304).end();
+        res.writeHead(304, env).end();
         return;
       }
       res
-        .writeHead(200, { 'content-type': 'application/json', etag })
+        .writeHead(200, { 'content-type': 'application/json', etag, ...env })
         .end(JSON.stringify(this.snapshot()));
       return;
     }
@@ -74,7 +84,7 @@ export class StubServer {
         res.writeHead(this.streamStatus).end();
         return;
       }
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.writeHead(200, { 'content-type': 'text/event-stream', ...env });
       res.write(
         `id: ${this.ruleset.version}\nevent: put\ndata: ${JSON.stringify(this.snapshot())}\n\n`,
       );
