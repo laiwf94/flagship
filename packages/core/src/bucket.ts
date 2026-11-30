@@ -1,5 +1,6 @@
 import { murmur3 } from './hash.js';
-import { ROLLOUT_TOTAL, own, type Context, type Rollout } from './model.js';
+import { ROLLOUT_TOTAL, own } from './limits.js';
+import type { Context, Rollout } from './model.js';
 
 /**
  * Bucket in [0, ROLLOUT_TOTAL) for a value under a flag's salt.

@@ -1,4 +1,4 @@
-import { LIMITS } from './model.js';
+import { LIMITS } from './limits.js';
 
 /**
  * A small regular-expression engine that runs in time linear in the input.

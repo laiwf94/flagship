@@ -15,6 +15,7 @@
     "@flagship/browser": "workspace:*",
     "@flagship/cli": "workspace:*",
     "@flagship/conformance": "workspace:*",
+    "@flagship/edge": "workspace:*",
     "@flagship/node": "workspace:*",
     "@testcontainers/postgresql": "12.2.0",
     "@types/pg": "8.23.1",

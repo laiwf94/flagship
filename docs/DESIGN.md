@@ -502,6 +502,66 @@ is off or down. Snapshots are cached per environment, invalidated by the notific
 a 30 s TTL only as a backstop for a lost notification, and loaded in a read-only
 `REPEATABLE READ` transaction so flags, segments and version agree.
 
+## Edge runtimes
+
+Workers-style runtimes start an isolate per burst of traffic, freeze it between requests and
+allow I/O only while a request is in flight (or in what it hands to `waitUntil`). The Node
+SDK's design assumes the opposite: one long-lived process, a stream opened at start-up and
+timers that flush events. `@flagship/edge` keeps the evaluator and the verification and
+changes everything around them.
+
+**Size.** zod makes up about 25 KB of the 33 KB (gzipped) a bundle of the evaluator came to. That is too
+much for runtimes that charge for script size and parse it on every cold start. So
+`@flagship/core/evaluator` is a second entry point. It holds the zod-free modules
+(`limits.ts`, the evaluator, checksums) and `shape.ts`, a hand-written twin of the ruleset
+schemas. `parseRuleset`, `parseFlag` and `parseSegment` accept exactly what `validateRuleset`,
+`validateFlag` and `validateSegment` accept: both run the same semantic checks from
+`semantics.ts` once the shape is known to be right. `shape.test.ts` holds them to that on
+generated rulesets, on thousands of randomly mutated ones (deleted, renamed, retyped and
+repeated fields, and values on or just past every limit) and at each size limit. Records
+skip a `__proto__` entry the way zod's do. `evaluator.test.ts` walks the import graph from
+the entry and fails if any module it reaches imports zod at run time. The SDK bundles to
+44 KB minified, 15 KB gzipped.
+
+**Where a cold isolate gets its ruleset.** Memory, then the `RulesetCache` it was given,
+then the server. Adapters cover the web Cache API (`caches.default` in Workers, `caches.open`
+in Deno), a KV namespace and memory. A cached copy holds the ruleset, when it was fetched and
+its ETag. It goes through `parseRuleset` and the checksum like anything off the network, so a
+corrupt or tampered entry is ignored and the server is asked instead. The cache key is
+`flagship:ruleset:` plus the first 128 bits of SHA-256 (Web Crypto) over the base URL and the
+SDK key. Isolates using the same key share a copy, and the key never appears in the store.
+Concurrent cold requests share one load.
+
+**Freshness without timers.** A ruleset older than `maxAgeMs` keeps being served. The
+request that noticed starts one `If-None-Match` refresh and hands it to `waitUntil`, so no
+request waits for it. A 304 rewrites the cache entry with a new fetch time, so other isolates
+don't each refresh the same unchanged copy. Without a ruleset at all, the request waits for
+the fetch, bounded by `requestTimeoutMs`, and falls back to the caller's defaults with
+`PROVIDER_NOT_READY` if it fails.
+
+**Request scopes.** A `FlagScope` pins the ruleset that was current when the request began,
+so a patch arriving mid-request can't give one request two answers for the same flag. The
+scope holds that request's exposure counts, first exposures and conversions, bounded by
+`maxExposureKeys` and `maxEvents`. `end()` sends them in requests packed to the server's
+limits (1,000 items, well under 256 KiB) and hands the send to `waitUntil`. What fails to
+send moves into a bounded client-level buffer and goes out with the next request's events,
+after an exponential backoff or `Retry-After`; a 4xx other than 429 is dropped, as in the
+Node SDK. First exposures are deduplicated per isolate (`maxSeenContexts`, oldest forgotten
+first). An isolate that starts again may report a context twice, and the server keeps the
+first.
+
+**Streaming where it fits.** `connect()` reads `/sdk/v1/stream` with `fetch` and a
+`ReadableStream` reader. Its SSE parser follows the WHATWG rules, and at the end of a stream
+it drops an unfinished event. Puts and patches get the same checks as in the Node SDK: shape,
+then the incremental `RulesetDigest`. A mismatch counts a resync and reconnects without
+`Last-Event-ID`. A stream silent past `streamIdleTimeoutMs` is reopened. While the stream is
+down, `connect()` refreshes with ETags once the copy passes `maxAgeMs`. Each chunk that
+changed the ruleset is written to the cache, one write at a time, so a Durable Object or a
+Deno process holding the stream keeps every short-lived isolate's cold start current.
+
+`portable.test.ts` rejects Node modules, `process`, `Buffer`, `setInterval` and `unref` in the
+source. The package compiles with no Node types, against the DOM library only.
+
 ## Browsers get values, not rules
 
 Browser and mobile apps can't be trusted with rules: a rule like

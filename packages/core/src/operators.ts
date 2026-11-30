@@ -1,11 +1,5 @@
-import {
-  own,
-  type AttributeClause,
-  type AttributeOperator,
-  type ClauseValue,
-  type Context,
-  type ContextValue,
-} from './model.js';
+import { own, type AttributeOperator } from './limits.js';
+import type { AttributeClause, ClauseValue, Context, ContextValue } from './model.js';
 import { matchesPattern, patternProblem } from './regex.js';
 import { compareSemver, parseSemver } from './semver.js';
 

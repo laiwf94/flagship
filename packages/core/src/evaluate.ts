@@ -1,14 +1,6 @@
 import { bucketOf, bucketValue, pickVariant } from './bucket.js';
-import {
-  LIMITS,
-  own,
-  type Clause,
-  type Context,
-  type Flag,
-  type Ruleset,
-  type Segment,
-  type Serve,
-} from './model.js';
+import { LIMITS, own } from './limits.js';
+import type { Clause, Context, Flag, Ruleset, Segment, Serve } from './model.js';
 import { matchAttributeClause } from './operators.js';
 
 type JsonValue = Flag['variants'][number]['value'];

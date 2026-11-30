@@ -1,5 +1,6 @@
 export * from './model.js';
 export * from './validate.js';
+export * from './shape.js';
 export * from './hash.js';
 export * from './checksum.js';
 export * from './bucket.js';

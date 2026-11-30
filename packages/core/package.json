@@ -10,6 +10,11 @@
       "@flagship/source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./evaluator": {
+      "@flagship/source": "./src/evaluator.ts",
+      "types": "./dist/evaluator.d.ts",
+      "default": "./dist/evaluator.js"
     }
   },
   "files": [

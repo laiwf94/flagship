@@ -1,0 +1,736 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { Ctx, FakeServer, KEY, flag, ruleset, split, until, urlOf } from '../test/fake.js';
+import { memoryCache, type RulesetCache } from './cache.js';
+import { AuthError, ChecksumError, EdgeClient, type EdgeOptions } from './client.js';
+
+const BASE = 'https://flags.example.com';
+const alice = { key: 'alice' };
+
+let clients: EdgeClient[] = [];
+
+afterEach(async () => {
+  await Promise.all(clients.map((c) => c.close()));
+  clients = [];
+});
+
+function client(server: FakeServer, options: Partial<EdgeOptions> = {}): EdgeClient {
+  const c = new EdgeClient({ sdkKey: KEY, baseUrl: BASE, fetch: server.fetch, ...options });
+  clients.push(c);
+  return c;
+}
+
+/** A clock tests move by hand. */
+function clock(start = 1_000_000) {
+  let t = start;
+  return {
+    now: () => t,
+    advance: (ms: number) => {
+      t += ms;
+    },
+  };
+}
+
+describe('EdgeClient options', () => {
+  it('takes only server keys and http(s) base URLs', () => {
+    expect(() => new EdgeClient({ sdkKey: 'fsc_x', baseUrl: BASE })).toThrow(/server key/);
+    expect(() => new EdgeClient({ sdkKey: KEY, baseUrl: 'flags.example.com' })).toThrow(/http/);
+  });
+});
+
+describe('loading the ruleset', () => {
+  it('fetches on the first scope and serves later scopes from memory', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server);
+    expect(c.status).toBe('initializing');
+    const flags = await c.scope();
+    expect(flags.boolVariation('checkout', alice, false)).toBe(true);
+    expect(flags.version).toBe(1);
+    expect(flags.flagKeys()).toEqual(['checkout']);
+    expect(c.status).toBe('ready');
+    expect(c.checksum).toBe(server.ruleset.checksum);
+    await c.scope();
+    expect(server.count('/sdk/v1/ruleset')).toBe(1);
+    expect(server.requests[0]?.headers.get('user-agent')).toBe('flagship-edge/0.1.0');
+  });
+
+  it('shares one request between scopes that start together', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server);
+    server.hold();
+    const pending = [c.scope(), c.scope(), c.scope()];
+    await until(() => server.count('/sdk/v1/ruleset') === 1);
+    server.release();
+    const scopes = await Promise.all(pending);
+    expect(scopes.map((s) => s.version)).toEqual([1, 1, 1]);
+    expect(server.count('/sdk/v1/ruleset')).toBe(1);
+  });
+
+  it('serves a stale ruleset at once and refreshes it in the background', async () => {
+    const t = clock();
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { now: t.now, maxAgeMs: 1000 });
+    await c.scope();
+    t.advance(999);
+    await c.scope();
+    expect(server.count('/sdk/v1/ruleset')).toBe(1);
+
+    t.advance(1);
+    const ctx = new Ctx();
+    server.ruleset = ruleset([flag('checkout', { enabled: false, version: 2 })], 2);
+    server.hold();
+    const flags = await c.scope(ctx);
+    // The request did not wait for the refresh.
+    expect(flags.boolVariation('checkout', alice, true)).toBe(true);
+    expect(ctx.pending.length).toBe(1);
+    server.release();
+    await ctx.settle();
+    expect(server.requests.at(-1)?.headers.get('if-none-match')).toBe('"1"');
+    expect((await c.scope()).boolVariation('checkout', alice, true)).toBe(false);
+  });
+
+  it('keeps the ruleset when the server answers 304', async () => {
+    const t = clock();
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { now: t.now, maxAgeMs: 1000 });
+    await c.scope();
+    t.advance(1000);
+    expect(await c.refresh()).toBe(true);
+    expect(c.version).toBe(1);
+    // The 304 counts as fresh.
+    await c.scope();
+    expect(server.count('/sdk/v1/ruleset')).toBe(2);
+  });
+
+  it('returns defaults while the server cannot be reached, then recovers', async () => {
+    const t = clock();
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    server.down = true;
+    const c = client(server, { now: t.now, maxAgeMs: 0 });
+    const flags = await c.scope();
+    expect(flags.boolDetail('checkout', alice, false)).toEqual({
+      value: false,
+      reason: 'ERROR',
+      errorCode: 'PROVIDER_NOT_READY',
+    });
+    expect(c.status).toBe('initializing');
+    server.down = false;
+    expect((await c.scope()).boolVariation('checkout', alice, false)).toBe(true);
+    server.down = true;
+    expect(await c.refresh()).toBe(false);
+    expect(c.status).toBe('stale');
+    const ctx = new Ctx();
+    expect((await c.scope(ctx)).boolVariation('checkout', alice, false)).toBe(true);
+    await ctx.settle();
+    expect(c.status).toBe('stale');
+    server.rulesetStatus.push(503);
+    server.down = false;
+    expect(await c.refresh()).toBe(false);
+    expect(await c.refresh()).toBe(true);
+    expect(c.status).toBe('ready');
+  });
+
+  it('gives up on a request after requestTimeoutMs', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    server.hold();
+    const c = client(server, { requestTimeoutMs: 20 });
+    const flags = await c.scope();
+    expect(flags.version).toBeUndefined();
+    server.release();
+  });
+
+  it('reports a refused key', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const errors: Error[] = [];
+    const c = new EdgeClient({ sdkKey: 'fss_wrong', baseUrl: BASE, fetch: server.fetch });
+    clients.push(c);
+    c.on('error', (e) => errors.push(e));
+    await c.scope();
+    expect(errors[0]).toBeInstanceOf(AuthError);
+  });
+
+  it('refuses an invalid ruleset and one that does not match its checksum', async () => {
+    const good = ruleset([flag('checkout')]);
+    const server = new FakeServer({ ...good, flags: { checkout: { key: 'checkout' } } } as never);
+    const errors: Error[] = [];
+    const c = client(server, { maxAgeMs: 0 });
+    c.on('error', (e) => errors.push(e));
+    expect(await c.refresh()).toBe(false);
+    expect(errors[0]?.message).toMatch(/invalid ruleset/);
+    server.ruleset = { ...good, version: 2, checksum: 'f'.repeat(64) };
+    expect(await c.refresh()).toBe(false);
+    expect(errors[1]).toBeInstanceOf(ChecksumError);
+    expect(c.resyncs).toBe(1);
+    server.ruleset = good;
+    expect(await c.refresh()).toBe(true);
+  });
+
+  it('emits change events naming what changed', async () => {
+    const server = new FakeServer(ruleset([flag('a'), flag('b')]));
+    const c = client(server, { maxAgeMs: 0 });
+    const changes: unknown[] = [];
+    const statuses: string[] = [];
+    c.on('status', (s) => statuses.push(s));
+    const off = c.on('change', (e) => changes.push(e));
+    await c.refresh();
+    server.ruleset = ruleset([flag('a', { enabled: false }), flag('c')], 2);
+    await c.refresh();
+    expect(changes).toEqual([{ version: 2, flags: ['a', 'b', 'c'], segments: [] }]);
+    off();
+    server.ruleset = ruleset([flag('a')], 3);
+    await c.refresh();
+    expect(changes).toHaveLength(1);
+    expect(statuses).toEqual(['ready']);
+  });
+
+  it('survives a listener that throws', async () => {
+    const server = new FakeServer(ruleset([flag('a')]));
+    const logged: string[] = [];
+    const c = client(server, {
+      logger: { warn: () => undefined, error: (m) => logged.push(m) },
+    });
+    c.on('status', () => {
+      throw new Error('boom');
+    });
+    expect((await c.scope()).version).toBe(1);
+    expect(logged).toContain('a listener threw');
+  });
+
+  it('serves defaults once closed', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server);
+    await c.close();
+    await c.close();
+    expect(c.status).toBe('closed');
+    const flags = await c.scope();
+    expect(flags.boolVariation('checkout', alice, false)).toBe(false);
+    expect(await c.refresh()).toBe(false);
+    expect(server.count('/sdk/v1/ruleset')).toBe(0);
+  });
+});
+
+describe('the cache', () => {
+  it('lets a cold isolate start from the copy another one stored', async () => {
+    const t = clock();
+    const cache = memoryCache(t.now);
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const first = client(server, { cache, now: t.now });
+    const ctx = new Ctx();
+    await first.scope(ctx);
+    await ctx.settle();
+    expect(server.count('/sdk/v1/ruleset')).toBe(1);
+
+    const second = client(server, { cache, now: t.now });
+    const flags = await second.scope();
+    expect(flags.boolVariation('checkout', alice, false)).toBe(true);
+    expect(second.checksum).toBe(server.ruleset.checksum);
+    expect(server.count('/sdk/v1/ruleset')).toBe(1);
+  });
+
+  it('refreshes a cached copy past maxAgeMs in the background, with its ETag', async () => {
+    const t = clock();
+    const cache = memoryCache(t.now);
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const first = client(server, { cache, now: t.now, maxAgeMs: 1000 });
+    const ctx = new Ctx();
+    await first.scope(ctx);
+    await ctx.settle();
+    t.advance(1000);
+    const second = client(server, { cache, now: t.now, maxAgeMs: 1000 });
+    const later = new Ctx();
+    expect((await second.scope(later)).version).toBe(1);
+    await later.settle();
+    expect(server.count('/sdk/v1/ruleset')).toBe(2);
+    expect(server.requests.at(-1)?.headers.get('if-none-match')).toBe('"1"');
+    // The 304 rewrote the entry as fresh, so a third isolate makes no request.
+    const third = client(server, { cache, now: t.now, maxAgeMs: 1000 });
+    await third.scope();
+    expect(server.count('/sdk/v1/ruleset')).toBe(2);
+  });
+
+  it('ignores a copy that is unreadable or fails verification', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const stored = new Map<string, string>();
+    const cache: RulesetCache = {
+      get: (k) => Promise.resolve(stored.get(k)),
+      set: (k, v) => {
+        stored.set(k, v);
+        return Promise.resolve();
+      },
+    };
+    const seed = client(server, { cache });
+    const ctx = new Ctx();
+    await seed.scope(ctx);
+    await ctx.settle();
+    const [key, value] = [...stored][0] ?? ['', ''];
+    expect(key).toMatch(/^flagship:ruleset:[0-9a-f]{32}$/);
+    expect(value).not.toContain(KEY);
+
+    const tampered = JSON.parse(value) as { ruleset: { version: number } };
+    tampered.ruleset.version = 99;
+    const entry = (r: unknown) => JSON.stringify({ ...tampered, ruleset: r });
+    const bad = [
+      'not json',
+      'null',
+      JSON.stringify({ format: 2 }),
+      JSON.stringify({ ...tampered, etag: 5 }),
+      // A valid shape whose checksum no longer matches.
+      entry({ ...tampered.ruleset, flags: { x: flag('x') } }),
+      entry({ nope: true }),
+    ];
+    for (const text of bad) {
+      stored.set(key, text);
+      const c = client(server, { cache });
+      expect((await c.scope()).version).toBe(1);
+    }
+    expect(server.count('/sdk/v1/ruleset')).toBe(1 + bad.length);
+  });
+
+  it('carries on when the cache fails', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const warnings: string[] = [];
+    const cache: RulesetCache = {
+      get: () => Promise.reject(new Error('down')),
+      set: () => Promise.reject(new Error('down')),
+    };
+    const c = client(server, {
+      cache,
+      logger: { warn: (m) => warnings.push(m), error: () => undefined },
+    });
+    const ctx = new Ctx();
+    expect((await c.scope(ctx)).version).toBe(1);
+    await ctx.settle();
+    expect(warnings).toEqual(['could not read the cache', 'could not write the cache']);
+  });
+
+  it('keys copies by server and SDK key', async () => {
+    const t = clock();
+    const cache = memoryCache(t.now);
+    const a = new FakeServer(ruleset([flag('only-a')]));
+    const ctx = new Ctx();
+    await client(a, { cache }).scope(ctx);
+    await ctx.settle();
+    const elsewhere = client(a, { cache, baseUrl: 'https://other.example.com' });
+    await elsewhere.scope();
+    expect(a.count('/sdk/v1/ruleset')).toBe(2);
+  });
+});
+
+describe('request scopes', () => {
+  it('evaluate against the ruleset current when they began', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { maxAgeMs: 0 });
+    const flags = await c.scope();
+    server.ruleset = ruleset([flag('checkout', { enabled: false })], 2);
+    await c.refresh();
+    expect(c.version).toBe(2);
+    expect(flags.boolVariation('checkout', alice, false)).toBe(true);
+    expect((await c.scope()).boolVariation('checkout', alice, true)).toBe(false);
+  });
+
+  it('check types and report errors with the fallback', async () => {
+    const server = new FakeServer(
+      ruleset([
+        flag('bool'),
+        flag('text', {
+          type: 'string',
+          variants: [
+            { key: 'a', value: 'blue' },
+            { key: 'b', value: 'green' },
+          ],
+          offVariant: 'a',
+          fallthrough: { variant: 'b' },
+        }),
+        flag('count', {
+          type: 'number',
+          variants: [
+            { key: 'a', value: 1 },
+            { key: 'b', value: 2 },
+          ],
+          offVariant: 'a',
+          rules: [
+            {
+              id: 'pro',
+              clauses: [{ attribute: 'plan', operator: 'equals', values: ['pro'] }],
+              serve: { variant: 'b' },
+            },
+          ],
+          fallthrough: { variant: 'a' },
+        }),
+      ]),
+    );
+    const flags = await client(server).scope();
+    expect(flags.stringVariation('text', alice, 'x')).toBe('green');
+    expect(flags.numberVariation('count', alice, 0)).toBe(1);
+    expect(flags.numberDetail('count', { key: 'bob', plan: 'pro' }, 0)).toEqual({
+      value: 2,
+      variant: 'b',
+      reason: 'TARGETING_MATCH',
+      ruleId: 'pro',
+    });
+    expect(flags.jsonVariation('text', alice, null)).toBe('green');
+    expect(flags.boolDetail('text', alice, false)).toEqual({
+      value: false,
+      reason: 'ERROR',
+      errorCode: 'TYPE_MISMATCH',
+    });
+    expect(flags.stringDetail('missing', alice, 'x')).toEqual({
+      value: 'x',
+      reason: 'ERROR',
+      errorCode: 'FLAG_NOT_FOUND',
+    });
+    expect(flags.boolDetail('bool', { key: '' }, false).errorCode).toBe('INVALID_CONTEXT');
+  });
+
+  it('send exposure counts, first exposures and conversions when the request ends', async () => {
+    const t = clock();
+    const server = new FakeServer(ruleset([flag('checkout'), split('experiment')]));
+    const c = client(server, { now: t.now });
+    const ctx = new Ctx();
+    await c.run(ctx, (flags) => {
+      flags.boolVariation('checkout', alice, false);
+      flags.boolVariation('checkout', { key: 'bob' }, false);
+      flags.boolVariation('experiment', alice, false);
+      flags.boolVariation('experiment', alice, false);
+      expect(flags.track('purchase', alice, 25)).toBe(true);
+      expect(flags.track('signup', alice)).toBe(true);
+      // Sent nothing yet: events wait for the end of the request.
+      expect(server.events).toHaveLength(0);
+    });
+    await ctx.settle();
+    expect(server.events).toHaveLength(1);
+    const body = server.events[0] as {
+      events: unknown[];
+      exposures: unknown[];
+      conversions: { id: string; event: string; value?: number }[];
+    };
+    const variant = (await c.scope()).boolDetail('experiment', alice, false).variant;
+    expect(body.events).toEqual(
+      expect.arrayContaining([
+        { flag: 'checkout', variant: 'on', count: 2, at: 1_000_000 },
+        { flag: 'experiment', variant, count: 2, at: 1_000_000 },
+      ]),
+    );
+    expect(body.exposures).toEqual([{ flag: 'experiment', variant, key: 'alice', at: 1_000_000 }]);
+    expect(body.conversions.map((x) => [x.event, x.value])).toEqual([
+      ['purchase', 25],
+      ['signup', undefined],
+    ]);
+    expect(body.conversions[0]?.id).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+
+    // A later request in the same isolate doesn't report alice's first exposure again.
+    const again = new Ctx();
+    await c.run(again, (flags) => {
+      flags.boolVariation('experiment', alice, false);
+    });
+    await again.settle();
+    expect(server.events[1]).toEqual({ events: [expect.objectContaining({ count: 1 })] });
+  });
+
+  it('send nothing for a request that evaluated nothing', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server);
+    const flags = await c.scope();
+    await flags.flush();
+    flags.end();
+    await flags.flush();
+    expect(server.count('/sdk/v1/events')).toBe(0);
+  });
+
+  it('refuse invalid conversions and respect the per-request bound', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { maxEvents: 2 });
+    const flags = await c.scope();
+    expect(flags.track('-bad', alice)).toBe(false);
+    expect(flags.track('ok', { key: '' })).toBe(false);
+    expect(flags.track('ok', alice, Number.NaN)).toBe(false);
+    expect(flags.track('ok', alice, 1e16)).toBe(false);
+    expect(flags.track('ok', alice)).toBe(true);
+    expect(flags.track('ok', alice)).toBe(true);
+    expect(flags.track('ok', alice)).toBe(false);
+    await flags.flush();
+    expect(c.dropped).toEqual({ exposures: 0, events: 1 });
+  });
+
+  it('send no exposures when sendExposures is off, but still send conversions', async () => {
+    const server = new FakeServer(ruleset([split('experiment')]));
+    const c = client(server, { sendExposures: false });
+    const flags = await c.scope();
+    flags.boolVariation('experiment', alice, false);
+    flags.track('purchase', alice);
+    await flags.flush();
+    expect(Object.keys(server.events[0] ?? {})).toEqual(['conversions']);
+  });
+
+  it('keep events that failed to send and retry them with a later request', async () => {
+    const t = clock();
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { now: t.now });
+    server.eventsStatus.push({ status: 503, retryAfter: '5' });
+    const first = await c.scope();
+    first.boolVariation('checkout', alice, false);
+    await first.flush();
+    expect(server.count('/sdk/v1/events')).toBe(1);
+
+    // Inside Retry-After nothing is sent; the new count joins the old one.
+    t.advance(4000);
+    const second = await c.scope();
+    second.boolVariation('checkout', alice, false);
+    await second.flush();
+    expect(server.count('/sdk/v1/events')).toBe(1);
+
+    t.advance(1000);
+    const third = await c.scope();
+    third.boolVariation('checkout', alice, false);
+    await third.flush();
+    expect(server.events.at(-1)).toEqual({
+      events: [{ flag: 'checkout', variant: 'on', count: 3, at: 1_000_000 }],
+    });
+  });
+
+  it('back off after network errors and drop a batch the server refuses', async () => {
+    const t = clock();
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const fetchFn: typeof fetch = (input, init) => {
+      if (urlOf(input).endsWith('/events') && server.eventsStatus.length === 0 && failing) {
+        return Promise.reject(new TypeError('fetch failed'));
+      }
+      return server.fetch(input, init);
+    };
+    let failing = true;
+    const c = client(server, { now: t.now, fetch: fetchFn });
+    const a = await c.scope();
+    a.boolVariation('checkout', alice, false);
+    await a.flush();
+    failing = false;
+    t.advance(2000);
+    server.eventsStatus.push({ status: 400 });
+    const b = await c.scope();
+    await b.flush();
+    expect(server.events).toHaveLength(1);
+    const d = await c.scope();
+    d.boolVariation('checkout', alice, false);
+    await d.flush();
+    // The refused batch is gone; only the new count is sent.
+    expect(server.events.at(-1)).toEqual({ events: [expect.objectContaining({ count: 1 })] });
+  });
+
+  it('split large batches into requests the server accepts', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { maxEvents: 2500 });
+    const flags = await c.scope();
+    for (let i = 0; i < 2500; i++) flags.track('purchase', { key: `user-${i}` });
+    await flags.flush();
+    const sizes = server.events.map((e) => (e.conversions as unknown[]).length);
+    expect(sizes).toEqual([1000, 1000, 500]);
+  });
+
+  it('drop exposure keys past maxExposureKeys', async () => {
+    const flags = Array.from({ length: 3 }, (_, i) => flag(`f${i}`));
+    const server = new FakeServer(ruleset(flags));
+    const c = client(server, { maxExposureKeys: 2 });
+    const s = await c.scope();
+    for (const f of flags) s.boolVariation(f.key, alice, false);
+    await s.flush();
+    expect(c.dropped.exposures).toBe(1);
+    expect((server.events[0]?.events as unknown[]).length).toBe(2);
+  });
+
+  it('forget the oldest contexts past maxSeenContexts', async () => {
+    const server = new FakeServer(ruleset([split('experiment')]));
+    const c = client(server, { maxSeenContexts: 2 });
+    const s = await c.scope();
+    for (const key of ['a', 'b', 'c', 'a']) s.boolVariation('experiment', { key }, false);
+    await s.flush();
+    const keys = (server.events[0]?.exposures as { key: string }[]).map((e) => e.key);
+    // "a" was forgotten when "c" arrived, so it is reported again (the server keeps the first).
+    expect(keys).toEqual(['a', 'b', 'c']);
+    const t = await c.scope();
+    t.boolVariation('experiment', { key: 'a' }, false);
+    t.boolVariation('experiment', { key: 'b' }, false);
+    await t.flush();
+    expect((server.events[1]?.exposures as { key: string }[]).map((e) => e.key)).toEqual(['b']);
+  });
+
+  it('without a context, end() still sends', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server);
+    const s = await c.scope();
+    s.boolVariation('checkout', alice, false);
+    s.end();
+    await until(() => server.count('/sdk/v1/events') === 1);
+  });
+});
+
+describe('connect()', () => {
+  it('applies snapshots and verified patches, and writes them to the cache', async () => {
+    const t = clock();
+    const cache = memoryCache(t.now);
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { cache, now: t.now, maxAgeMs: 1000 });
+    const changes: unknown[] = [];
+    c.on('change', (e) => changes.push(e));
+    const stop = new AbortController();
+    const done = c.connect({ signal: stop.signal });
+    await until(() => server.streams.length === 1);
+    server.put();
+    await until(() => c.version === 1);
+    expect(c.streaming).toBe(true);
+    expect(c.status).toBe('ready');
+
+    server.patch('flag', 'checkout', flag('checkout', { enabled: false, version: 2 }));
+    await until(() => c.version === 2);
+    expect(c.checksum).toBe(server.ruleset.checksum);
+    expect(changes).toEqual([{ version: 2, flags: ['checkout'], segments: [] }]);
+    server.patch('segment', 'beta', {
+      key: 'beta',
+      included: ['alice'],
+      excluded: [],
+      rules: [],
+      version: 1,
+    });
+    await until(() => c.version === 3);
+    server.patch('segment', 'beta', null);
+    await until(() => c.version === 4);
+    expect(c.resyncs).toBe(0);
+
+    // While the stream is up, scopes never refresh, however old the last fetch.
+    t.advance(10_000);
+    const flags = await c.scope();
+    expect(flags.boolVariation('checkout', alice, true)).toBe(false);
+    expect(server.count('/sdk/v1/ruleset')).toBe(0);
+
+    // A cold isolate starts from the streamed copy.
+    await until(() => false, 20).catch(() => undefined);
+    const cold = client(server, { cache, now: t.now, maxAgeMs: 1000 });
+    expect((await cold.scope()).version).toBe(4);
+
+    stop.abort();
+    await done;
+    expect(c.streaming).toBe(false);
+  });
+
+  it('resumes with Last-Event-ID after a drop and falls back to polling meanwhile', async () => {
+    const t = clock();
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { now: t.now, maxAgeMs: 1000, reconnectMs: { initial: 5, max: 10 } });
+    const done = c.connect();
+    await until(() => server.streams.length === 1);
+    expect(server.stream.lastEventId).toBeNull();
+    server.put();
+    server.patch('flag', 'checkout', flag('checkout', { enabled: false, version: 2 }));
+    await until(() => c.version === 2);
+    t.advance(1000);
+    server.drop();
+    await until(() => server.streams.length === 2);
+    expect(server.stream.lastEventId).toBe('2');
+    // The ruleset had aged past maxAgeMs, so it was refreshed while reconnecting.
+    expect(server.count('/sdk/v1/ruleset')).toBe(1);
+    await c.close();
+    await done;
+  });
+
+  it('resyncs from scratch when a patch fails verification', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { reconnectMs: { initial: 5, max: 10 } });
+    const errors: Error[] = [];
+    c.on('error', (e) => errors.push(e));
+    const done = c.connect();
+    await until(() => server.streams.length === 1);
+    server.put();
+    await until(() => c.version === 1);
+    server.patch('flag', 'checkout', flag('checkout', { enabled: false }), 'e'.repeat(64));
+    // Anything after the bad patch on the same connection is ignored.
+    server.patch('flag', 'other', flag('other'));
+    await until(() => server.streams.length === 2);
+    expect(errors[0]).toBeInstanceOf(ChecksumError);
+    expect(c.resyncs).toBe(1);
+    expect(c.version).toBe(1);
+    expect(server.stream.lastEventId).toBeNull();
+    server.put();
+    await until(() => c.version === 3);
+    expect((await c.scope()).flagKeys().sort()).toEqual(['checkout', 'other']);
+
+    server.write('id: 4\nevent: patch\ndata: {"kind":"flag","key":"x","value":{"key":"x"}}\n\n');
+    await until(() => server.streams.length === 3);
+    expect(c.resyncs).toBe(2);
+    await c.close();
+    await done;
+  });
+
+  it('ignores events it does not know, malformed data and pings', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const warnings: string[] = [];
+    const c = client(server, { logger: { warn: (m) => warnings.push(m), error: () => undefined } });
+    const done = c.connect();
+    await until(() => server.streams.length === 1);
+    server.write(
+      'retry: 2000\n\n: ping\n\nevent: version\ndata: {}\n\nevent: put\ndata: {nope\n\n',
+    );
+    server.write('id: x\nevent: patch\ndata: {}\n\n');
+    server.put();
+    await until(() => c.version === 1);
+    expect(warnings).toEqual(['ignored a malformed stream event']);
+    await c.close();
+    await done;
+  });
+
+  it('reconnects when the stream goes silent', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { streamIdleTimeoutMs: 30, reconnectMs: { initial: 5, max: 10 } });
+    const done = c.connect();
+    await until(() => server.streams.length === 2);
+    await c.close();
+    await done;
+  });
+
+  it('retries after an error answer, and stops for a refused key', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    server.streamStatus.push(503);
+    const c = client(server, { reconnectMs: { initial: 5, max: 10 } });
+    const done = c.connect();
+    await until(() => server.streams.length === 1);
+    // The failed attempt fetched the ruleset the plain way.
+    expect(c.version).toBe(1);
+    server.streamStatus.push(401);
+    server.drop();
+    await done;
+    expect(c.streaming).toBe(false);
+
+    const errors: Error[] = [];
+    const refused = new EdgeClient({ sdkKey: 'fss_wrong', baseUrl: BASE, fetch: server.fetch });
+    clients.push(refused);
+    refused.on('error', (e) => errors.push(e));
+    await refused.connect();
+    expect(errors[0]).toBeInstanceOf(AuthError);
+  });
+
+  it('marks the ruleset stale while disconnected', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { reconnectMs: { initial: 50, max: 50 } });
+    const statuses: string[] = [];
+    c.on('status', (s) => statuses.push(s));
+    const done = c.connect();
+    await until(() => server.streams.length === 1);
+    server.put();
+    await until(() => c.version === 1);
+    server.drop();
+    await until(() => statuses.includes('stale'));
+    await until(() => server.streams.length === 2);
+    server.put();
+    await until(() => statuses.at(-1) === 'ready');
+    expect(statuses).toEqual(['ready', 'stale', 'ready']);
+    await c.close();
+    await done;
+  });
+});
+
+describe('a ruleset with a __proto__ key', () => {
+  it('is evaluated without the entry, as validateRuleset would leave it out', async () => {
+    const { checksum: _, ...plain } = ruleset([flag('checkout')]);
+    const text = JSON.stringify(plain).replace('"flags":{', '"flags":{"__proto__":{"x":1},');
+    const server = new FakeServer(JSON.parse(text) as typeof plain);
+    const flags = await client(server).scope();
+    expect(flags.flagKeys()).toEqual(['checkout']);
+    expect(flags.boolVariation('checkout', alice, false)).toBe(true);
+  });
+});

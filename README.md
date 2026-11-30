@@ -175,10 +175,39 @@ $ pnpm --filter @flagship/admin dev   # UI on :5173, proxying to a server on :80
 | ---------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@flagship/node`             | servers     | holds the ruleset, evaluates locally, SSE with resume, ETag polling fallback, exposure and `track()` batching; `parseWebhook()` checks a webhook's signature and age |
 | `@flagship/node/openfeature` | OpenFeature | `OpenFeature.setProvider(new FlagshipProvider({ sdkKey, baseUrl }))`                                                                                                 |
+| `@flagship/edge`             | edge        | Workers, Deno and other fetch-only runtimes; local evaluation, cold starts from a pluggable cache, events sent per request through `waitUntil`; 15 KB gzipped        |
 | `@flagship/browser`          | web apps    | client key; the server evaluates the user's context and the SDK caches the values for synchronous reads; refetches when the version changes                          |
 | `@flagship/core`             | everything  | model, validation, evaluator; also used by the admin UI's preview                                                                                                    |
 | `@flagship/admin-client`     | tooling     | the admin API over `fetch`, one typed method per operation, generated from `GET /api/openapi.json`; errors are `AdminApiError` with the server's code                |
 | `@flagship/cli`              | terminals   | the `flagship` command: profiles, flags, segments, change requests, `eval` with a trace, `export`, flags as code; `--json` everywhere                                |
+
+### Edge runtimes
+
+`@flagship/edge` needs only `fetch`, Web Streams and Web Crypto, and imports the evaluator from `@flagship/core/evaluator`, which leaves zod out: minified it is 44 KB, 15 KB gzipped.
+
+```ts
+import { EdgeClient, webCache } from '@flagship/edge';
+
+let client: EdgeClient | undefined;
+
+export default {
+  async fetch(request: Request, env: { FLAGSHIP_SDK_KEY: string }, ctx: ExecutionContext) {
+    client ??= new EdgeClient({
+      sdkKey: env.FLAGSHIP_SDK_KEY,
+      baseUrl: 'https://flags.example.com',
+      cache: webCache(caches.default), // or kvCache(env.FLAGS_KV), or memoryCache()
+    });
+    return client.run(ctx, (flags) => {
+      const user = { key: request.headers.get('x-user-id') ?? 'anonymous' };
+      return new Response(flags.boolVariation('new-checkout', user, false) ? 'new' : 'old');
+    });
+  },
+};
+```
+
+- **Cold starts.** A new isolate takes the ruleset from memory, then from the cache, then from the server. Only the last case waits on the network, at most `requestTimeoutMs` (5 s). Every copy is verified before it is used: its shape, then its checksum. A copy older than `maxAgeMs` (30 s) is still served while one conditional request refreshes it in the background, and the result goes back into the cache. The cache key is a hash of the server URL and the SDK key. The key itself is never stored.
+- **Request scopes.** `client.scope(ctx)` (or `client.run(ctx, handler)`) evaluates against the ruleset that was current when the request began, so one request never sees a flag change halfway through. The scope collects that request's exposure counts, first exposures and `track()` conversions, and `end()` sends them through `ctx.waitUntil`. No timers run between requests. If a send fails, the events wait in a bounded buffer and go out with a later request, after a backoff or the server's `Retry-After`.
+- **Streaming.** Where a connection may outlive a request (Deno, Bun, a Durable Object), `client.connect({ signal })` holds `/sdk/v1/stream` open. It applies verified patches, resumes with `Last-Event-ID`, reconnects with jittered backoff and writes each change to the cache. While the stream is up, scopes never refresh.
 
 ### Local overrides and offline files
 
@@ -494,6 +523,7 @@ packages/conformance   JSON cases every evaluator must pass, and the runner
 packages/stats         distributions, Welch's t-test, delta-method lift and the sample ratio check
 packages/sdk-node      Node SDK and OpenFeature provider
 packages/sdk-browser   browser SDK
+packages/sdk-edge      edge SDK: fetch, Web Streams and Web Crypto only
 packages/admin-client  typed admin API client, generated from the OpenAPI document
 packages/cli           the flagship command line
 apps/server            Fastify server: admin API, SDK endpoints, streaming hub, scheduler, exposures
