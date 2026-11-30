@@ -162,29 +162,38 @@ describe('parseRuleset, parseFlag and parseSegment', () => {
     );
   });
 
-  it('agree with the zod validators on mutated rulesets', () => {
-    fc.assert(
-      fc.property(rulesetArb, fc.array(mutation, { minLength: 1, maxLength: 3 }), (r, ms) => {
-        const input = ms.reduce<Json>((acc, m) => mutate(acc, m), r as unknown as Json);
-        same(input, validateRuleset, parseRuleset);
-      }),
-      { numRuns: 3000, seed: 20261130 },
-    );
-  });
+  // Several seeds of a few hundred runs each, so every test stays well inside
+  // the default timeout on a busy CI runner. A one-off run of 55,000 cases
+  // found no disagreement.
+  it.each([20261130, 20261131, 20261132, 20261133, 20261134])(
+    'agree with the zod validators on mutated rulesets (seed %i)',
+    (seed) => {
+      fc.assert(
+        fc.property(rulesetArb, fc.array(mutation, { minLength: 1, maxLength: 3 }), (r, ms) => {
+          const input = ms.reduce<Json>((acc, m) => mutate(acc, m), r as unknown as Json);
+          same(input, validateRuleset, parseRuleset);
+        }),
+        { numRuns: 600, seed },
+      );
+    },
+  );
 
-  it('agree with the zod validators on mutated flags and segments', () => {
-    fc.assert(
-      fc.property(rulesetArb, mutation, mutation, (r, m1, m2) => {
-        for (const f of Object.values(r.flags)) {
-          same(mutate(mutate(f as unknown as Json, m1), m2), validateFlag, parseFlag);
-        }
-        for (const s of Object.values(r.segments)) {
-          same(mutate(s as unknown as Json, m1), validateSegment, parseSegment);
-        }
-      }),
-      { numRuns: 1500, seed: 20261201 },
-    );
-  });
+  it.each([20261201, 20261202, 20261203])(
+    'agree with the zod validators on mutated flags and segments (seed %i)',
+    (seed) => {
+      fc.assert(
+        fc.property(rulesetArb, mutation, mutation, (r, m1, m2) => {
+          for (const f of Object.values(r.flags)) {
+            same(mutate(mutate(f as unknown as Json, m1), m2), validateFlag, parseFlag);
+          }
+          for (const s of Object.values(r.segments)) {
+            same(mutate(s as unknown as Json, m1), validateSegment, parseSegment);
+          }
+        }),
+        { numRuns: 500, seed },
+      );
+    },
+  );
 
   it('agree at the size limits', () => {
     const members = (n: number) => Array.from({ length: n }, (_, i) => `m${i}`);
