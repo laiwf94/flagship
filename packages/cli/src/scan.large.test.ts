@@ -72,9 +72,11 @@ beforeAll(() => {
   generateMs = performance.now() - started;
 }, 300_000);
 
+// Deleting the tree takes about as long as writing it, so it gets the same budget; neither
+// counts towards the scan's own limit.
 afterAll(() => {
   rmSync(root, { recursive: true, force: true });
-});
+}, 300_000);
 
 describe('scanning a 100,000-file repository', () => {
   it(`finds every reference in under ${BUDGET_MS / 1000} seconds`, async () => {
