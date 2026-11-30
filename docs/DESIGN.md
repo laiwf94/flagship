@@ -782,6 +782,25 @@ as drift), and an editor can hand the flag back to the console (`DELETE .../mana
 lock is in the console, not the API: the API's own version checks already protect edits, and
 the record lets plan report anything that went around the file.
 
+### The sample repository
+
+`examples/flags-as-code` is what a service repository looks like once its flags are code, and
+the end of `examples/demo.sh` runs it against the Docker stack. Everything its CI does is in
+`ci.sh`, which the workflow calls and the demo calls the same way, so the demo tests the
+sample's CI rather than a copy of it. Pull requests and the daily drift check use a token that
+can read flags and upload code references but not write flags; only the `main` job, in its own
+GitHub environment, holds the token that applies. The accessor check runs first and needs no
+token, so a pull request that changes `flags.yaml` without regenerating `src/flags.ts` fails
+before anything is read from the server. `main` plans with `--out` and applies that file, so
+the applied plan is the one in the log, and two pushes in a row apply one after the other
+(a concurrency group) instead of racing; if they did race, the second would stop on the version
+check. Both plan with `--prune`, so deleting a flag from the file is reviewed as an archive.
+
+The accessors and code references meet in one place: the app never names a key, it calls
+`flags.searchV2(...)`, so the keys `flagship scan` finds are in the generated module. Removing a
+flag is still safe, because regenerating drops the accessor and the compiler reports every
+call to it; the Code tab shows that the module still names the flag until then.
+
 ## Code references
 
 `flagship scan` walks the repository on the main thread and hands batches of 128 paths to worker

@@ -1,0 +1,70 @@
+# Flags as code for this repository: every pull request shows the plan for
+# flags.yaml and checks the generated accessors, main applies the file, and a
+# daily run fails if someone changed a managed flag outside the file.
+#
+# Set the repository variable FLAGSHIP_SERVER and two secrets, both tokens for
+# this project only (Settings > API tokens in the flagship console):
+#   FLAGSHIP_PLAN_TOKEN   flags:read, projects:read, change-requests:read, code-references:write
+#   FLAGSHIP_APPLY_TOKEN  the same plus flags:write and change-requests:write
+# The apply job runs in the flags environment, so it can require a reviewer.
+name: flags
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 6 * * *'
+
+permissions:
+  contents: read
+
+env:
+  FLAGSHIP_SERVER: ${{ vars.FLAGSHIP_SERVER }}
+  # Pin a release tag here once you depend on it.
+  FLAGSHIP_REF: main
+
+jobs:
+  plan:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    env:
+      FLAGSHIP_TOKEN: ${{ secrets.FLAGSHIP_PLAN_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the flagship CLI
+        run: bash ci.sh install
+      - name: Plan
+        if: github.event_name == 'pull_request'
+        run: bash ci.sh pull-request
+      - name: Drift check
+        if: github.event_name == 'schedule'
+        run: bash ci.sh drift
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: flagship-plan
+          path: plan.json
+
+  apply:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: flags
+    # One apply at a time; a second waits instead of racing the first.
+    concurrency:
+      group: flagship-apply
+      cancel-in-progress: false
+    env:
+      FLAGSHIP_TOKEN: ${{ secrets.FLAGSHIP_APPLY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the flagship CLI
+        run: bash ci.sh install
+      - name: Plan and apply
+        run: bash ci.sh main

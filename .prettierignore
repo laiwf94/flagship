@@ -4,3 +4,5 @@ pnpm-lock.yaml
 playwright-report/
 test-results/
 docs/screenshots/
+# Written by flagship codegen and checked byte for byte with --check.
+examples/flags-as-code/src/flags.ts

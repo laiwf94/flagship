@@ -1,0 +1,16 @@
+{
+  "name": "flagship-example-flags-as-code",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/app.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@flagship/node": "workspace:*"
+  },
+  "devDependencies": {
+    "@flagship/cli": "workspace:*"
+  }
+}

@@ -4,7 +4,14 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['**/dist/**', '**/coverage/**', '**/playwright-report/**', '**/test-results/**'],
+    ignores: [
+      '**/dist/**',
+      '**/coverage/**',
+      '**/playwright-report/**',
+      '**/test-results/**',
+      // Written by flagship codegen and checked byte for byte with --check.
+      'examples/flags-as-code/src/flags.ts',
+    ],
   },
   js.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
@@ -61,5 +68,9 @@ export default tseslint.config(
       ),
     },
     rules: { 'no-console': 'off', 'no-empty': ['error', { allowEmptyCatch: true }] },
+  },
+  {
+    files: ['examples/**/*.ts'],
+    rules: { 'no-console': 'off' },
   },
 );

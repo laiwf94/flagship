@@ -4,6 +4,61 @@ Notable changes to flagship. Each entry links the roadmap issue it belongs to.
 
 ## Unreleased
 
+### Developer workflow ([#30](https://github.com/laiwf94/flagship/issues/30), 2026-11-30 to 2026-12-06)
+
+Upgrading runs two migrations (`019_flags_managed_by`, `020_code_references`) on start.
+Nothing else changes for existing installs; SDK answers gain a header and a field.
+
+#### Added
+
+- `GET /api/openapi.json`: an OpenAPI 3.1 document built from the Zod schemas every `/api`
+  route now declares (operation id, summary, path, query and body schemas, success statuses,
+  scope and role). The server refuses to start with a route that has no declaration, so the
+  document can't fall behind; a test fails when the live document differs from the committed
+  `packages/admin-client/openapi.json`.
+- `@flagship/admin-client`: a typed client generated from that document, one method per
+  operation, over `fetch` with a bearer token or a session (CSRF added on writes), with errors
+  as `AdminApiError`.
+- `@flagship/cli`, the `flagship` command on `node:util` `parseArgs`: `login` with sessions or
+  API tokens in profiles written with mode 0600 (and refused if other users can read them),
+  `profile`, `flag` (`list`, `get`, `create`, `update`, `on`, `off`, `target`, `archive`,
+  `restore`), `segment`, `cr` (change requests from proposal to apply and rebase), `eval` with
+  a step-by-step trace from the new `explain()` in `@flagship/core`, and `export`. Every command
+  takes `--json`; exit status 0, 1 for failures and 2 for bad arguments; edits send the version
+  they read, so concurrent changes get `409`.
+- Flags as code: `flagship plan`, `apply` and `pull` over a YAML flags file read by a strict
+  YAML subset parser in `@flagship/core` with line-numbered errors. Plans mark changes made
+  outside the file as drift, validate the resulting rulesets before anything is written, and
+  `--check` exits 3 for CI; apply writes with version preconditions in phases, proposes a
+  change request once for protected environments, and writes nothing when nothing changed.
+  `PUT/DELETE /api/projects/:p/flags/:f/managed-by` records the file, and the console locks a
+  managed flag apart from its kill switch. `GET /api/projects/:p` lets project-scoped tokens
+  read environments.
+- Code references: `flagship scan` finds flag keys across a repository on worker threads,
+  honouring `.gitignore` as git does, and uploads them per branch to
+  `PUT /api/projects/:p/code-references` (new scope `code-references:write`); the flag page has
+  a Code tab with links to each line, and `flagship refs` lists, shows and deletes branches.
+- Typed accessors: `flagship codegen` writes TypeScript (`serverFlags`, `browserFlags`, string
+  flags typed as the union of their values) or gofmt-formatted Go from the server or a flags
+  file, with `--check` exiting 3 when the file on disk is stale.
+- Local overrides and offline files in `@flagship/node` (`overrides`, `overridesFile`,
+  `offlineFile`, re-read on change) and `@flagship/browser` (`overrides`, `offline`). Overrides
+  apply only when the server says the key's environment is not protected: SDK routes send
+  `x-flagship-environment-protected`, and `/evaluate` and `/environment` carry `protected`.
+- [`examples/flags-as-code`](examples/flags-as-code): a sample repository with a flags file,
+  generated accessors, an app using them, a `ci.sh` and a GitHub Actions workflow that checks
+  the accessors and plans on pull requests with a read token, applies the saved plan on
+  `main` with a write token, and checks for drift daily. `examples/demo.sh` now ends by running
+  it against the Docker stack: apply, a pull request caught on stale accessors and then
+  planned without writing, a refused apply with the plan token, both branches' code
+  references, the merge reaching the app over SSE, and a console kill switch reported as
+  drift and undone by the next apply.
+
+#### Changed
+
+- CI installs Go 1.24 in the check job to build, vet and test the generated Go.
+- The compose demo builds the admin client and CLI along with the SDK.
+
 ### Automation and integrations ([#29](https://github.com/laiwf94/flagship/issues/29), 2026-11-23 to 2026-11-29)
 
 Upgrading runs five migrations (`014_event_bus`, `015_webhooks`, `016_webhook_replays`,

@@ -1,0 +1,36 @@
+# The flags this service owns. CI plans this file on every pull request and
+# applies it on main; edit it here rather than in the console.
+version: 1
+project: default
+source: examples/flags-as-code/flags.yaml
+flags:
+  search-v2:
+    name: Search v2
+    description: The rewritten search backend
+    environments:
+      development:
+        enabled: true
+        rules:
+          - id: staff
+            clauses:
+              - { attribute: email, operator: endsWith, values: ['@example.com'] }
+            serve: on
+        fallthrough: off
+      production:
+        enabled: true
+        fallthrough: off
+  checkout-theme:
+    name: Checkout theme
+    type: string
+    variants:
+      - { key: classic, value: classic }
+      - { key: compact, value: compact }
+    environments:
+      development:
+        enabled: true
+        offVariant: classic
+        fallthrough: compact
+      production:
+        enabled: true
+        offVariant: classic
+        fallthrough: classic

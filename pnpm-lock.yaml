@@ -156,6 +156,16 @@ importers:
         specifier: 12.2.0
         version: 12.2.0
 
+  examples/flags-as-code:
+    dependencies:
+      '@flagship/node':
+        specifier: workspace:*
+        version: link:../../packages/sdk-node
+    devDependencies:
+      '@flagship/cli':
+        specifier: workspace:*
+        version: link:../../packages/cli
+
   examples/node-app:
     dependencies:
       '@flagship/node':

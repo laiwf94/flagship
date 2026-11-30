@@ -15,6 +15,10 @@
 # with the SDK, refuses a forged request, and recognises a replay; and a
 # guarded rollout whose new checkout fails ten times as often, so its error
 # rate guard rolls the plan back while the receiver hears about it.
+# Last, flags as code with the sample repository in examples/flags-as-code: its
+# CI script applies flags.yaml on main, a pull request's plan catches stale
+# typed accessors and changes nothing, merging it reaches the shop app over SSE
+# through the generated accessors, and a console kill switch shows up as drift.
 # Needs Docker, Node 22 and pnpm. Leaves the stack running; stop it with
 #   docker compose --profile multi down -v
 set -euo pipefail
@@ -34,8 +38,9 @@ CLOG=$WORK/checkout.log
 APP_PID=
 RECEIVER_PID=
 CHECKOUT_PID=
+SHOP_PID=
 cleanup() {
-  for pid in $APP_PID $RECEIVER_PID $CHECKOUT_PID; do kill "$pid" 2>/dev/null || true; done
+  for pid in $APP_PID $RECEIVER_PID $CHECKOUT_PID $SHOP_PID; do kill "$pid" 2>/dev/null || true; done
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -43,7 +48,7 @@ trap cleanup EXIT
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 fail() {
   echo "FAILED: $*"
-  for f in "$LOG" "$RLOG" "$CLOG"; do [[ -s $f ]] && { echo "--- $(basename "$f")"; cat "$f"; }; done
+  for f in "$LOG" "$RLOG" "$CLOG" "${SHOP_LOG:-}"; do [[ -s $f ]] && { echo "--- $(basename "$f")"; cat "$f"; }; done
   exit 1
 }
 json() { node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s)$1))"; }
@@ -51,7 +56,7 @@ ms() { node -e 'console.log(Math.round(performance.timeOrigin + performance.now(
 
 step "Build the SDK and start Postgres and two flagship instances"
 pnpm install --frozen-lockfile >/dev/null
-pnpm --filter @flagship/core --filter @flagship/node build >/dev/null
+pnpm --filter @flagship/core --filter @flagship/node --filter @flagship/admin-client --filter @flagship/cli build >/dev/null
 docker compose up -d --build --wait
 echo "A $A/readyz $(curl -fsS "$A/readyz")"
 echo "B $B/readyz $(curl -fsS "$B/readyz")"
@@ -462,5 +467,152 @@ NEXT=$(api POST "$P/flags/$GUARD_FLAG/environments/production/rollout-plans" \
   json '.id') || fail "the rolled-back plan still holds the flag"
 api POST "$P/flags/$GUARD_FLAG/environments/production/rollout-plans/$NEXT/cancel" '{}' >/dev/null
 echo "the flag is free again: a new plan started and was cancelled"
+
+step "Flags as code: the sample repository in examples/flags-as-code, with two CI tokens"
+# token NAME SCOPES: a token for the default project, valid for a day; prints the secret.
+token() {
+  api POST /api/tokens "{\"name\":\"$1\",\"scopes\":$2,\"project\":\"default\",\"expiresInDays\":1}" | json '.secret'
+}
+PLAN_TOKEN=$(token "shop CI plan $RUN" '["flags:read","projects:read","change-requests:read","code-references:write"]')
+APPLY_TOKEN=$(token "shop CI apply $RUN" \
+  '["flags:read","flags:write","projects:read","change-requests:read","change-requests:write","code-references:write"]')
+echo "plan token ${PLAN_TOKEN:0:10}… (read and code references), apply token ${APPLY_TOKEN:0:10}… (also writes)"
+SHOP=$WORK/shop
+SHOP_LOG=$WORK/shop.log
+mkdir "$SHOP"
+cp -r examples/flags-as-code/. "$SHOP"
+rm -rf "$SHOP/node_modules" "$SHOP/plan.json"
+# The app resolves @flagship/node through the workspace's install.
+ln -s "$PWD/examples/flags-as-code/node_modules" "$SHOP/node_modules"
+export FLAGSHIP_SERVER=$A FLAGSHIP_CLI="node $PWD/packages/cli/dist/bin.js"
+read -ra FLAGSHIP <<<"$FLAGSHIP_CLI"
+git_shop() { git -C "$SHOP" -c user.name='Demo' -c user.email='demo@example.com' "$@"; }
+git_shop init -q -b main
+echo node_modules >>"$SHOP/.git/info/exclude"
+git_shop remote add origin https://github.com/example/shop.git
+git_shop add -A
+git_shop commit -qm 'Manage the shop flags as code'
+# ci MODE TOKEN: the sample's CI script as its workflow runs it; prints its output
+# and keeps the exit status in $CI_STATUS.
+ci() {
+  CI_STATUS=0
+  FLAGSHIP_TOKEN=$2 bash "$SHOP/ci.sh" "$1" >"$WORK/ci.log" 2>&1 || CI_STATUS=$?
+  sed 's/^/  | /' "$WORK/ci.log"
+}
+
+step "Push to main: CI checks the accessors, applies flags.yaml and uploads code references"
+ci main "$APPLY_TOKEN"
+((CI_STATUS == 0)) || fail "ci.sh main exited with $CI_STATUS"
+ci drift "$PLAN_TOKEN"
+((CI_STATUS == 0)) || fail "the server does not match flags.yaml right after apply ($CI_STATUS)"
+grep -q 'No changes' "$WORK/ci.log" || fail "the drift check found changes after apply"
+echo "the drift check passes: the server matches the file"
+
+step "The shop app on B reads them through the generated typed accessors"
+(cd "$SHOP" && FLAGSHIP_SDK_KEY=$KEY FLAGSHIP_URL=$B exec node src/app.ts) >"$SHOP_LOG" 2>&1 &
+SHOP_PID=$!
+wait_in "$SHOP_LOG" '\[shop\] ready'
+grep -q 'staff-1: search v1, classic checkout; customer-1: search v1, classic checkout' "$SHOP_LOG" ||
+  fail "the shop app does not serve what flags.yaml says for production"
+
+step "A pull request: search v2 for staff in production, the compact checkout, a new flag"
+git_shop checkout -q -b staff-search-v2
+node - "$SHOP/flags.yaml" <<'JS'
+const fs = require('node:fs');
+const file = process.argv[2];
+let text = fs.readFileSync(file, 'utf8');
+const edit = (from, to) => {
+  if (!text.includes(from)) throw new Error(`flags.yaml has no ${JSON.stringify(from)}`);
+  text = text.replace(from, to);
+};
+// search-v2 in production: the staff rule development already has.
+edit(
+  '      production:\n        enabled: true\n        fallthrough: off\n',
+  [
+    '      production:',
+    '        enabled: true',
+    '        rules:',
+    '          - id: staff',
+    '            clauses:',
+    "              - { attribute: email, operator: endsWith, values: ['@example.com'] }",
+    '            serve: on',
+    '        fallthrough: off',
+    '',
+  ].join('\n'),
+);
+// checkout-theme in production: everyone gets compact.
+edit('        offVariant: classic\n        fallthrough: classic\n', '        offVariant: classic\n        fallthrough: compact\n');
+text += [
+  '  free-shipping:',
+  '    name: Free shipping',
+  '    environments:',
+  '      production:',
+  '        enabled: false',
+  '',
+].join('\n');
+fs.writeFileSync(file, text);
+JS
+git_shop commit -qam 'Search v2 for staff, compact checkout and a free shipping flag'
+ci pull-request "$PLAN_TOKEN"
+((CI_STATUS == 3)) || fail "CI did not catch the stale accessors ($CI_STATUS)"
+grep -q 'src/flags.ts' "$WORK/ci.log" || fail "the stale accessor check does not name the file"
+echo "CI fails: flags.yaml has a flag src/flags.ts does not, so the build would not know it"
+(cd "$SHOP" && "${FLAGSHIP[@]}" codegen --file flags.yaml --out src/flags.ts)
+grep -q 'freeShipping' "$SHOP/src/flags.ts" || fail "codegen did not add freeShipping"
+git_shop commit -qam 'Regenerate the flag accessors'
+ci pull-request "$PLAN_TOKEN"
+((CI_STATUS == 0)) || fail "ci.sh pull-request exited with $CI_STATUS"
+for want in 'flag free-shipping' 'compact'; do
+  grep -q -- "$want" "$WORK/ci.log" || fail "the plan does not mention: $want"
+done
+echo "the plan above is what reviewers see in the job summary; nothing was written"
+[[ $(api GET "$P/flags/checkout-theme" | json '.environments.production.fallthrough.variant') == classic ]] ||
+  fail "planning a pull request changed production"
+code=0
+(cd "$SHOP" && FLAGSHIP_TOKEN=$PLAN_TOKEN "${FLAGSHIP[@]}" apply flags.yaml >/dev/null 2>"$WORK/apply.err") || code=$?
+echo "the plan token trying to apply: exit $code, $(head -1 "$WORK/apply.err")"
+((code == 1)) || fail "the plan token was able to apply"
+(cd "$SHOP" && FLAGSHIP_TOKEN=$PLAN_TOKEN "${FLAGSHIP[@]}" refs get search-v2 -p default) | sed 's/^/  | /' | tee "$WORK/refs.txt"
+grep -q 'staff-search-v2' "$WORK/refs.txt" && grep -q ' main' "$WORK/refs.txt" ||
+  fail "code references are missing a branch"
+grep -q 'src/flags.ts' "$WORK/refs.txt" || fail "code references do not include the accessor module"
+
+step "Merge it: CI on main applies the plan, and the app follows over SSE"
+git_shop checkout -q main
+git_shop merge -q --ff-only staff-search-v2
+mark_shop=$(wc -l <"$SHOP_LOG")
+ci main "$APPLY_TOKEN"
+((CI_STATUS == 0)) || fail "ci.sh main exited with $CI_STATUS"
+# shop_wait PATTERN: wait for the shop app to print PATTERN after the last merge or edit.
+shop_wait() {
+  local start
+  start=$(date +%s)
+  until tail -n +"$((mark_shop + 1))" "$SHOP_LOG" | grep -q -- "$1"; do
+    (($(date +%s) - start > 30)) && fail "timed out waiting for the shop app to print: $1"
+    sleep 0.1
+  done
+  tail -n +"$((mark_shop + 1))" "$SHOP_LOG" | grep -- "$1" | tail -1
+}
+shop_wait 'staff-1: search v2, compact checkout; customer-1: search v1, compact checkout'
+api GET "$P/audit?flag=checkout-theme&limit=5" |
+  json '.entries.filter(e => e.action !== "flag.code.manage").slice(0, 1).map(e => "audit: " + e.action + " by " + e.actor + ": " + e.reason).join("")'
+
+step "Drift: someone uses the kill switch in the console; the daily check catches it"
+mark_shop=$(wc -l <"$SHOP_LOG")
+api POST "$P/flags/search-v2/environments/production/kill-switch" '{"enabled":false}' >/dev/null
+shop_wait 'staff-1: search v1'
+ci drift "$PLAN_TOKEN"
+((CI_STATUS == 3)) || fail "the drift check did not fail on a console edit ($CI_STATUS)"
+grep -q 'drift' "$WORK/ci.log" || fail "the plan does not mark the console edit as drift"
+mark_shop=$(wc -l <"$SHOP_LOG")
+ci main "$APPLY_TOKEN"
+((CI_STATUS == 0)) || fail "ci.sh main exited with $CI_STATUS"
+shop_wait 'staff-1: search v2, compact checkout'
+echo "applying the file again put search v2 back for staff"
+kill "$SHOP_PID" 2>/dev/null || true
+for t in $(api GET /api/tokens | json ".tokens.filter(t => t.name.endsWith(' $RUN') && !t.revoked).map(t => t.id).join(' ')"); do
+  curl -fsS -o /dev/null -b "$JAR" -H "x-csrf-token: $CSRF" -X DELETE "$A/api/tokens/$t"
+done
+echo "both CI tokens revoked"
 
 step "Done. Admin UI: $A or $B (admin@example.com / $PASSWORD)"
