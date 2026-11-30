@@ -485,6 +485,10 @@ rm -rf "$SHOP/node_modules" "$SHOP/plan.json"
 # The app resolves @flagship/node through the workspace's install.
 ln -s "$PWD/examples/flags-as-code/node_modules" "$SHOP/node_modules"
 export FLAGSHIP_SERVER=$A FLAGSHIP_CLI="node $PWD/packages/cli/dist/bin.js"
+# The sample is its own repository: when the demo itself runs in GitHub Actions, the
+# runner's repository, branch and commit must not stand in for the sample's git checkout.
+unset GITHUB_ACTIONS GITHUB_REPOSITORY GITHUB_SERVER_URL GITHUB_REF_NAME GITHUB_REF_TYPE \
+  GITHUB_HEAD_REF GITHUB_SHA GITHUB_STEP_SUMMARY GITHUB_ENV
 read -ra FLAGSHIP <<<"$FLAGSHIP_CLI"
 git_shop() { git -C "$SHOP" -c user.name='Demo' -c user.email='demo@example.com' "$@"; }
 git_shop init -q -b main
