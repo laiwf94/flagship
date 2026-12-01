@@ -562,6 +562,61 @@ Deno process holding the stream keeps every short-lived isolate's cold start cur
 `portable.test.ts` rejects Node modules, `process`, `Buffer`, `setInterval` and `unref` in the
 source. The package compiles with no Node types, against the DOM library only.
 
+## The Go server SDK
+
+`sdk/go` is a Go module with no dependencies outside the standard library. Its first part is
+a port of `packages/core`: the ruleset model, validation (`ParseRuleset`, `ParseFlag`,
+`ParseSegment`) and the evaluator (`Evaluate`, `EvaluateAll`), with MurmurHash3 bucketing, the
+semver rules and the regex engine. Streaming, polling and events come next.
+
+**Same answers, not similar ones.** A Go service and a Node service must put a user in the same
+bucket and reject the same ruleset with the same message, so the port follows JavaScript where
+Go would differ by default:
+
+- **Lengths** are counted in UTF-16 units, as `String.length` counts them. Limits such as
+  1,024 characters per clause value mean the same thing in both SDKs.
+- **Key order.** A small JSON decoder keeps object keys in `Object.keys` order: array-index
+  keys first, ascending, then the others in the order they appear. A repeated key keeps its
+  first position and its last value, as in `JSON.parse`. Issues come out in the same order.
+- **Numbers too large for a double** decode to ±Infinity, as in `JSON.parse`. Validation then
+  rejects them with the same message. `encoding/json` would fail the whole document instead.
+- **Numbers become strings** with JavaScript's `Number::toString` rules: shortest round-trip
+  digits, and exponent form below 1e-6 and from 1e21. This matters when a split is bucketed
+  by a numeric attribute.
+- **The JSON size** of a variant is the length of what `JSON.stringify` would write.
+- **The regex engine** is the TypeScript one, ported: the same parser with the same errors and
+  positions, the same Thompson NFA and Pike VM. Go's `regexp` is linear time too, but it
+  accepts a different syntax and its `\s` is a different set.
+
+A lone surrogate is the one input the two can't share: a Go string can't hold one, so it
+decodes as U+FFFD. MurmurHash3 already hashes it that way on both sides.
+
+**Proof.** `packages/core/src/goSdk.test.ts` runs in the normal test suite. Seeded generators
+produce about 60,000 checks from the TypeScript implementation. The Go tests must reproduce
+every one exactly, and `gofmt` and `go vet` must pass. The vectors cover:
+
+- MurmurHash3, including lone surrogates, and buckets;
+- number formatting;
+- semver parsing on both sides of the length limit, and ordering;
+- 5,000 patterns, half random characters and half from the supported grammar, each with
+  inputs including ones at the 1,024-unit edge;
+- validation of generated rulesets and of randomly mutated rulesets, flags and segments.
+  These use the mutations that hold `shape.ts` to zod. Hand-written JSON adds repeated keys,
+  array-index keys, `__proto__` and 1e400. Issue lists must match path for path and message
+  for message, in order;
+- evaluations of 250 generated rulesets, some split by an attribute, for 12 generated contexts
+  each, including invalid ones. The reason, variant, value, rule id and error message must
+  all match.
+
+When a part is broken on purpose, the test fails and names the mismatch. Examples: key order
+ignored, or the semver length limit moved.
+
+**Parsed once, evaluated often.** Parsing indexes segment members into sets and compiles every
+`matches` pattern. Evaluation then doesn't touch the parser. The prerequisite stack lives in a
+fixed array, MurmurHash3 hashes the salt and value in place rather than joining them, and the
+Pike VM takes its thread lists from a pool. Allocation counts and benchmarks are a later task
+this week.
+
 ## Browsers get values, not rules
 
 Browser and mobile apps can't be trusted with rules: a rule like
