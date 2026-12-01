@@ -5,6 +5,7 @@ import { stat } from 'node:fs/promises';
 import {
   RulesetDigest,
   evaluate,
+  evaluateAll,
   keySchema,
   own,
   parseYaml,
@@ -17,6 +18,7 @@ import {
   type Ruleset,
   type Segment,
 } from '@flagship/core';
+import type { Bootstrap, BootstrapFlag } from './bootstrap.js';
 import { SseParser, type SseMessage } from './sse.js';
 
 type JsonValue = Flag['variants'][number]['value'];
@@ -455,6 +457,33 @@ export class FlagshipClient extends EventEmitter<Events> {
     if (value !== undefined) c.value = value;
     this.conversions.push(c);
     return true;
+  }
+
+  /**
+   * The client-side flags evaluated for `context`, for a page rendered on the
+   * server to pass to the browser SDK (see `serializeBootstrap`). It holds
+   * exactly what the server would answer the browser with: values, variants
+   * and reasons, no rules, and no overrides, since a browser could not keep
+   * serving them after its first fetch. Records no exposures: the browser
+   * does once it shows a value. Undefined until a ruleset has loaded.
+   */
+  bootstrap(context: Context): Bootstrap | undefined {
+    if (this.ruleset === undefined) return undefined;
+    const flags: Record<string, BootstrapFlag> = {};
+    for (const [key, e] of Object.entries(
+      evaluateAll(this.ruleset, context, (flag) => flag.clientSide),
+    )) {
+      Object.defineProperty(flags, key, {
+        value:
+          e.reason === 'ERROR'
+            ? { reason: e.reason, errorCode: e.errorCode }
+            : { value: e.value, variant: e.variant, reason: e.reason },
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return { version: this.ruleset.version, contextKey: context.key, flags };
   }
 
   /** Keys of the flags in the current ruleset. */

@@ -9,6 +9,7 @@ COPY packages/conformance/package.json packages/conformance/
 COPY packages/sdk-node/package.json packages/sdk-node/
 COPY packages/sdk-browser/package.json packages/sdk-browser/
 COPY packages/sdk-edge/package.json packages/sdk-edge/
+COPY packages/sdk-react/package.json packages/sdk-react/
 COPY packages/admin-client/package.json packages/admin-client/
 COPY packages/cli/package.json packages/cli/
 COPY apps/server/package.json apps/server/

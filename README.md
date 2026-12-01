@@ -177,6 +177,7 @@ $ pnpm --filter @flagship/admin dev   # UI on :5173, proxying to a server on :80
 | `@flagship/node/openfeature` | OpenFeature | `OpenFeature.setProvider(new FlagshipProvider({ sdkKey, baseUrl }))`                                                                                                 |
 | `@flagship/edge`             | edge        | Workers, Deno and other fetch-only runtimes; local evaluation, cold starts from a pluggable cache, events sent per request through `waitUntil`; 15 KB gzipped        |
 | `@flagship/browser`          | web apps    | client key; the server evaluates the user's context and the SDK caches the values for synchronous reads; refetches when the version changes                          |
+| `@flagship/react`            | React       | `FlagshipProvider`, `useFlag`, `useFlagDetail` and `useFlags` over `@flagship/browser`; server-rendered pages hydrate from `@flagship/node` bootstrap values         |
 | `@flagship/core`             | everything  | model, validation, evaluator; also used by the admin UI's preview                                                                                                    |
 | `@flagship/admin-client`     | tooling     | the admin API over `fetch`, one typed method per operation, generated from `GET /api/openapi.json`; errors are `AdminApiError` with the server's code                |
 | `@flagship/cli`              | terminals   | the `flagship` command: profiles, flags, segments, change requests, `eval` with a trace, `export`, flags as code; `--json` everywhere                                |
@@ -208,6 +209,50 @@ export default {
 - **Cold starts.** A new isolate takes the ruleset from memory, then from the cache, then from the server. Only the last case waits on the network, at most `requestTimeoutMs` (5 s). Every copy is verified before it is used: its shape, then its checksum. A copy older than `maxAgeMs` (30 s) is still served while one conditional request refreshes it in the background, and the result goes back into the cache. The cache key is a hash of the server URL and the SDK key. The key itself is never stored.
 - **Request scopes.** `client.scope(ctx)` (or `client.run(ctx, handler)`) evaluates against the ruleset that was current when the request began, so one request never sees a flag change halfway through. The scope collects that request's exposure counts, first exposures and `track()` conversions, and `end()` sends them through `ctx.waitUntil`. No timers run between requests. If a send fails, the events wait in a bounded buffer and go out with a later request, after a backoff or the server's `Retry-After`.
 - **Streaming.** Where a connection may outlive a request (Deno, Bun, a Durable Object), `client.connect({ signal })` holds `/sdk/v1/stream` open. It applies verified patches, resumes with `Last-Event-ID`, reconnects with jittered backoff and writes each change to the cache. While the stream is up, scopes never refresh.
+
+### React and server rendering
+
+`@flagship/react` reads flags through `useSyncExternalStore`. Each hook subscribes to its own flags, so a change re-renders only the components that read a flag whose value changed. An object value that comes back equal keeps its identity.
+
+On the server, evaluate the user's client-side flags with `@flagship/node` and put them in the page:
+
+```tsx
+import { serializeBootstrap } from '@flagship/node';
+import { FlagshipProvider } from '@flagship/react';
+
+const bootstrap = flagship.bootstrap({ key: user.id, plan: user.plan }); // undefined until ready
+const html = renderToString(
+  <FlagshipProvider bootstrap={bootstrap}>
+    <App />
+  </FlagshipProvider>,
+);
+const flags = `<script type="application/json" id="flags">${serializeBootstrap(bootstrap)}</script>`;
+```
+
+In the browser, hydrate with the same values:
+
+```tsx
+import { createClient } from '@flagship/browser';
+import { FlagshipProvider, useFlag } from '@flagship/react';
+
+const bootstrap = JSON.parse(document.getElementById('flags')!.textContent!);
+const client = createClient({ clientKey: 'fsc_...', baseUrl, context: { key: userId }, bootstrap });
+hydrateRoot(
+  root,
+  <FlagshipProvider client={client} bootstrap={bootstrap}>
+    <App />
+  </FlagshipProvider>,
+);
+
+function Checkout() {
+  return useFlag('new-checkout', false) ? <NewCheckout /> : <OldCheckout />;
+}
+```
+
+- **No mismatch.** React hydrates with the bootstrap values, so the markup matches what the server sent. Live values that differ render right after, and only in the components that read them.
+- **Bootstrap.** `bootstrap(context)` holds exactly what `POST /sdk/v1/evaluate` would answer a client key: the client-side flags only, values, variants and reasons, no rules and no overrides. A test checks this against the real server on every conformance case. `serializeBootstrap()` escapes `<`, `>`, `&`, U+2028 and U+2029, so the JSON can't close the script element it sits in. The browser client checks the bootstrap's shape, starts ready with it, and ignores it when `contextKey` names another user.
+- **Exposures.** Hooks read values without recording anything. An exposure is recorded after commit, once when a component first shows a value and again when that value changes. Re-rendering for other reasons records nothing. `useFlags()` with no keys is for debugging panels and records nothing.
+- `useFlagship()` returns the client for `track()` and `identify()`. Built, the package is about 3 KB gzipped.
 
 ### Local overrides and offline files
 
@@ -524,6 +569,7 @@ packages/stats         distributions, Welch's t-test, delta-method lift and the 
 packages/sdk-node      Node SDK and OpenFeature provider
 packages/sdk-browser   browser SDK
 packages/sdk-edge      edge SDK: fetch, Web Streams and Web Crypto only
+packages/sdk-react     React provider and hooks over the browser SDK, with server-rendered bootstrap
 packages/admin-client  typed admin API client, generated from the OpenAPI document
 packages/cli           the flagship command line
 apps/server            Fastify server: admin API, SDK endpoints, streaming hub, scheduler, exposures

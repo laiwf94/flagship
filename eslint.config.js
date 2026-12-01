@@ -35,7 +35,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['apps/admin/**/*.tsx', 'apps/admin/**/*.ts'],
+    files: ['apps/admin/**/*.tsx', 'apps/admin/**/*.ts', 'packages/sdk-react/**/*.{ts,tsx}'],
     ...reactHooks.configs.flat.recommended,
   },
   {

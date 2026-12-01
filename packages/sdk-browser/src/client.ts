@@ -19,11 +19,25 @@ export interface Detail<T> {
   errorCode?: ErrorCode;
 }
 
-interface Evaluated {
+/** One flag as the server evaluated it: a value and variant, or an error code. */
+export interface Evaluated {
   value?: Value;
   variant?: string;
   reason: string;
   errorCode?: string;
+}
+
+/**
+ * Values the server rendered a page with, so the client starts with them
+ * instead of fallbacks and a server-rendered page hydrates without a
+ * mismatch. @flagship/node makes one with `bootstrap(context)`.
+ */
+export interface Bootstrap {
+  /** Ruleset version the values came from. */
+  version: number;
+  /** Key of the context they were evaluated for; a different user's values are ignored. */
+  contextKey?: string;
+  flags: Record<string, Evaluated>;
 }
 
 export interface BrowserClientOptions {
@@ -50,6 +64,12 @@ export interface BrowserClientOptions {
    * Says nothing by default; `overridesActive` tells too.
    */
   warn?: (message: string) => void;
+  /**
+   * Values to start with, from the server that rendered the page. The client
+   * is ready at once and still fetches the latest values, telling listeners
+   * about any that differ. Ignored when its contextKey is not context.key.
+   */
+  bootstrap?: Bootstrap;
   /** Refetch when flags change, over Server-Sent Events (default true). */
   streaming?: boolean;
   /** Send counts of served variants (default true). */
@@ -109,6 +129,7 @@ export class BrowserClient {
       | 'baseUrl'
       | 'offline'
       | 'overrides'
+      | 'bootstrap'
     >
   > & {
     clientKey: string;
@@ -139,6 +160,9 @@ export class BrowserClient {
         throw new TypeError(
           'offline makes no requests: leave out clientKey and baseUrl, so offline values are never tied to a live environment',
         );
+      }
+      if (options.bootstrap !== undefined) {
+        throw new TypeError('offline values replace bootstrap values: pass one or the other');
       }
     } else {
       if (options.clientKey?.startsWith('fsc_') !== true) {
@@ -186,6 +210,14 @@ export class BrowserClient {
       this.overridesAllowed = true;
       this.loaded = true;
       return;
+    }
+    if (options.bootstrap !== undefined) {
+      const b = checkBootstrap(options.bootstrap);
+      if (b.contextKey === undefined || b.contextKey === this.context.key) {
+        this.flags = b.flags;
+        this.version = b.version;
+        this.loaded = true;
+      }
     }
     void this.refresh();
     if (this.o.streaming && this.o.EventSource !== undefined) this.listen(this.o.EventSource);
@@ -253,6 +285,21 @@ export class BrowserClient {
     fallback: T,
     check: (v: Value) => boolean = () => true,
   ): Detail<T> {
+    const d = this.peek(key, fallback, check);
+    if (d.reason !== 'OVERRIDE' && d.errorCode === undefined) this.expose(key);
+    return d;
+  }
+
+  /**
+   * What `detail` returns, without recording an exposure. For bindings such
+   * as @flagship/react that read values more often than they show them, and
+   * call `expose` once a value is on screen.
+   */
+  peek<T extends Value>(
+    key: string,
+    fallback: T,
+    check: (v: Value) => boolean = () => true,
+  ): Detail<T> {
     if (!this.loaded) return { value: fallback, reason: 'ERROR', errorCode: 'PROVIDER_NOT_READY' };
     if (this.overridesAllowed === true && Object.hasOwn(this.overrides, key)) {
       const value = this.overrides[key] as Value;
@@ -270,13 +317,23 @@ export class BrowserClient {
       return { value: fallback, reason: 'ERROR', errorCode: e.errorCode ?? 'GENERAL' };
     }
     if (!check(e.value)) return { value: fallback, reason: 'ERROR', errorCode: 'TYPE_MISMATCH' };
-    if (e.variant !== undefined) {
-      this.record(key, e.variant);
-      if (e.reason === 'SPLIT') this.recordFirst(key, e.variant);
-    }
     const d: Detail<T> = { value: e.value as T, reason: e.reason };
     if (e.variant !== undefined) d.variant = e.variant;
     return d;
+  }
+
+  /**
+   * Records that the variant served for `key` was shown to the current user:
+   * an exposure count, and a first exposure when a percentage split chose it.
+   * Does nothing for an overridden, missing or failed flag.
+   */
+  expose(key: string): void {
+    if (!this.loaded) return;
+    if (this.overridesAllowed === true && Object.hasOwn(this.overrides, key)) return;
+    const e = Object.hasOwn(this.flags, key) ? this.flags[key] : undefined;
+    if (e?.variant === undefined || e.reason === 'ERROR' || e.value === undefined) return;
+    this.record(key, e.variant);
+    if (e.reason === 'SPLIT') this.recordFirst(key, e.variant);
   }
 
   boolVariation(key: string, fallback: boolean): boolean {
@@ -597,6 +654,63 @@ function checkValues(input: unknown, source: string): Record<string, Value> {
     });
   }
   return out;
+}
+
+/** Checks bootstrap values, which usually come from parsing a page, and copies them. */
+function checkBootstrap(input: unknown): Bootstrap {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new TypeError('bootstrap must be the object @flagship/node bootstrap() returns');
+  }
+  const b = input as Record<string, unknown>;
+  if (typeof b['version'] !== 'number' || !Number.isSafeInteger(b['version'])) {
+    throw new TypeError('bootstrap.version must be an integer');
+  }
+  const contextKey = b['contextKey'];
+  if (contextKey !== undefined && typeof contextKey !== 'string') {
+    throw new TypeError('bootstrap.contextKey must be a string');
+  }
+  const flags = b['flags'];
+  if (typeof flags !== 'object' || flags === null || Array.isArray(flags)) {
+    throw new TypeError('bootstrap.flags must map flag keys to results');
+  }
+  const out: Record<string, Evaluated> = {};
+  for (const [key, raw] of Object.entries(flags)) {
+    if (!FLAG_KEY.test(key)) {
+      throw new TypeError(`bootstrap: ${JSON.stringify(key)} is not a valid flag key`);
+    }
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new TypeError(`bootstrap: the result for ${key} is not an object`);
+    }
+    const r = raw as Record<string, unknown>;
+    const { value, variant, reason, errorCode } = r;
+    if (typeof reason !== 'string') {
+      throw new TypeError(`bootstrap: the result for ${key} has no reason`);
+    }
+    if (value !== undefined && !isJson(value, 0)) {
+      throw new TypeError(`bootstrap: the value for ${key} is not JSON`);
+    }
+    if (variant !== undefined && typeof variant !== 'string') {
+      throw new TypeError(`bootstrap: the variant of ${key} is not a string`);
+    }
+    if (errorCode !== undefined && typeof errorCode !== 'string') {
+      throw new TypeError(`bootstrap: the errorCode of ${key} is not a string`);
+    }
+    // Same field order as the server's answers, which refresh() compares as JSON.
+    const e = {} as Evaluated;
+    if (value !== undefined) e.value = JSON.parse(JSON.stringify(value)) as Value;
+    if (variant !== undefined) e.variant = variant;
+    e.reason = reason;
+    if (errorCode !== undefined) e.errorCode = errorCode;
+    Object.defineProperty(out, key, {
+      value: e,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  const result: Bootstrap = { version: b['version'], flags: out };
+  if (contextKey !== undefined) result.contextKey = contextKey;
+  return result;
 }
 
 function isJson(v: unknown, depth: number): v is Value {

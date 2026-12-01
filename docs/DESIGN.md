@@ -579,6 +579,42 @@ version the browser SDK re-posts its context. `identify()` bumps a sequence numb
 answers for an older sequence are dropped, so a slow response for the previous user can't
 overwrite the current one.
 
+## React and server-rendered pages
+
+`@flagship/react` sits on `@flagship/browser` and adds no evaluation of its own. Three choices
+matter:
+
+- **One subscription per flag.** The provider holds a small store between the client and
+  `useSyncExternalStore`. Its snapshots are cached per flag and per expected type, and
+  invalidated only by the keys the client reports as changed. A recomputed snapshot that
+  is deep-equal to the old one keeps the old object. React compares snapshots with
+  `Object.is`, so a component re-renders only when a flag it reads changes value. `useFlag`
+  snapshots the value alone, so a change of reason or variant with the same value
+  (`DEFAULT` to `OVERRIDE`, say) re-renders only `useFlagDetail` readers.
+- **Hydration reads the server's values.** `useSyncExternalStore` takes a server snapshot,
+  which React uses both when rendering on the server and when hydrating. The store builds
+  those snapshots from the bootstrap the page was rendered with, and builds live snapshots
+  from the client. A live snapshot that equals the server one is the same object. So
+  hydration always matches the markup, and React re-renders after hydration only for flags
+  whose live value differs. The provider subscribes to the client in an effect. When it
+  does, it marks every cached snapshot stale and asks each subscriber to look again,
+  because a change can land between the first render and that effect. Equal values keep
+  their snapshots, so the check costs no renders.
+- **Bootstrap is the client answer, computed on the server.** `FlagshipClient.bootstrap()`
+  runs the same `evaluateAll` over `clientSide` flags that `/sdk/v1/evaluate` runs for a
+  client key, with the same shape and field order. The browser SDK detects changes by
+  comparing answers as JSON. Leaving out Node overrides is deliberate. The browser could
+  not keep serving them after its first fetch, so they would flash and vanish. Exposures
+  are recorded by the browser when a value is shown, not by the server that computed it.
+  The browser client validates the bootstrap like any other untrusted input and starts
+  `ready` with it. It still fetches at once, both to learn whether overrides are allowed
+  and to catch anything newer.
+
+Reads in render go through `peek()`, which records nothing. An effect calls `expose()` after
+commit, once per mount and once per value change. React may call `getSnapshot` several times
+per render and may discard a render, so recording exposures during render would count
+values nobody saw.
+
 ## Local overrides and offline mode
 
 Developers want to see a flag's other value without editing a shared environment, and tests
