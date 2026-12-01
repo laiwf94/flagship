@@ -1872,9 +1872,12 @@ security fixes taken on purpose and named in `pnpm-workspace.yaml`:
 Security exceptions to the 14-day rule: zod 4.6.6 (memory exhaustion validating oversized
 collections), fastify 5.12.7 (header validation bypass), fast-uri 3.1.9 / 4.2.3 (URI parsing,
 under fastify's ajv, which we don't use for validation), undici 8.12.2 (dev only, via jsdom),
-glob 14.0.3 (cancelled searches kept walking the filesystem; used by @fastify/static) and minimatch
-11.0.4 (denial of service on crafted patterns; used by ESLint and Testcontainers), with the two
-new packages they need, @isaacs/nonrecursive-glob-match and path-scurry.
+glob 14.0.6 (cancelled searches kept walking the filesystem, and `ignore` patterns skipped the
+brace expansion limit; used by @fastify/static and Testcontainers), minimatch 11.0.4 (denial of
+service on crafted patterns; used by ESLint and Testcontainers), with the two new packages they
+need, @isaacs/nonrecursive-glob-match and path-scurry, and cross-spawn 7.1.0 (command injection
+through batch files on Windows; dev only, via ESLint). react-router is pinned at 7.18.5, past the
+route-matching denial of service and the prototype pollution in its vendored turbo-stream.
 
 Not dependencies, on purpose: the MurmurHash, semver parser, regex engine, SSE parser and
 Prometheus exposition are each under 300 lines here, tested against references, and keep the

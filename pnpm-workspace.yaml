@@ -8,6 +8,7 @@ minimumReleaseAge: 20160
 # Security fixes published inside that window, taken on purpose. Each is
 # listed with its advisory in docs/DESIGN.md#dependencies.
 minimumReleaseAgeExclude:
+  - cross-spawn
   - fastify
   - fast-uri
   - '@isaacs/nonrecursive-glob-match'
@@ -20,6 +21,7 @@ minimumReleaseAgeExclude:
 overrides:
   fast-uri@>=3.0.0 <3.1.9: 3.1.9
   fast-uri@>=4.0.0 <4.2.3: 4.2.3
-  glob@>=9.0.0 <14.0.2: 14.0.3
+  cross-spawn@>=7.0.0 <7.1.0: 7.1.0
+  glob@>=9.0.0 <14.0.6: 14.0.6
   minimatch@>=7.0.0 <11.0.1: 11.0.4
   undici@>=8.0.0 <8.12.2: 8.12.2
