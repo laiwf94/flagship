@@ -38,6 +38,9 @@ Nothing else changes for existing installs; SDK answers gain a header and a fiel
   honouring `.gitignore` as git does, and uploads them per branch to
   `PUT /api/projects/:p/code-references` (new scope `code-references:write`); the flag page has
   a Code tab with links to each line, and `flagship refs` lists, shows and deletes branches.
+- `flagship scan` counts `.name(` calls to the accessors that `flagship codegen` generates
+  (`--no-accessors` to turn it off) and skips the generated files, so the Code tab points at the
+  code that uses a flag.
 - Typed accessors: `flagship codegen` writes TypeScript (`serverFlags`, `browserFlags`, string
   flags typed as the union of their values) or gofmt-formatted Go from the server or a flags
   file, with `--check` exiting 3 when the file on disk is stale.

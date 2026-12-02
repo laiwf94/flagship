@@ -948,9 +948,10 @@ the applied plan is the one in the log, and two pushes in a row apply one after 
 check. Both plan with `--prune`, so deleting a flag from the file is reviewed as an archive.
 
 The accessors and code references meet in one place: the app never names a key, it calls
-`flags.searchV2(...)`, so the keys `flagship scan` finds are in the generated module. Removing a
-flag is still safe, because regenerating drops the accessor and the compiler reports every
-call to it; the Code tab shows that the module still names the flag until then.
+`flags.searchV2(...)`. `flagship scan` takes the names codegen derives from each key and counts
+`.searchV2(` in TypeScript and Go files as a reference to `search-v2`, so the Code tab lists the
+call sites and not the generated module, which the scan skips. Removing a flag is still safe,
+because regenerating drops the accessor and the compiler reports every call to it.
 
 ## Code references
 
@@ -959,6 +960,11 @@ threads, which read each file, skip binary ones (a NUL in the first 8,000 bytes,
 and ones over 1 MiB, and find candidates with one pattern: a key-shaped token between matching
 quotes or backticks. A set lookup decides whether it is a flag, so the cost does not grow with
 the number of flags, and a key inside a longer string (`"new-checkout-2"`) is not a reference.
+In `.ts`, `.tsx`, `.mts`, `.cts` and `.go` files a second pattern, `.name(`, is looked up the same
+way in a map from codegen's camel-case and Pascal-case names to keys. The match is by name only,
+without types, so a key called `filter` also matches `array.filter(`; `--no-accessors` turns the
+pattern off. A name that two keys share is dropped from the map. Files whose first line is the
+codegen header are skipped whole.
 One worker starts at first; another starts whenever every running worker has four batches
 queued, up to the CPU count (at most 8), so a small repository costs one thread. Results are
 merged in walk order and the walk is sorted, so the same tree always gives the same upload.

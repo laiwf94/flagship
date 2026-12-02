@@ -3,6 +3,7 @@ import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { CODE_REFERENCE_LIMITS, type CodeHunk } from '@flagship/core';
+import { camelCase, pascalCase } from './codegen.js';
 import { isIgnored, parseIgnoreFile, type IgnoreFile } from './gitignore.js';
 import type { FindOptions, WorkerBatch, WorkerResult, WorkerSetup } from './scanWorker.js';
 
@@ -19,6 +20,8 @@ export interface ScanOptions {
   maxFileBytes?: number;
   /** Extra patterns in .gitignore syntax, relative to the root. */
   exclude?: readonly string[];
+  /** Also count `.name(` calls to the accessors flagship codegen generates; default true. */
+  accessors?: boolean;
 }
 
 export interface ScanResult {
@@ -46,6 +49,24 @@ const QUEUE_PER_WORKER = 4;
 function workerUrl(): URL {
   const ext = import.meta.url.endsWith('.ts') ? 'ts' : 'js';
   return new URL(`./scanWorker.${ext}`, import.meta.url);
+}
+
+/**
+ * The accessor names flagship codegen gives each key, in TypeScript and in
+ * Go, mapped back to the key. A name that two keys share is left out, as a
+ * call to it could be either flag.
+ */
+export function accessorNames(keys: readonly string[]): Record<string, string> {
+  const byName = new Map<string, string | null>();
+  for (const key of keys) {
+    for (const name of new Set([camelCase(key), pascalCase(key)])) {
+      if (name === '') continue;
+      byName.set(name, byName.has(name) && byName.get(name) !== key ? null : key);
+    }
+  }
+  const out: Record<string, string> = {};
+  for (const [name, key] of byName) if (key !== null) out[name] = key;
+  return out;
 }
 
 function readIgnore(path: string, base: string): IgnoreFile | null {
@@ -122,6 +143,7 @@ export async function scan(o: ScanOptions): Promise<ScanResult> {
     keys: [...o.keys],
     maxFileBytes: o.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES,
     options,
+    accessors: o.accessors === false ? {} : accessorNames(o.keys),
   };
 
   const workers: { worker: Worker; queued: number }[] = [];

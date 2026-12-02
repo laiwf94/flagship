@@ -37,8 +37,7 @@ plan() {
 
 references() {
   echo "== code references"
-  # Code reads flags through src/flags.ts, so that is where each key appears;
-  # the compiler finds the calls to an accessor.
+  # The scan counts calls to the accessors in src/flags.ts, which it skips itself.
   "${flagship[@]}" scan
 }
 

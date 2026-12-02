@@ -376,6 +376,13 @@ A CI token for scanning needs the `flags:read` and `code-references:write` scope
 sets the lines of source kept around each reference (0 to 5, default 2) and `--no-source` uploads
 only paths and line numbers.
 
+Code that reads flags through the accessors from [`flagship codegen`](#typed-accessors) never
+names a key, so the scan also counts a `.newCheckout(` call in a `.ts`, `.tsx`, `.mts`, `.cts` or
+`.go` file (`.NewCheckout(` in Go) as a reference to `new-checkout`. Files that start with the
+codegen header are skipped, so the generated module doesn't count itself. A name that two keys
+would share is not matched. If a key such as `filter` makes `.filter(` too noisy, `--no-accessors`
+goes back to quoted keys only.
+
 ### Typed accessors
 
 `flagship codegen` writes a module with a constant per flag key and one typed accessor per flag,

@@ -25,9 +25,10 @@ $ ./ci.sh drift          # exit 3 when the server no longer matches flags.yaml
   before any credentials are used. `flagship plan --prune` prints what merging would change and
   marks anything changed in the console since the last apply as drift; the job writes the
   plan to its summary and uploads `plan.json`. Nothing on the server changes. `flagship scan`
-  uploads where each flag key appears on the branch, for the flag page's Code tab. Since the
-  code reads flags through `src/flags.ts`, that is where the keys appear; the compiler finds
-  the calls to an accessor, and fails on them once a flag leaves the file.
+  uploads where each flag key appears on the branch, for the flag page's Code tab. The scan
+  counts calls to the generated accessors, so the Code tab lists the lines in `src/app.ts`
+  and not the generated `src/flags.ts`; the compiler fails on those calls once a flag leaves
+  the file.
 - **`main`.** Plans again and runs `flagship apply --plan plan.json`, so what is applied is
   what the log shows. Every write carries the version the plan read: a console edit made in
   between stops the job instead of being overwritten. A protected environment gets a change

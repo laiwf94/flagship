@@ -579,7 +579,8 @@ echo "the plan token trying to apply: exit $code, $(head -1 "$WORK/apply.err")"
 (cd "$SHOP" && FLAGSHIP_TOKEN=$PLAN_TOKEN "${FLAGSHIP[@]}" refs get search-v2 -p default) | sed 's/^/  | /' | tee "$WORK/refs.txt"
 grep -q 'staff-search-v2' "$WORK/refs.txt" && grep -q ' main' "$WORK/refs.txt" ||
   fail "code references are missing a branch"
-grep -q 'src/flags.ts' "$WORK/refs.txt" || fail "code references do not include the accessor module"
+grep -q 'src/app.ts' "$WORK/refs.txt" || fail "code references do not include the accessor calls"
+! grep -q 'src/flags.ts' "$WORK/refs.txt" || fail "code references include the generated module"
 
 step "Merge it: CI on main applies the plan, and the app follows over SSE"
 git_shop checkout -q main
