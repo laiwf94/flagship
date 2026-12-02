@@ -11,7 +11,6 @@ minimumReleaseAgeExclude:
   - cross-spawn
   - fastify
   - fast-uri
-  - '@isaacs/nonrecursive-glob-match'
   - glob
   - path-scurry
   - minimatch
@@ -23,5 +22,5 @@ overrides:
   fast-uri@>=4.0.0 <4.2.3: 4.2.3
   cross-spawn@>=7.0.0 <7.1.0: 7.1.0
   glob@>=9.0.0 <14.0.6: 14.0.6
-  minimatch@>=7.0.0 <11.0.1: 11.0.4
+  minimatch@>=7.0.0 <11.0.9: 11.0.9
   undici@>=8.0.0 <8.12.2: 8.12.2
