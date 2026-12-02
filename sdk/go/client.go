@@ -1,0 +1,1229 @@
+package flagship
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	mrand "math/rand/v2"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// The Go server SDK's client: it holds the environment's ruleset in memory,
+// keeps it current over GET /sdk/v1/stream (resuming with Last-Event-ID) or,
+// while the stream is down or turned off, by polling GET /sdk/v1/ruleset
+// with ETags, checks every snapshot and patch against the server's checksum,
+// evaluates locally, and reports exposures and conversions in bounded
+// batches. The behaviour follows @flagship/node; docs/DESIGN.md has the
+// details.
+
+const userAgent = "flagship-go/0.1.0"
+
+// ErrorProviderNotReady and ErrorTypeMismatch are the client's own error
+// codes: no ruleset has loaded yet, or the flag's value is not of the type
+// the caller asked for.
+const (
+	ErrorProviderNotReady ErrorCode = "PROVIDER_NOT_READY"
+	ErrorTypeMismatch     ErrorCode = "TYPE_MISMATCH"
+)
+
+// Status is how current the client's ruleset is.
+type Status string
+
+const (
+	// StatusInitializing: no ruleset yet; every call returns the caller's fallback.
+	StatusInitializing Status = "initializing"
+	// StatusReady: there is a ruleset and the stream is up or the last poll succeeded.
+	StatusReady Status = "ready"
+	// StatusStale: there is a ruleset but the server cannot be reached; it stays in use.
+	StatusStale Status = "stale"
+	// StatusClosed: Close was called.
+	StatusClosed Status = "closed"
+)
+
+// Logger takes the client's warnings and errors as a message and key-value
+// pairs. A *slog.Logger is one.
+type Logger interface {
+	Warn(msg string, args ...any)
+	Error(msg string, args ...any)
+}
+
+type silentLogger struct{}
+
+func (silentLogger) Warn(string, ...any)  {}
+func (silentLogger) Error(string, ...any) {}
+
+// Config configures a Client. Zero values take the defaults in brackets.
+type Config struct {
+	// SDKKey is a server key (fss_...) for the environment to evaluate.
+	SDKKey string
+	// BaseURL is where the flagship server is, e.g. https://flags.example.com.
+	BaseURL string
+	// HTTPClient makes every request [a client without a timeout; the
+	// stream is long-lived and requests carry their own deadlines].
+	HTTPClient *http.Client
+	// DisableStreaming polls every PollInterval instead of holding a stream.
+	DisableStreaming bool
+	// PollInterval is how often to poll while streaming is off or the stream is down [30 s].
+	PollInterval time.Duration
+	// RequestTimeout bounds polls and event requests [10 s].
+	RequestTimeout time.Duration
+	// StreamIdleTimeout reopens a stream silent this long; the server pings every 15 s [60 s].
+	StreamIdleTimeout time.Duration
+	// ReconnectInitial and ReconnectMax are the first and largest delays
+	// between stream reconnects, jittered [1 s, 30 s].
+	ReconnectInitial time.Duration
+	ReconnectMax     time.Duration
+	// MaxStreamBatch is how many stream events that arrive together are
+	// applied as one ruleset swap and one change notification [256].
+	MaxStreamBatch int
+	// MaxMessageBytes is the largest stream line or ruleset accepted [64 MiB].
+	MaxMessageBytes int
+	// DisableExposures stops reporting which variants were served.
+	// Conversions from Track are sent either way.
+	DisableExposures bool
+	// FlushInterval is how often events are sent [10 s].
+	FlushInterval time.Duration
+	// MaxExposureKeys is how many distinct flag and variant pairs are
+	// counted between flushes before new ones are dropped [10,000].
+	MaxExposureKeys int
+	// MaxEvents is how many first exposures and conversions are held
+	// between flushes before new ones are dropped [10,000].
+	MaxEvents int
+	// MaxSeenContexts is how many flag and context pairs are remembered as
+	// already reported; the oldest are forgotten first [10,000].
+	MaxSeenContexts int
+	// Logger receives warnings and errors [discarded].
+	Logger Logger
+
+	// now is the clock, for tests.
+	now func() time.Time
+}
+
+func (c *Config) defaults() {
+	setDuration := func(d *time.Duration, v time.Duration) {
+		if *d <= 0 {
+			*d = v
+		}
+	}
+	setInt := func(n *int, v int) {
+		if *n <= 0 {
+			*n = v
+		}
+	}
+	setDuration(&c.PollInterval, 30*time.Second)
+	setDuration(&c.RequestTimeout, 10*time.Second)
+	setDuration(&c.StreamIdleTimeout, 60*time.Second)
+	setDuration(&c.ReconnectInitial, time.Second)
+	setDuration(&c.ReconnectMax, 30*time.Second)
+	setDuration(&c.FlushInterval, 10*time.Second)
+	setInt(&c.MaxStreamBatch, 256)
+	setInt(&c.MaxMessageBytes, 64<<20)
+	setInt(&c.MaxExposureKeys, 10_000)
+	setInt(&c.MaxEvents, 10_000)
+	setInt(&c.MaxSeenContexts, 10_000)
+	if c.HTTPClient == nil {
+		c.HTTPClient = &http.Client{}
+	}
+	if c.Logger == nil {
+		c.Logger = silentLogger{}
+	}
+	if c.now == nil {
+		c.now = time.Now
+	}
+	if c.ReconnectMax < c.ReconnectInitial {
+		c.ReconnectMax = c.ReconnectInitial
+	}
+}
+
+// AuthError says the server refused the SDK key. The client stops syncing.
+type AuthError struct{ Status int }
+
+func (e *AuthError) Error() string {
+	return fmt.Sprintf("the server refused the SDK key (%d)", e.Status)
+}
+
+// ChecksumError says a snapshot or patch did not match the checksum the
+// server sent with it, or a patch was invalid. The client keeps its last
+// verified ruleset and fetches the whole ruleset again.
+type ChecksumError struct{ Reason string }
+
+func (e *ChecksumError) Error() string { return e.Reason }
+
+// ChangeEvent lists the flags and segments a batch of changes touched.
+type ChangeEvent struct {
+	Version  int64
+	Flags    []string
+	Segments []string
+}
+
+// Detail is the full result of a variation call. On error Value is the
+// caller's fallback and ErrorCode says why.
+type Detail struct {
+	Value     any
+	Variant   string
+	Reason    Reason
+	RuleID    string
+	ErrorCode ErrorCode
+}
+
+// snapshot is what evaluations read: an immutable ruleset and its checksum.
+type snapshot struct {
+	rs       *Ruleset
+	checksum string
+}
+
+// Client evaluates flags locally against a ruleset it keeps current. It is
+// safe for concurrent use. Make one per process with NewClient and Close it
+// on shutdown.
+type Client struct {
+	cfg  Config
+	base string
+
+	snap      atomic.Pointer[snapshot]
+	readyCh   chan struct{}
+	readyOnce sync.Once
+	resyncs   atomic.Int64
+
+	mu        sync.Mutex // guards status and the listeners
+	status    Status
+	listeners struct {
+		next   int
+		change map[int]func(ChangeEvent)
+		status map[int]func(Status)
+		err    map[int]func(error)
+	}
+
+	// Sync state, owned by the sync goroutine.
+	digest           *rulesetDigest
+	lastEventID      string
+	hasLastEventID   bool
+	etag             string
+	checksumFailures int
+	streamUp         bool
+	pollOK           bool
+
+	evMu         sync.Mutex // guards events, seen, retryAt and sendFailures
+	events       *eventBuffer
+	seen         *seenSet
+	retryAt      time.Time
+	sendFailures int
+	flushMu      sync.Mutex // one flush at a time
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// NewClient validates cfg and starts syncing in the background. Use
+// WaitForReady to wait for the first ruleset; until it arrives every
+// variation returns the caller's fallback with ErrorProviderNotReady.
+func NewClient(cfg Config) (*Client, error) {
+	if !strings.HasPrefix(cfg.SDKKey, "fss_") {
+		return nil, errors.New("SDKKey must be a server key (fss_...); browsers use @flagship/browser")
+	}
+	if !strings.HasPrefix(cfg.BaseURL, "http://") && !strings.HasPrefix(cfg.BaseURL, "https://") {
+		return nil, errors.New("BaseURL must be an http(s) URL")
+	}
+	cfg.defaults()
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{
+		cfg:     cfg,
+		base:    strings.TrimRight(cfg.BaseURL, "/"),
+		readyCh: make(chan struct{}),
+		status:  StatusInitializing,
+		events:  newEventBuffer(cfg.MaxExposureKeys, cfg.MaxEvents, cfg.now().UnixMilli()),
+		seen:    newSeenSet(cfg.MaxSeenContexts),
+		ctx:     ctx,
+		cancel:  cancel,
+	}
+	c.listeners.change = map[int]func(ChangeEvent){}
+	c.listeners.status = map[int]func(Status){}
+	c.listeners.err = map[int]func(error){}
+	c.wg.Add(2)
+	go func() {
+		defer c.wg.Done()
+		if cfg.DisableStreaming {
+			c.pollLoop()
+		} else {
+			c.streamLoop()
+		}
+	}()
+	go func() {
+		defer c.wg.Done()
+		c.flushLoop()
+	}()
+	return c, nil
+}
+
+// WaitForReady blocks until the first ruleset has loaded (true) or ctx ends
+// or the client closes first (false).
+func (c *Client) WaitForReady(ctx context.Context) bool {
+	select {
+	case <-c.readyCh:
+		return true
+	case <-ctx.Done():
+	case <-c.ctx.Done():
+	}
+	select {
+	case <-c.readyCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// Status says how current the ruleset is.
+func (c *Client) Status() Status {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.status
+}
+
+// Ruleset is the ruleset in use, or nil before one has loaded. Treat it as
+// read-only: evaluations on other goroutines share it.
+func (c *Client) Ruleset() *Ruleset {
+	if s := c.snap.Load(); s != nil {
+		return s.rs
+	}
+	return nil
+}
+
+// Version is the version of the ruleset in use, or -1 before one has loaded.
+func (c *Client) Version() int64 {
+	if s := c.snap.Load(); s != nil {
+		return s.rs.Version
+	}
+	return -1
+}
+
+// Checksum is the checksum of the ruleset in use, or "" before one has loaded.
+func (c *Client) Checksum() string {
+	if s := c.snap.Load(); s != nil {
+		return s.checksum
+	}
+	return ""
+}
+
+// Resyncs counts full refetches forced by a checksum mismatch or an invalid patch.
+func (c *Client) Resyncs() int64 {
+	return c.resyncs.Load()
+}
+
+// Dropped counts exposures and events (first exposures and conversions)
+// dropped because a buffer was full.
+func (c *Client) Dropped() (exposures, events int64) {
+	c.evMu.Lock()
+	defer c.evMu.Unlock()
+	return c.events.droppedExposures, c.events.droppedEvents
+}
+
+// OnChange calls fn after each batch of changes is applied, with the flags
+// and segments it touched. It returns a function that unsubscribes.
+// Listeners run on the client's sync goroutine: keep them short and don't
+// call Close from one.
+func (c *Client) OnChange(fn func(ChangeEvent)) func() {
+	return subscribe(c, c.listeners.change, fn)
+}
+
+// OnStatus calls fn whenever the status changes.
+func (c *Client) OnStatus(fn func(Status)) func() {
+	return subscribe(c, c.listeners.status, fn)
+}
+
+// OnError calls fn with each error the client recovers from: an invalid
+// ruleset, a *ChecksumError or an *AuthError.
+func (c *Client) OnError(fn func(error)) func() {
+	return subscribe(c, c.listeners.err, fn)
+}
+
+func subscribe[T any](c *Client, set map[int]func(T), fn func(T)) func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := c.listeners.next
+	c.listeners.next++
+	set[id] = fn
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(set, id)
+	}
+}
+
+func emit[T any](c *Client, set map[int]func(T), v T) {
+	c.mu.Lock()
+	ids := make([]int, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	fns := make([]func(T), len(ids))
+	for i, id := range ids {
+		fns[i] = set[id]
+	}
+	c.mu.Unlock()
+	for _, fn := range fns {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					c.cfg.Logger.Error("a listener panicked", "panic", fmt.Sprint(r))
+				}
+			}()
+			fn(v)
+		}()
+	}
+}
+
+func (c *Client) fail(err error) {
+	c.cfg.Logger.Error(err.Error())
+	emit(c, c.listeners.err, err)
+}
+
+func (c *Client) setStatus(next Status) {
+	c.mu.Lock()
+	if c.status == next || c.status == StatusClosed {
+		c.mu.Unlock()
+		return
+	}
+	c.status = next
+	c.mu.Unlock()
+	emit(c, c.listeners.status, next)
+}
+
+func (c *Client) refreshStatus() {
+	if c.snap.Load() == nil {
+		return
+	}
+	if c.streamUp || c.pollOK {
+		c.setStatus(StatusReady)
+	} else {
+		c.setStatus(StatusStale)
+	}
+}
+
+func (c *Client) newRequest(ctx context.Context, method, path string, body []byte) (*http.Request, error) {
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, r)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.cfg.SDKKey)
+	req.Header.Set("User-Agent", userAgent)
+	return req, nil
+}
+
+// sleep waits d or until the client closes; false means it closed.
+func (c *Client) sleep(d time.Duration) bool {
+	if d <= 0 {
+		return c.ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-c.ctx.Done():
+		return false
+	}
+}
+
+// retryAfter reads a Retry-After header given in seconds.
+func retryAfter(h http.Header) time.Duration {
+	n, err := strconv.Atoi(strings.TrimSpace(h.Get("Retry-After")))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return time.Duration(min(n, 3600)) * time.Second
+}
+
+// --- Taking rulesets and patches ---
+
+// acceptRuleset verifies and takes a whole decoded ruleset. It returns the
+// new ruleset, or nil (keeping the old one) when it is invalid or does not
+// match its checksum; changed lists what differs from the digest before.
+func (c *Client) acceptRuleset(v any, source string) (rs *Ruleset, flags, segments []string) {
+	next, err := rulesetFromValue(v)
+	if err != nil {
+		var ve *ValidationError
+		issues := err.Error()
+		if errors.As(err, &ve) && len(ve.Issues) > 5 {
+			issues = (&ValidationError{ve.Issues[:5]}).Error()
+		}
+		c.cfg.Logger.Error("ignored an invalid ruleset", "source", source, "issues", issues)
+		emit(c, c.listeners.err, error(fmt.Errorf("invalid ruleset from %s", source)))
+		return nil, nil, nil
+	}
+	digest, ok := digestOf(v.(*jsObject))
+	if !ok {
+		c.resync("the ruleset from " + source + " has no JSON form")
+		return nil, nil, nil
+	}
+	if next.Checksum != "" && digest.checksum() != next.Checksum {
+		c.resync("the ruleset from "+source+" does not match its checksum",
+			"expected", next.Checksum, "actual", digest.checksum())
+		return nil, nil, nil
+	}
+	if c.digest != nil {
+		flags, segments = changedEntries(c.digest, digest)
+	}
+	c.digest = digest
+	c.checksumFailures = 0
+	return next, flags, segments
+}
+
+// changedEntries lists the keys whose digest differs between two rulesets.
+func changedEntries(before, after *rulesetDigest) (flags, segments []string) {
+	add := func(id entryID) {
+		if id.kind == "flag" {
+			flags = append(flags, id.key)
+		} else {
+			segments = append(segments, id.key)
+		}
+	}
+	for id, d := range after.entries {
+		if old, ok := before.entries[id]; !ok || old != d {
+			add(id)
+		}
+	}
+	for id := range before.entries {
+		if _, ok := after.entries[id]; !ok {
+			add(id)
+		}
+	}
+	sort.Strings(flags)
+	sort.Strings(segments)
+	return flags, segments
+}
+
+// resync forgets what the stream and the ETag say we have, so the next
+// connection or poll fetches the whole ruleset. The last verified ruleset
+// stays in use until a verified one replaces it.
+func (c *Client) resync(reason string, kv ...any) {
+	c.resyncs.Add(1)
+	c.checksumFailures++
+	c.hasLastEventID = false
+	c.lastEventID = ""
+	c.etag = ""
+	c.cfg.Logger.Error(reason+"; fetching the whole ruleset again", kv...)
+	emit(c, c.listeners.err, error(&ChecksumError{Reason: reason}))
+}
+
+// publish makes rs the ruleset evaluations see.
+func (c *Client) publish(rs *Ruleset) {
+	first := c.snap.Load() == nil
+	c.snap.Store(&snapshot{rs: rs, checksum: c.digest.checksum()})
+	if first {
+		c.readyOnce.Do(func() { close(c.readyCh) })
+	}
+}
+
+// batch applies stream events to a private copy of the ruleset, so a burst
+// of changes is one swap and one change notification.
+type batch struct {
+	c        *Client
+	rs       *Ruleset // the working ruleset
+	owned    bool     // rs is a copy no evaluation can see yet
+	dirty    bool
+	first    bool // there was no ruleset before the batch
+	flags    map[string]struct{}
+	segments map[string]struct{}
+}
+
+func (b *batch) touch(kind, key string) {
+	set := &b.flags
+	if kind == "segment" {
+		set = &b.segments
+	}
+	if *set == nil {
+		*set = map[string]struct{}{}
+	}
+	(*set)[key] = struct{}{}
+}
+
+// own makes the working ruleset a private copy before a patch changes it.
+func (b *batch) own() {
+	if b.owned {
+		return
+	}
+	cur := b.rs
+	next := &Ruleset{
+		Environment:  cur.Environment,
+		Version:      cur.Version,
+		Checksum:     cur.Checksum,
+		Flags:        make(map[string]*Flag, len(cur.Flags)+1),
+		Segments:     make(map[string]*Segment, len(cur.Segments)+1),
+		flagOrder:    append([]string(nil), cur.flagOrder...),
+		segmentOrder: append([]string(nil), cur.segmentOrder...),
+	}
+	for k, f := range cur.Flags {
+		next.Flags[k] = f
+	}
+	for k, s := range cur.Segments {
+		next.Segments[k] = s
+	}
+	b.rs = next
+	b.owned = true
+}
+
+// put takes a snapshot; false when it was refused.
+func (b *batch) put(v any) bool {
+	rs, flags, segments := b.c.acceptRuleset(v, "stream")
+	if rs == nil {
+		return false
+	}
+	b.rs = rs
+	b.owned = true
+	b.dirty = true
+	for _, k := range flags {
+		b.touch("flag", k)
+	}
+	for _, k := range segments {
+		b.touch("segment", k)
+	}
+	return true
+}
+
+// patch applies one flag or segment change. It returns false when the
+// change forced a resync, so the stream must be reopened.
+func (b *batch) patch(msg *jsObject, version int64) bool {
+	c := b.c
+	key, isStr := msg.vals["key"].(string)
+	kind, _ := msg.vals["kind"].(string)
+	if b.rs == nil || c.digest == nil || !isStr || (kind != "flag" && kind != "segment") {
+		return true
+	}
+	value := msg.vals["value"]
+	id := entryID{kind, key}
+	var after *digest256
+	var flag *Flag
+	var segment *Segment
+	if value != nil {
+		var err error
+		if kind == "flag" {
+			flag, err = flagFromValue(value)
+		} else {
+			segment, err = segmentFromValue(value)
+		}
+		var d digest256
+		ok := err == nil
+		if ok {
+			d, ok = entryDigest(kind, key, value)
+		}
+		if !ok {
+			c.resync("ignored an invalid "+kind+" patch", "key", key, "version", version)
+			return false
+		}
+		after = &d
+	}
+	sum := c.digest.prepare(id, after)
+	expected, hasChecksum := msg.vals["checksum"].(string)
+	if hasChecksum && expected != sum.hex() {
+		c.resync("a patch does not match its checksum",
+			"key", key, "version", version, "expected", expected, "actual", sum.hex())
+		return false
+	}
+	b.own()
+	rs := b.rs
+	if kind == "flag" {
+		_, had := rs.Flags[key]
+		if flag == nil {
+			delete(rs.Flags, key)
+			rs.flagOrder = without(rs.flagOrder, key, had)
+		} else {
+			rs.Flags[key] = flag
+			if !had {
+				rs.flagOrder = withKey(rs.flagOrder, key)
+			}
+		}
+	} else {
+		_, had := rs.Segments[key]
+		if segment == nil {
+			delete(rs.Segments, key)
+			rs.segmentOrder = without(rs.segmentOrder, key, had)
+		} else {
+			rs.Segments[key] = segment
+			if !had {
+				rs.segmentOrder = withKey(rs.segmentOrder, key)
+			}
+		}
+	}
+	rs.Version = version
+	rs.Checksum = ""
+	if hasChecksum {
+		rs.Checksum = expected
+	}
+	c.digest.apply(id, after, sum)
+	// The ETag names the snapshot before this patch.
+	c.etag = ""
+	b.dirty = true
+	b.touch(kind, key)
+	return true
+}
+
+func without(order []string, key string, had bool) []string {
+	if !had {
+		return order
+	}
+	for i, k := range order {
+		if k == key {
+			return append(order[:i], order[i+1:]...)
+		}
+	}
+	return order
+}
+
+// withKey adds a new key where Object.keys would list it.
+func withKey(order []string, key string) []string {
+	order = append(order, key)
+	if isArrayIndex(key) {
+		order = jsKeyOrder(order)
+	}
+	return order
+}
+
+// finish publishes the working ruleset if the batch changed it.
+func (b *batch) finish() {
+	if !b.dirty {
+		return
+	}
+	b.c.publish(b.rs)
+	if b.first {
+		return
+	}
+	ev := ChangeEvent{Version: b.rs.Version, Flags: sortedKeys(b.flags), Segments: sortedKeys(b.segments)}
+	if len(ev.Flags) > 0 || len(ev.Segments) > 0 {
+		emit(b.c, b.c.listeners.change, ev)
+	}
+}
+
+func sortedKeys(set map[string]struct{}) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// applyMessages applies stream events in batches of at most MaxStreamBatch.
+// It returns false when one forced a resync; nothing after it is applied.
+func (c *Client) applyMessages(msgs []sseMessage) bool {
+	for len(msgs) > 0 {
+		n := min(len(msgs), c.cfg.MaxStreamBatch)
+		cur := c.snap.Load()
+		b := &batch{c: c, first: cur == nil}
+		if cur != nil {
+			b.rs = cur.rs
+		}
+		ok := true
+		for _, m := range msgs[:n] {
+			if ok = c.applyMessage(b, m); !ok {
+				break
+			}
+		}
+		b.finish()
+		if !ok {
+			return false
+		}
+		msgs = msgs[n:]
+	}
+	return true
+}
+
+// applyMessage applies one stream event; false when it forced a resync.
+func (c *Client) applyMessage(b *batch, m sseMessage) bool {
+	if m.event != "put" && m.event != "patch" {
+		return true
+	}
+	v, err := parseJSValue([]byte(m.data))
+	if err != nil {
+		c.cfg.Logger.Warn("ignored a malformed stream event", "event", m.event)
+		return true
+	}
+	if m.event == "put" {
+		resyncs := c.resyncs.Load()
+		if !b.put(v) {
+			// An invalid snapshot is skipped; one that failed its checksum
+			// asked for a resync, which reopens the stream.
+			return c.resyncs.Load() == resyncs
+		}
+		if m.hasID {
+			c.lastEventID, c.hasLastEventID = m.id, true
+		}
+		return true
+	}
+	version, err := strconv.ParseInt(m.id, 10, 64)
+	msg, isObj := v.(*jsObject)
+	if !m.hasID || err != nil || version < 0 || version > maxSafeInteger || !isObj {
+		return true
+	}
+	if !b.patch(msg, version) {
+		return false
+	}
+	c.lastEventID, c.hasLastEventID = m.id, true
+	return true
+}
+
+// --- Streaming and polling ---
+
+// errStreamAuth ends the sync loops.
+var errStreamAuth = errors.New("refused")
+
+// streamLoop holds the stream open, polls while it is down, and backs off
+// between reconnects.
+func (c *Client) streamLoop() {
+	attempt := 0
+	var downSince, lastPoll time.Time
+	for c.ctx.Err() == nil {
+		received, wait, err := c.streamOnce()
+		if errors.Is(err, errStreamAuth) || c.ctx.Err() != nil {
+			c.streamUp = false
+			c.refreshStatus()
+			return
+		}
+		if err != nil {
+			c.cfg.Logger.Warn("stream disconnected", "error", err.Error())
+		}
+		if c.streamUp {
+			downSince, lastPoll = time.Time{}, time.Time{}
+		}
+		c.streamUp = false
+		c.refreshStatus()
+		now := c.cfg.now()
+		if downSince.IsZero() {
+			downSince = now
+		}
+		// A connection that ended in a checksum failure keeps backing off,
+		// so a server that keeps sending something unverifiable isn't hammered.
+		if received && c.checksumFailures == 0 {
+			attempt = 0
+		}
+		delay := c.cfg.ReconnectInitial << min(attempt, 20)
+		if delay > c.cfg.ReconnectMax || delay <= 0 {
+			delay = c.cfg.ReconnectMax
+		}
+		attempt = min(attempt+1, 20)
+		delay = time.Duration(float64(delay) * (0.5 + mrand.Float64()/2))
+		delay = max(delay, wait)
+		reconnectAt := now.Add(delay)
+		// While the stream is down, poll so changes still arrive.
+		for {
+			next := reconnectAt
+			if c.snap.Load() == nil && lastPoll.IsZero() {
+				next = now
+			} else if base := maxTime(downSince, lastPoll); base.Add(c.cfg.PollInterval).Before(next) {
+				next = base.Add(c.cfg.PollInterval)
+			}
+			if !c.sleep(next.Sub(c.cfg.now())) {
+				return
+			}
+			now = c.cfg.now()
+			if next.Equal(reconnectAt) || !now.Before(reconnectAt) {
+				break
+			}
+			lastPoll = now
+			if c.poll() == errStreamAuth {
+				return
+			}
+		}
+	}
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// streamOnce runs one stream connection until it drops. received says
+// whether any event arrived; wait is a Retry-After the server asked for.
+func (c *Client) streamOnce() (received bool, wait time.Duration, err error) {
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	idle := time.AfterFunc(c.cfg.StreamIdleTimeout, cancel)
+	defer idle.Stop()
+	req, err := c.newRequest(ctx, http.MethodGet, "/sdk/v1/stream", nil)
+	if err != nil {
+		return false, 0, err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if c.hasLastEventID {
+		req.Header.Set("Last-Event-ID", c.lastEventID)
+	}
+	res, err := c.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return false, 0, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+		c.fail(&AuthError{Status: res.StatusCode})
+		return false, 0, errStreamAuth
+	}
+	if res.StatusCode != http.StatusOK {
+		return false, retryAfter(res.Header), fmt.Errorf("stream answered %d", res.StatusCode)
+	}
+	c.streamUp = true
+	c.refreshStatus()
+	parser := newSSEParser(c.cfg.MaxMessageBytes)
+	buf := make([]byte, 32<<10)
+	var msgs []sseMessage
+	for {
+		n, readErr := res.Body.Read(buf)
+		if n > 0 {
+			idle.Reset(c.cfg.StreamIdleTimeout)
+			var perr error
+			msgs, perr = parser.feed(buf[:n], msgs[:0])
+			received = received || len(msgs) > 0
+			if !c.applyMessages(msgs) {
+				return received, 0, nil
+			}
+			if perr != nil {
+				return received, 0, perr
+			}
+			c.refreshStatus()
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				msgs = parser.end(msgs[:0])
+				received = received || len(msgs) > 0
+				c.applyMessages(msgs)
+				return received, 0, errors.New("stream ended")
+			}
+			if ctx.Err() != nil && c.ctx.Err() == nil {
+				return received, 0, errors.New("stream silent too long")
+			}
+			return received, 0, readErr
+		}
+	}
+}
+
+// pollLoop polls every PollInterval when streaming is off.
+func (c *Client) pollLoop() {
+	for {
+		if c.poll() == errStreamAuth {
+			return
+		}
+		if !c.sleep(c.cfg.PollInterval) {
+			return
+		}
+	}
+}
+
+// poll makes one ETag-conditional fetch of the ruleset.
+func (c *Client) poll() error {
+	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.RequestTimeout)
+	defer cancel()
+	err := c.pollOnce(ctx)
+	c.pollOK = err == nil
+	if err != nil && err != errStreamAuth && c.ctx.Err() == nil {
+		c.cfg.Logger.Warn("poll failed", "error", err.Error())
+	}
+	c.refreshStatus()
+	return err
+}
+
+func (c *Client) pollOnce(ctx context.Context) error {
+	req, err := c.newRequest(ctx, http.MethodGet, "/sdk/v1/ruleset", nil)
+	if err != nil {
+		return err
+	}
+	if c.etag != "" {
+		req.Header.Set("If-None-Match", c.etag)
+	}
+	res, err := c.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	switch {
+	case res.StatusCode == http.StatusNotModified && c.snap.Load() != nil:
+		return nil
+	case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden:
+		c.fail(&AuthError{Status: res.StatusCode})
+		return errStreamAuth
+	case res.StatusCode != http.StatusOK:
+		return fmt.Errorf("ruleset request answered %d", res.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, int64(c.cfg.MaxMessageBytes)+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > c.cfg.MaxMessageBytes {
+		return errors.New("ruleset larger than MaxMessageBytes")
+	}
+	v, err := parseJSValue(body)
+	if err != nil {
+		return fmt.Errorf("ruleset is not JSON: %w", err)
+	}
+	b := &batch{c: c, first: c.snap.Load() == nil}
+	if !b.put(v) {
+		return errors.New("ruleset refused")
+	}
+	b.finish()
+	c.etag = res.Header.Get("ETag")
+	return nil
+}
+
+// --- Evaluation ---
+
+func (c *Client) evaluate(flagKey string, ctx Context) Evaluation {
+	s := c.snap.Load()
+	if s == nil {
+		return Evaluation{Reason: ReasonError, ErrorCode: ErrorProviderNotReady}
+	}
+	e := Evaluate(s.rs, flagKey, ctx)
+	if e.Reason != ReasonError {
+		c.recordExposure(flagKey, e.Variant, e.Reason, ctx)
+	}
+	return e
+}
+
+// Detail evaluates a flag and returns the full result; fallback is the
+// value on any error.
+func (c *Client) Detail(flagKey string, ctx Context, fallback any) Detail {
+	e := c.evaluate(flagKey, ctx)
+	if e.Reason == ReasonError {
+		return Detail{Value: fallback, Reason: ReasonError, ErrorCode: e.ErrorCode}
+	}
+	return Detail{Value: e.Value, Variant: e.Variant, Reason: e.Reason, RuleID: e.RuleID}
+}
+
+func typed[T any](c *Client, flagKey string, ctx Context, fallback T) (T, Evaluation) {
+	e := c.evaluate(flagKey, ctx)
+	if e.Reason == ReasonError {
+		return fallback, e
+	}
+	v, ok := e.Value.(T)
+	if !ok {
+		return fallback, Evaluation{Reason: ReasonError, ErrorCode: ErrorTypeMismatch}
+	}
+	return v, e
+}
+
+func detailOf[T any](v T, e Evaluation) Detail {
+	if e.Reason == ReasonError {
+		return Detail{Value: v, Reason: ReasonError, ErrorCode: e.ErrorCode}
+	}
+	return Detail{Value: v, Variant: e.Variant, Reason: e.Reason, RuleID: e.RuleID}
+}
+
+// BoolVariation returns a boolean flag's value, or fallback on any error.
+func (c *Client) BoolVariation(flagKey string, ctx Context, fallback bool) bool {
+	v, _ := typed(c, flagKey, ctx, fallback)
+	return v
+}
+
+// StringVariation returns a string flag's value, or fallback on any error.
+func (c *Client) StringVariation(flagKey string, ctx Context, fallback string) string {
+	v, _ := typed(c, flagKey, ctx, fallback)
+	return v
+}
+
+// NumberVariation returns a number flag's value, or fallback on any error.
+func (c *Client) NumberVariation(flagKey string, ctx Context, fallback float64) float64 {
+	v, _ := typed(c, flagKey, ctx, fallback)
+	return v
+}
+
+// JSONVariation returns any flag's value as encoding/json would decode it,
+// or fallback on any error.
+func (c *Client) JSONVariation(flagKey string, ctx Context, fallback any) any {
+	e := c.evaluate(flagKey, ctx)
+	if e.Reason == ReasonError {
+		return fallback
+	}
+	return e.Value
+}
+
+// BoolDetail is BoolVariation with the reason, variant and rule.
+func (c *Client) BoolDetail(flagKey string, ctx Context, fallback bool) Detail {
+	return detailOf(typed(c, flagKey, ctx, fallback))
+}
+
+// StringDetail is StringVariation with the reason, variant and rule.
+func (c *Client) StringDetail(flagKey string, ctx Context, fallback string) Detail {
+	return detailOf(typed(c, flagKey, ctx, fallback))
+}
+
+// NumberDetail is NumberVariation with the reason, variant and rule.
+func (c *Client) NumberDetail(flagKey string, ctx Context, fallback float64) Detail {
+	return detailOf(typed(c, flagKey, ctx, fallback))
+}
+
+// --- Events ---
+
+// validContextKey: the server takes context keys of 1 to 1,024 UTF-16 units.
+func validContextKey(key string) bool {
+	return key != "" && utf16Len(key) <= 1024
+}
+
+func (c *Client) recordExposure(flag, variant string, reason Reason, ctx Context) {
+	if c.cfg.DisableExposures || c.ctx.Err() != nil {
+		return
+	}
+	c.evMu.Lock()
+	defer c.evMu.Unlock()
+	c.events.count(flag, variant, 1)
+	if reason != ReasonSplit {
+		return
+	}
+	key, _ := ctx["key"].(string)
+	k := exposureKey{flag, key}
+	if !validContextKey(key) || c.seen.has(k) {
+		return
+	}
+	if c.events.firstExposure(firstExposure{Flag: flag, Variant: variant, Key: key, At: c.cfg.now().UnixMilli()}) {
+		c.seen.add(k)
+	}
+}
+
+// Track records a conversion for ctx, such as a purchase, sent with the
+// next flush. Experiment results count it for the variant of each flag the
+// context was first served. It returns false, recording nothing, if the
+// event key or context key is invalid, the client is closed, or MaxEvents
+// events are already waiting.
+func (c *Client) Track(event string, ctx Context) bool {
+	return c.track(event, ctx, nil)
+}
+
+// TrackValue is Track with a value, such as a price, of at most 1e15 in size.
+func (c *Client) TrackValue(event string, ctx Context, value float64) bool {
+	if math.IsNaN(value) || math.Abs(value) > 1e15 {
+		c.cfg.Logger.Warn("Track ignored an invalid value", "event", event)
+		return false
+	}
+	return c.track(event, ctx, &value)
+}
+
+func (c *Client) track(event string, ctx Context, value *float64) bool {
+	key, _ := ctx["key"].(string)
+	if !isKey(event) || !validContextKey(key) {
+		c.cfg.Logger.Warn("Track ignored an invalid event", "event", event)
+		return false
+	}
+	if c.ctx.Err() != nil {
+		return false
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		c.cfg.Logger.Warn("Track could not make an event id", "error", err.Error())
+		return false
+	}
+	conv := conversion{ID: hex.EncodeToString(id[:]), Event: event, Key: key, Value: value, At: c.cfg.now().UnixMilli()}
+	c.evMu.Lock()
+	defer c.evMu.Unlock()
+	return c.events.conversion(conv)
+}
+
+func (c *Client) flushLoop() {
+	t := time.NewTicker(c.cfg.FlushInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			ctx, cancel := context.WithTimeout(c.ctx, c.cfg.RequestTimeout)
+			c.Flush(ctx)
+			cancel()
+		case <-c.ctx.Done():
+			return
+		}
+	}
+}
+
+// Flush sends pending exposure counts, first exposures and conversions now,
+// in requests packed to the server's limits. What can't be sent goes back
+// into the bounded buffers and is retried after an exponential backoff
+// (1 s doubling up to 60 s) or the server's Retry-After. A request the
+// server refuses with a 4xx other than 429 is dropped: sending it again
+// would not help. Flush runs on a timer and at Close.
+func (c *Client) Flush(ctx context.Context) {
+	c.flushMu.Lock()
+	defer c.flushMu.Unlock()
+	c.evMu.Lock()
+	if c.events.empty() || c.cfg.now().Before(c.retryAt) {
+		c.evMu.Unlock()
+		return
+	}
+	all, since := c.events.take(c.cfg.now().UnixMilli())
+	c.evMu.Unlock()
+	requests := packEvents(all)
+	for i, r := range requests {
+		wait, err := c.sendEvents(ctx, r)
+		c.evMu.Lock()
+		if err != nil {
+			c.sendFailures++
+			backoff := time.Second << min(c.sendFailures, 6)
+			backoff = min(backoff, time.Minute)
+			if wait > 0 {
+				backoff = wait
+			}
+			c.retryAt = c.cfg.now().Add(backoff)
+			for _, rest := range requests[i:] {
+				c.events.merge(rest, since)
+			}
+			c.evMu.Unlock()
+			c.cfg.Logger.Warn("could not send events; keeping them", "error", err.Error())
+			return
+		}
+		c.sendFailures = 0
+		c.evMu.Unlock()
+	}
+}
+
+// sendEvents posts one request. An error means try again later.
+func (c *Client) sendEvents(ctx context.Context, r eventBatch) (time.Duration, error) {
+	body, err := json.Marshal(r)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.RequestTimeout)
+	defer cancel()
+	req, err := c.newRequest(ctx, http.MethodPost, "/sdk/v1/events", body)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+	res.Body.Close()
+	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
+		return retryAfter(res.Header), fmt.Errorf("events answered %d", res.StatusCode)
+	}
+	if res.StatusCode >= 300 {
+		c.cfg.Logger.Warn("server refused events", "status", res.StatusCode)
+	}
+	return 0, nil
+}
+
+// Close stops syncing, sends pending events (bounded by ctx) and marks the
+// client closed. Variations keep answering from the last ruleset.
+func (c *Client) Close(ctx context.Context) {
+	c.mu.Lock()
+	closed := c.status == StatusClosed
+	c.mu.Unlock()
+	if closed {
+		return
+	}
+	c.cancel()
+	c.wg.Wait()
+	c.setStatus(StatusClosed)
+	c.Flush(ctx)
+}

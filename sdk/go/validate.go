@@ -601,6 +601,11 @@ func ParseRuleset(data []byte) (*Ruleset, error) {
 	if err != nil {
 		return nil, err
 	}
+	return rulesetFromValue(v)
+}
+
+// rulesetFromValue validates a decoded ruleset and prepares it for evaluation.
+func rulesetFromValue(v any) (*Ruleset, error) {
 	var s shape
 	if !s.ruleset(v) {
 		return nil, &ValidationError{s.issues}
@@ -624,6 +629,11 @@ func ParseFlag(data []byte) (*Flag, error) {
 	if err != nil {
 		return nil, err
 	}
+	return flagFromValue(v)
+}
+
+// flagFromValue validates a decoded flag and prepares it for evaluation.
+func flagFromValue(v any) (*Flag, error) {
 	var s shape
 	if !s.flag(v, path{}) {
 		return nil, &ValidationError{s.issues}
@@ -642,6 +652,11 @@ func ParseSegment(data []byte) (*Segment, error) {
 	if err != nil {
 		return nil, err
 	}
+	return segmentFromValue(v)
+}
+
+// segmentFromValue validates a decoded segment and prepares it for evaluation.
+func segmentFromValue(v any) (*Segment, error) {
 	var s shape
 	if !s.segment(v, path{}) {
 		return nil, &ValidationError{s.issues}

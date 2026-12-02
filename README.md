@@ -178,7 +178,7 @@ $ pnpm --filter @flagship/admin dev   # UI on :5173, proxying to a server on :80
 | `@flagship/edge`             | edge        | Workers, Deno and other fetch-only runtimes; local evaluation, cold starts from a pluggable cache, events sent per request through `waitUntil`; 15 KB gzipped        |
 | `@flagship/browser`          | web apps    | client key; the server evaluates the user's context and the SDK caches the values for synchronous reads; refetches when the version changes                          |
 | `@flagship/react`            | React       | `FlagshipProvider`, `useFlag`, `useFlagDetail` and `useFlags` over `@flagship/browser`; server-rendered pages hydrate from `@flagship/node` bootstrap values         |
-| `sdk/go`                     | Go servers  | in progress: model, validation and evaluator, matching `@flagship/core` on every generated vector; streaming and events next                                         |
+| `sdk/go`                     | Go servers  | standard library only; evaluates locally, matching `@flagship/core` on every generated vector; SSE with resume, ETag polling fallback, checksums, batched events     |
 | `@flagship/core`             | everything  | model, validation, evaluator; also used by the admin UI's preview                                                                                                    |
 | `@flagship/admin-client`     | tooling     | the admin API over `fetch`, one typed method per operation, generated from `GET /api/openapi.json`; errors are `AdminApiError` with the server's code                |
 | `@flagship/cli`              | terminals   | the `flagship` command: profiles, flags, segments, change requests, `eval` with a trace, `export`, flags as code; `--json` everywhere                                |
@@ -210,6 +210,34 @@ export default {
 - **Cold starts.** A new isolate takes the ruleset from memory, then from the cache, then from the server. Only the last case waits on the network, at most `requestTimeoutMs` (5 s). Every copy is verified before it is used: its shape, then its checksum. A copy older than `maxAgeMs` (30 s) is still served while one conditional request refreshes it in the background, and the result goes back into the cache. The cache key is a hash of the server URL and the SDK key. The key itself is never stored.
 - **Request scopes.** `client.scope(ctx)` (or `client.run(ctx, handler)`) evaluates against the ruleset that was current when the request began, so one request never sees a flag change halfway through. The scope collects that request's exposure counts, first exposures and `track()` conversions, and `end()` sends them through `ctx.waitUntil`. No timers run between requests. If a send fails, the events wait in a bounded buffer and go out with a later request, after a backoff or the server's `Retry-After`.
 - **Streaming.** Where a connection may outlive a request (Deno, Bun, a Durable Object), `client.connect({ signal })` holds `/sdk/v1/stream` open. It applies verified patches, resumes with `Last-Event-ID`, reconnects with jittered backoff and writes each change to the cache. While the stream is up, scopes never refresh.
+
+### Go servers
+
+`sdk/go` uses only the standard library. The client keeps the environment's ruleset in memory and evaluates locally, with no allocation on the usual path.
+
+```go
+import flagship "github.com/laiwf94/flagship/sdk/go"
+
+client, err := flagship.NewClient(flagship.Config{SDKKey: os.Getenv("FLAGSHIP_SDK_KEY"), BaseURL: "https://flags.example.com"})
+if err != nil {
+	log.Fatal(err)
+}
+defer client.Close(context.Background()) // sends pending events
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+client.WaitForReady(ctx) // false after 5 s: variations return their fallbacks until a ruleset arrives
+cancel()
+
+user := flagship.Context{"key": userID, "plan": "pro"}
+if client.BoolVariation("new-checkout", user, false) {
+	// ...
+}
+client.Track("purchase", user)
+```
+
+- **Streaming.** The client holds `/sdk/v1/stream` open and resumes with `Last-Event-ID` after a drop, with jittered backoff (1 s up to 30 s, or the server's `Retry-After`). A stream silent for 60 s is reopened. Stream events that arrive together are applied to a private copy and published as one swap, with one `OnChange` call, up to `MaxStreamBatch` (256) at a time.
+- **Polling.** While the stream is down, or with `DisableStreaming`, the client polls `/sdk/v1/ruleset` every 30 s with `If-None-Match`.
+- **Checksums.** Every snapshot and patch is checked against the server's checksum before it is used, one entry hash per patch. On a mismatch or an invalid patch the client keeps its last verified ruleset and reconnects without `Last-Event-ID` to get a full snapshot.
+- **Events.** Exposure counts, first exposures for split contexts and `Track` conversions are kept in bounded buffers (`MaxExposureKeys`, `MaxEvents`, 10,000 each). Every 10 s they are sent in requests packed to the server's limits. A failed send is kept and retried after a backoff or `Retry-After`. `Dropped()` counts what didn't fit.
 
 ### React and server rendering
 
@@ -501,7 +529,7 @@ with stable codes: `invalid_argument` 400 (with field paths in `details`), `unau
 | Evaluator    | A second, plainly written implementation agrees with it on 1,000 random valid rulesets and contexts. Deliberately broken evaluators (exclusion after inclusion, ignoring a disabled prerequisite, rollout ranges walked backwards, negation matching missing attributes) fail it.                                                                                                                                                                                                                                                                                                                     |
 | Bucketing    | MurmurHash3 checked against published vectors and a BigInt reference on random Unicode; property tests for stickiness as percentages grow and for distribution over 100k users.                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Regex engine | 5,000 random patterns compared with JavaScript's `RegExp`; catastrophic patterns on 1 KB inputs finish in microseconds.                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Go SDK       | About 60,000 checks generated from the TypeScript core (MurmurHash3, number formatting, semver, 5,000 regex patterns, validation issues on mutated rulesets, evaluations of generated rulesets and contexts) reproduced exactly by `go test`, after `gofmt` and `go vet`.                                                                                                                                                                                                                                                                                                                             |
+| Go SDK       | About 60,000 checks generated from the TypeScript core (MurmurHash3, number formatting, semver, 5,000 regex patterns, validation issues on mutated rulesets, evaluations of generated rulesets and contexts) reproduced exactly by `go test`, after `gofmt` and `go vet`. The client is tested against a fake HTTP server: snapshots and patches with the conformance checksums, resume, resyncs, polling with ETags, idle timeouts, and event batching, retries and bounds.                                                                                                                          |
 | Conformance  | 6 JSON case files (every operator and reason, segments, prerequisites, pinned rollout buckets, checksums of a ruleset and four patches, canonical JSON vectors) run against the core evaluator, the Node SDK over HTTP, the server's evaluate endpoint, and the browser SDK against the real server.                                                                                                                                                                                                                                                                                                  |
 | Server       | Every route against a real Postgres 17 (Testcontainers): concurrent edits get one winner, two scheduler instances apply a change once, a stream resumes with exactly the missed patches, a project exported and imported again serves rulesets with the same checksums, a change made on one instance reaches a stream on another, the listener recovers when its connection is killed, revoked keys lose their streams, and tokens and contexts never reach the logs.                                                                                                                                |
 | Faults       | Two real server processes behind a TCP load balancer with 40 SDK clients evaluating through it: pooled Postgres connections killed, LISTEN sessions killed and an instance SIGKILLed, each followed at once by a kill-switch change. Every SDK serves the change within about a second, no evaluation falls back to a default, and every SDK ends on the server's checksum.                                                                                                                                                                                                                           |
@@ -579,7 +607,7 @@ packages/sdk-node      Node SDK and OpenFeature provider
 packages/sdk-browser   browser SDK
 packages/sdk-edge      edge SDK: fetch, Web Streams and Web Crypto only
 packages/sdk-react     React provider and hooks over the browser SDK, with server-rendered bootstrap
-sdk/go                 Go server SDK: model, validation and evaluator ported from packages/core
+sdk/go                 Go server SDK: evaluator ported from packages/core, streaming client, events
 packages/admin-client  typed admin API client, generated from the OpenAPI document
 packages/cli           the flagship command line
 apps/server            Fastify server: admin API, SDK endpoints, streaming hub, scheduler, exposures

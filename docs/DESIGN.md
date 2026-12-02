@@ -567,7 +567,8 @@ source. The package compiles with no Node types, against the DOM library only.
 `sdk/go` is a Go module with no dependencies outside the standard library. Its first part is
 a port of `packages/core`: the ruleset model, validation (`ParseRuleset`, `ParseFlag`,
 `ParseSegment`) and the evaluator (`Evaluate`, `EvaluateAll`), with MurmurHash3 bucketing, the
-semver rules and the regex engine. Streaming, polling and events come next.
+semver rules and the regex engine. Its second part is the client: streaming, polling,
+checksums and events (see [The Go client](#the-go-client)).
 
 **Same answers, not similar ones.** A Go service and a Node service must put a user in the same
 bucket and reject the same ruleset with the same message, so the port follows JavaScript where
@@ -616,6 +617,49 @@ ignored, or the semver length limit moved.
 fixed array, MurmurHash3 hashes the salt and value in place rather than joining them, and the
 Pike VM takes its thread lists from a pool. Allocation counts and benchmarks are a later task
 this week.
+
+### The Go client
+
+`NewClient` starts one goroutine that keeps the ruleset current and one that flushes events.
+It follows the Node SDK's rules (see [Streaming changes to SDKs](#streaming-changes-to-sdks)
+and [When things fail](#when-things-fail)), with these differences for Go:
+
+**Reads never wait.** Evaluations load the current ruleset from an `atomic.Pointer`. The
+ruleset is never changed once published. The sync goroutine applies changes to a private
+copy and swaps the pointer, so a reader never takes a lock for the ruleset and never sees a
+half-applied change. Exposure counting takes a mutex and uses map keys made of the flag and
+variant strings, so a flag that was already counted allocates nothing.
+`testing.AllocsPerRun` measures 0 allocations for a boolean, a split string and a number
+variation.
+
+**Bounded stream batches.** Each read from the stream is parsed (the WHATWG rules, as in
+the TypeScript parser, plus a 64 MiB line limit) and all the events it completed are applied
+together. Up to `MaxStreamBatch` (256) of them make one copy of the flag and segment maps, one
+pointer swap and one `OnChange` call listing every key touched. A replay of thousands of
+patches after a reconnect therefore costs a few copies, not one per patch, and readers see a
+new version at least every 256 events. When an event fails its check, the events verified
+before it in the batch are still published. Nothing after it is applied, and the connection
+is closed for a resync.
+
+**Checksums.** `checksum.go` ports `RulesetDigest`. Canonical JSON is written from the
+decoder's JavaScript-ordered values: keys sorted by UTF-16 code units (a character above
+U+FFFF sorts before U+E000 to U+FFFF, unlike byte order), numbers with `Number::toString`
+rules and strings escaped as `JSON.stringify` escapes them. The sum is four `uint64` words
+added with carry. `checksum_test.go` reproduces `packages/conformance/cases/checksums.json`:
+the snapshot, each patch and every canonical JSON value with its SHA-256. Another test sends
+the same vectors through the client over a stream. A put's changed keys come from comparing
+entry digests, so no JSON is re-serialised to find them.
+
+**Events.** Packing follows `packEvents` (1,000 items and 200,000 bytes per request) and
+also splits a count above the server's 1,000,000 per item, which a hot flag can reach in
+one 10 s window. A failed request goes back into the bounded buffers, keeping the earliest
+first exposure per context. Sending then waits for `Retry-After` or a backoff of 2 s
+doubling to 60 s. A 4xx other than 429 is dropped. Conversion ids are 128 random bits in
+hex. `Close` stops syncing and sends what is pending, bounded by its context.
+
+**Listeners** (`OnChange`, `OnStatus`, `OnError`) run on the sync goroutine, one after
+another. A panic in one is logged and the next still runs. `Logger` takes a message and
+key-value pairs, so a `*slog.Logger` works as one.
 
 ## Browsers get values, not rules
 
