@@ -70,6 +70,68 @@ describe('matchAttributeClause', () => {
   });
 });
 
+describe('list attributes and negation', () => {
+  const list = (values: ClauseValue[], negate?: boolean) => clause('groups', 'in', values, negate);
+
+  it('negates to "no element matches"', () => {
+    expect(matchAttributeClause(list(['admin'], true), ctx)).toBe(true);
+    expect(matchAttributeClause(list(['beta'], true), ctx)).toBe(false);
+    expect(matchAttributeClause(list(['admin', 'staff'], true), ctx)).toBe(false);
+  });
+
+  it('treats an empty list as present: it matches nothing, so the negation matches', () => {
+    const empty: Context = { key: 'k', groups: [] };
+    expect(matchAttributeClause(list(['beta']), empty)).toBe(false);
+    expect(matchAttributeClause(list(['beta'], true), empty)).toBe(true);
+  });
+
+  it('ignores elements of the wrong type instead of coercing them', () => {
+    const mixed: Context = { key: 'k', scores: [1, 'high', true, 7] };
+    expect(matchAttributeClause(clause('scores', 'gt', [5]), mixed)).toBe(true);
+    expect(matchAttributeClause(clause('scores', 'lt', [1]), mixed)).toBe(false);
+    expect(matchAttributeClause(clause('scores', 'startsWith', ['hi']), mixed)).toBe(true);
+    expect(matchAttributeClause(clause('scores', 'in', ['1']), mixed)).toBe(false);
+  });
+});
+
+describe('semver clauses', () => {
+  const at = (version: unknown): Context => ({ key: 'k', version: version as string });
+  const semver = (op: AttributeOperator, value: string, negate?: boolean) =>
+    clause('version', op, [value], negate);
+
+  it('reads a leading v and a missing minor or patch on both sides', () => {
+    expect(matchAttributeClause(semver('semverEq', '2.0.0'), at('v2'))).toBe(true);
+    expect(matchAttributeClause(semver('semverEq', 'v2.4'), at('2.4.0'))).toBe(true);
+    expect(matchAttributeClause(semver('semverGt', '2'), at('2.0.1'))).toBe(true);
+    expect(matchAttributeClause(semver('semverLt', '2.10'), at('2.9.9'))).toBe(true);
+  });
+
+  it('ignores build metadata', () => {
+    expect(matchAttributeClause(semver('semverEq', '1.0.0+b2'), at('1.0.0+b1'))).toBe(true);
+    expect(matchAttributeClause(semver('semverLt', '1.0.1+a'), at('1.0.0+z'))).toBe(true);
+  });
+
+  it('orders a pre-release before its release', () => {
+    expect(matchAttributeClause(semver('semverLt', '1.0.0'), at('1.0.0-rc.1'))).toBe(true);
+    expect(matchAttributeClause(semver('semverGt', '1.0.0-rc.1'), at('1.0.0'))).toBe(true);
+    expect(matchAttributeClause(semver('semverGt', '1.0.0'), at('1.0.0-rc.1'))).toBe(false);
+    expect(matchAttributeClause(semver('semverLt', '1.0.0-rc.10'), at('1.0.0-rc.9'))).toBe(true);
+  });
+
+  it('does not match a value that is not a version, but its negation does', () => {
+    for (const bad of ['next', '1.2.3.4', '01.2.3', 3, true]) {
+      expect(matchAttributeClause(semver('semverLt', '2.0.0'), at(bad))).toBe(false);
+      expect(matchAttributeClause(semver('semverLt', '2.0.0', true), at(bad))).toBe(true);
+    }
+  });
+
+  it('matches a list of versions when any element satisfies the clause', () => {
+    const versions: Context = { key: 'k', versions: ['1.0.0', 'junk', '3.1.0'] };
+    expect(matchAttributeClause(clause('versions', 'semverGt', ['3.0.0']), versions)).toBe(true);
+    expect(matchAttributeClause(clause('versions', 'semverGt', ['3.1.0']), versions)).toBe(false);
+  });
+});
+
 describe('clauseValueProblems', () => {
   it.each<[AttributeClause, string[]]>([
     [clause('a', 'equals', ['x', 'y']), ['"equals" takes exactly one value']],
