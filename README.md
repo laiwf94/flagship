@@ -552,6 +552,16 @@ every clause is checked), takes:
 | 50 rules with regex, 2 prerequisites                | 45 µs      |
 | All 200 typical flags for one browser request       | 114–147 µs |
 
+The Go SDK on the same cases, on a 4-vCPU Xeon with Go 1.24, allocating nothing per
+evaluation:
+
+| Case                                                | Time   |
+| --------------------------------------------------- | ------ |
+| One flag, no rules                                  | 38 ns  |
+| 5 rules × 3 clauses, 1k-member segment, 10% rollout | 276 ns |
+| 50 rules with regex, 2 prerequisites                | 9.5 µs |
+| All 200 typical flags for one browser request       | 77 µs  |
+
 Update latency, from the API call that makes a change to each connected SSE stream receiving
 it, 20 changes per run, client threads on the same machine:
 
@@ -579,7 +589,7 @@ reconnect.
 dates: every query's p95 is under 3 ms against a 50 ms budget
 ([`bench/results/audit.json`](bench/results/audit.json)).
 
-`pnpm bench` and `pnpm bench:fanout` reproduce the first two tables. `pnpm bench:faults` runs
+`pnpm bench`, `pnpm bench:go` and `pnpm bench:fanout` reproduce the first three tables. `pnpm bench:faults` runs
 the fault suite with 10 rounds per fault and writes recovery times to
 [`bench/results/faults.json`](bench/results/faults.json); a nightly CI job runs it too and
 keeps the JSON as an artifact.

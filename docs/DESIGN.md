@@ -638,8 +638,33 @@ ignored, or the semver length limit moved.
 **Parsed once, evaluated often.** Parsing indexes segment members into sets and compiles every
 `matches` pattern. Evaluation then doesn't touch the parser. The prerequisite stack lives in a
 fixed array, MurmurHash3 hashes the salt and value in place rather than joining them, and the
-Pike VM takes its thread lists from a pool. Allocation counts and benchmarks are a later task
-this week.
+Pike VM takes its thread lists from a pool. `TestEvaluationAllocations` holds this with
+`testing.AllocsPerRun` in the normal test run: `Evaluate` allocates nothing on the small,
+typical and large benchmark rulesets, whether the context falls through every rule, is a
+segment member, matches a segment rule or matches a regex rule, and neither do the client's
+`BoolVariation`, `StringVariation` (a split), `NumberVariation` and `BoolDetail`. Coverage
+builds count their own allocations, so the test skips itself under `-cover`. The numbers are
+in [Benchmarks](#benchmarks).
+
+**Fuzzing.** `fuzz_test.go` has four targets, `FuzzParseJSON`, `FuzzParseRuleset`,
+`FuzzParseFlag` and `FuzzParseSegment`. `go test` runs each on its seed corpus: every
+conformance ruleset with its flags and segments, the benchmark rulesets and hand-picked odd
+JSON. `go test -fuzz FuzzParseRuleset` and the others search further. None may panic, and:
+
+- the JSON parser accepts exactly what `encoding/json` accepts (after invalid UTF-8 is
+  replaced as JavaScript replaces it), except nesting deeper than 512, and decodes the same
+  values. A number too large for a double is the one value with no JSON form;
+- canonical JSON of an accepted value parses back to itself and is stable;
+- parsing the same input twice gives the same result and the same issues in the same order,
+  although Go randomises map iteration;
+- every issue has a message, an accepted ruleset has a checksum, and every flag in it
+  evaluates to one of its own variants or to an error a caller can fall back on, never to
+  `MALFORMED_FLAG` or `PREREQUISITE_CYCLE`;
+- an accepted segment contains every included key that is not excluded, and no excluded one.
+
+The first seed run found that invalid UTF-8 decoded differently from `TextDecoder` (#96).
+After that fix, about nine minutes of fuzzing across the four targets (5.6 million inputs)
+found nothing more.
 
 ### The Go client
 
@@ -1911,6 +1936,27 @@ every clause is checked):
 | 5 rules × 3 clauses, 1k-member segment, 10% rollout        | 0.54 µs             |
 | 50 rules with regex, 2 prerequisites                       | 45 µs               |
 | `evaluateAll`, 200 typical flags (one client-side request) | 114–147 µs          |
+
+`pnpm bench:go` runs the Go SDK's benchmarks (`sdk/go/bench_test.go`) on the same rulesets
+and contexts, three times each. On a 4-vCPU Xeon at 2.3 GHz with Go 1.24, median of three:
+
+| Case                                                       | Time    | Allocations per op |
+| ---------------------------------------------------------- | ------- | ------------------ |
+| One flag, no rules                                         | 38 ns   | 0                  |
+| 5 rules × 3 clauses, 1k-member segment, 10% rollout        | 276 ns  | 0                  |
+| 50 rules with regex, 2 prerequisites                       | 9.5 µs  | 0                  |
+| Typical, 4 goroutines in parallel                          | 95 ns   | 0                  |
+| `EvaluateAll`, 200 typical flags (one client-side request) | 77 µs   | 18–20 (the map)    |
+| Client `BoolVariation`, exposure counted                   | 92 ns   | 0                  |
+| Client `StringVariation`, split, context already seen      | 156 ns  | 0                  |
+| Client `BoolVariation`, 4 goroutines in parallel           | 283 ns  | 0                  |
+| `ParseRuleset`, typical (15 KB)                            | 0.27 ms | 4,672              |
+| `ParseRuleset`, 200 typical flags (320 KB)                 | 10.7 ms | 149,683            |
+| `Checksum`, typical                                        | 0.26 ms | 4,648              |
+
+Variation calls in parallel are slower than one at a time because exposure counting takes
+one mutex per client; evaluation itself scales. Parsing runs once per snapshot, off the read
+path, so its allocations are not on the typical path.
 
 `pnpm bench:fanout` starts Postgres and the built server, connects N streams from four worker
 threads, makes 20 kill-switch changes and measures from sending the API call (so the write
