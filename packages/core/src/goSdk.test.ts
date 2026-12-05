@@ -7,7 +7,7 @@
 // exactly, including issue paths, messages and their order.
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import fc from 'fast-check';
@@ -25,6 +25,7 @@ import { compareSemver, parseSemver } from './semver.js';
 import { parseFlag, parseRuleset, parseSegment } from './shape.js';
 
 const goDir = join(import.meta.dirname, '..', '..', '..', 'sdk', 'go');
+const casesDir = join(import.meta.dirname, '..', '..', 'conformance', 'cases');
 
 const sample = <T>(arb: fc.Arbitrary<T>, numRuns: number, seed: number): T[] =>
   fc.sample(arb, { numRuns, seed });
@@ -453,6 +454,16 @@ describe('the Go SDK in sdk/go', () => {
       expect(out).not.toMatch(/--- (SKIP|FAIL)/);
       for (const part of Object.keys(vectors)) {
         expect(out).toMatch(new RegExp(`--- PASS: TestVectors/${part} `));
+      }
+      // TestConformance replays packages/conformance/cases, directly and through the client.
+      const caseNames = readdirSync(casesDir)
+        .filter((f) => f.endsWith('.json'))
+        .map((f) => f.replace(/\.json$/, ''));
+      expect(caseNames.length).toBeGreaterThanOrEqual(6);
+      for (const name of caseNames) {
+        for (const part of ['evaluate', 'client']) {
+          expect(out).toMatch(new RegExp(`--- PASS: TestConformance/${name}/${part} `));
+        }
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

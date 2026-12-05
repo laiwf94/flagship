@@ -562,6 +562,24 @@ Deno process holding the stream keeps every short-lived isolate's cold start cur
 `portable.test.ts` rejects Node modules, `process`, `Buffer`, `setInterval` and `unref` in the
 source. The package compiles with no Node types, against the DOM library only.
 
+**Held to it in the runtimes themselves.** `packages/sdk-edge/runtimes` runs the conformance
+cases through `EdgeClient` three ways. In Node they run in process. For Deno and workerd, a
+rolldown build bundles the SDK, the in-memory `FakeServer` and the cases (inlined through
+`JSON.parse`, so a `__proto__` key stays a key) into one ES module with nothing left to
+import. Deno runs it with no permissions; workerd runs it as a worker's `test` handler. Each
+run cold-starts a client from the case's ruleset served with the expected checksum,
+evaluates every test in one request scope, then streams the checksum case's four patches and
+checks each lands on its checksum with no resync. The test compares the counts of
+evaluations and patches as well as the failures, so a runtime that skipped work would not
+pass. Deno and workerd are pinned dev dependencies of the package, so CI runs the same
+binaries as a laptop. `@flagship/conformance/compare` holds the case types and the
+comparison without Node imports, so the bundle can use them.
+
+**A size budget that fails the build.** `size.test.ts` bundles `src/index.ts` the way an
+application would (minified, platform-neutral, every dependency inlined) and fails if the
+result is over 20 KB gzipped, still imports anything, or contains zod. Today it is 44.3 KB
+minified and 15.1 KB gzipped.
+
 ## The Go server SDK
 
 `sdk/go` is a Go module with no dependencies outside the standard library. Its first part is
@@ -647,8 +665,11 @@ U+FFFF sorts before U+E000 to U+FFFF, unlike byte order), numbers with `Number::
 rules and strings escaped as `JSON.stringify` escapes them. The sum is four `uint64` words
 added with carry. `checksum_test.go` reproduces `packages/conformance/cases/checksums.json`:
 the snapshot, each patch and every canonical JSON value with its SHA-256. Another test sends
-the same vectors through the client over a stream. A put's changed keys come from comparing
-entry digests, so no JSON is re-serialised to find them.
+the same vectors through the client over a stream. `conformance_test.go` runs every case
+file in `packages/conformance/cases` twice: through `Evaluate`, and through a client that
+received the ruleset, with the checksum Go computed, over a stream. `goSdk.test.ts` fails
+unless both passed for every case file, so a case added later is held to Go as well. A put's
+changed keys come from comparing entry digests, so no JSON is re-serialised to find them.
 
 **Events.** Packing follows `packEvents` (1,000 items and 200,000 bytes per request) and
 also splits a count above the server's 1,000,000 per item, which a hot flag can reach in

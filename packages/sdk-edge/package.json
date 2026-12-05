@@ -17,9 +17,15 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p runtimes/tsconfig.json --noEmit"
   },
   "dependencies": {
     "@flagship/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@flagship/conformance": "workspace:*",
+    "deno": "2.9.6",
+    "rolldown": "1.2.13",
+    "workerd": "1.20261120.1"
   }
 }

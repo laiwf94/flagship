@@ -9,6 +9,10 @@
     ".": {
       "@flagship/source": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./compare": {
+      "@flagship/source": "./src/compare.ts",
+      "default": "./src/compare.ts"
     }
   },
   "scripts": {
