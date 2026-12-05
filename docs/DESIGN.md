@@ -610,6 +610,11 @@ Go would differ by default:
 A lone surrogate is the one input the two can't share: a Go string can't hold one, so it
 decodes as U+FFFD. MurmurHash3 already hashes it that way on both sides.
 
+Invalid UTF-8, in a JSON string or a stream line, decodes as the WHATWG decoder behind
+`TextDecoder` and `response.text()` decodes it: one U+FFFD per maximal ill-formed subpart, so
+`FF FE` is two and a four-byte sequence cut after three bytes is one. Go's
+`strings.ToValidUTF8` would turn the whole run into one, which changes lengths and buckets.
+
 **Proof.** `packages/core/src/goSdk.test.ts` runs in the normal test suite. Seeded generators
 produce about 60,000 checks from the TypeScript implementation. The Go tests must reproduce
 every one exactly, and `gofmt` and `go vet` must pass. The vectors cover:

@@ -55,9 +55,9 @@ func TestSSEParserEdges(t *testing.T) {
 	if len(got) != 1 || got[0].data != "last" {
 		t.Fatalf("final CR: %#v", got)
 	}
-	// Invalid UTF-8 is replaced, as TextDecoder does.
+	// Invalid UTF-8 is replaced, one U+FFFD per bad byte here, as TextDecoder does.
 	got = feedAll(t, newSSEParser(0), "data: \xff\xfe é\n\n")
-	if len(got) != 1 || got[0].data != "� é" {
+	if len(got) != 1 || got[0].data != "�� é" {
 		t.Fatalf("invalid UTF-8: %#v", got)
 	}
 	// Not a byte order mark after all.

@@ -139,7 +139,7 @@ func (p *sseParser) line(raw []byte) (sseMessage, bool) {
 	return sseMessage{}, false
 }
 
-// text decodes b as UTF-8, replacing invalid bytes with U+FFFD.
+// text decodes b as UTF-8 as TextDecoder does (see decodeUTF8).
 func text(b []byte) string {
-	return strings.ToValidUTF8(string(b), "�")
+	return decodeUTF8(b)
 }

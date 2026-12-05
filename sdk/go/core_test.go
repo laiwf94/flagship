@@ -1,6 +1,7 @@
 package flagship
 
 import (
+	"encoding/hex"
 	"errors"
 	"math"
 	"strings"
@@ -381,5 +382,42 @@ func TestJSONDecoding(t *testing.T) {
 	deep := strings.Repeat("[", 600) + strings.Repeat("]", 600)
 	if _, err := parseJSValue([]byte(deep)); err == nil {
 		t.Error("deep nesting accepted")
+	}
+}
+
+// TestDecodeUTF8 holds invalid UTF-8 to what Node's TextDecoder makes of
+// it: one U+FFFD per maximal subpart, in JSON strings and in stream lines.
+func TestDecodeUTF8(t *testing.T) {
+	const r = "efbfbd"
+	for _, c := range []struct{ in, want string }{
+		{"ff", r}, {"fffe", r + r}, {"e282", r}, {"e282ac", "e282ac"}, {"e2", r}, {"e228", r + "28"},
+		{"c0af", r + r}, {"c1bf", r + r}, {"eda080", r + r + r}, {"edbfbf", r + r + r},
+		{"f4908080", r + r + r + r}, {"f5", r}, {"f08f8080", r + r + r + r}, {"f0908080", "f0908080"},
+		{"f0", r}, {"f090", r}, {"f09080", r}, {"f09080e282ac", r + "e282ac"}, {"80", r}, {"bf80", r + r},
+		{"e0", r}, {"e09f80", r + r + r}, {"e0a080", "e0a080"}, {"c2", r}, {"c241", r + "41"},
+		{"61ff62", "61" + r + "62"}, {"f48fbfbf", "f48fbfbf"}, {"f8888080", r + r + r + r},
+		{"eebfbf", "eebfbf"}, {"dfbf", "dfbf"},
+	} {
+		in, _ := hex.DecodeString(c.in)
+		want, _ := hex.DecodeString(c.want)
+		if got := decodeUTF8(in); got != string(want) {
+			t.Errorf("decodeUTF8(%s) = %x, want %s", c.in, got, c.want)
+		}
+		// In a JSON string, on the fast path and after an escape.
+		for _, doc := range [][]byte{
+			append(append([]byte(`"`), in...), '"'),
+			append(append([]byte(`"\n`), in...), '"'),
+		} {
+			v, err := parseJSValue(doc)
+			if err != nil {
+				t.Fatalf("%q: %v", doc, err)
+			}
+			if s := strings.TrimPrefix(v.(string), "\n"); s != string(want) {
+				t.Errorf("JSON string %q decodes to %x, want %s", doc, s, c.want)
+			}
+		}
+		if got := text(in); got != string(want) {
+			t.Errorf("stream text %s = %x, want %s", c.in, got, c.want)
+		}
 	}
 }

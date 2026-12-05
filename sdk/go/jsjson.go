@@ -279,7 +279,8 @@ func (p *jsonParser) hex4() (rune, error) {
 }
 
 // str reads a string. Escaped surrogate pairs join; a lone surrogate, which a
-// Go string cannot hold, becomes U+FFFD, as do invalid UTF-8 bytes.
+// Go string cannot hold, becomes U+FFFD, and invalid UTF-8 becomes U+FFFD as
+// decodeUTF8 replaces it.
 func (p *jsonParser) str() (any, error) {
 	p.pos++
 	start := p.pos
@@ -289,10 +290,7 @@ func (p *jsonParser) str() (any, error) {
 		if c == '"' {
 			s := p.data[start:p.pos]
 			p.pos++
-			if utf8.Valid(s) {
-				return string(s), nil
-			}
-			return strings.ToValidUTF8(string(s), "�"), nil
+			return decodeUTF8(s), nil
 		}
 		if c == '\\' || c < 0x20 {
 			break
@@ -309,7 +307,7 @@ func (p *jsonParser) str() (any, error) {
 		switch {
 		case c == '"':
 			p.pos++
-			return strings.ToValidUTF8(b.String(), "�"), nil
+			return decodeUTF8([]byte(b.String())), nil
 		case c < 0x20:
 			return nil, p.fail("control character in string")
 		case c == '\\':
@@ -400,6 +398,61 @@ func (p *jsonParser) number() (any, error) {
 		return nil, p.fail("bad number")
 	}
 	return f, nil
+}
+
+// decodeUTF8 decodes b as the WHATWG UTF-8 decoder does, which is how
+// JavaScript turns the bytes of a response into the string JSON.parse
+// reads: each maximal subpart of an ill-formed sequence becomes one U+FFFD.
+// So "\xff\xfe" is two replacement characters, and "\xf0\x90\x80", a
+// four-byte sequence cut short, is one. strings.ToValidUTF8 would replace a
+// whole run of bad bytes with a single one, changing lengths and hashes.
+func decodeUTF8(b []byte) string {
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	out := make([]byte, 0, len(b)+8)
+	for i := 0; i < len(b); {
+		c := b[i]
+		if c < 0x80 {
+			out = append(out, c)
+			i++
+			continue
+		}
+		need, lower, upper := 0, byte(0x80), byte(0xbf)
+		switch {
+		case c >= 0xc2 && c <= 0xdf:
+			need = 1
+		case c == 0xe0:
+			need, lower = 2, 0xa0
+		case c == 0xed:
+			need, upper = 2, 0x9f
+		case c >= 0xe1 && c <= 0xef:
+			need = 2
+		case c == 0xf0:
+			need, lower = 3, 0x90
+		case c == 0xf4:
+			need, upper = 3, 0x8f
+		case c >= 0xf1 && c <= 0xf3:
+			need = 3
+		}
+		j := i + 1
+		for seen := 0; seen < need; seen++ {
+			if j >= len(b) || b[j] < lower || b[j] > upper {
+				break
+			}
+			lower, upper = 0x80, 0xbf
+			j++
+		}
+		if need > 0 && j-i == need+1 {
+			out = append(out, b[i:j]...)
+		} else {
+			// The lead byte and the continuation bytes that fitted are
+			// one maximal subpart; the byte that broke it is read again.
+			out = append(out, "\uFFFD"...)
+		}
+		i = j
+	}
+	return string(out)
 }
 
 // jsNumberString formats f as JavaScript's String(f) does (ECMAScript
