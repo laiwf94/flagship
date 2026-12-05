@@ -1999,10 +1999,11 @@ Security exceptions to the 14-day rule: zod 4.6.6 (memory exhaustion validating 
 collections), fastify 5.12.7 (header validation bypass), fast-uri 3.1.9 / 4.2.3 (URI parsing,
 under fastify's ajv, which we don't use for validation), undici 8.12.2 (dev only, via jsdom),
 glob 14.0.6 (cancelled searches kept walking the filesystem, and `ignore` patterns skipped the
-brace expansion limit; used by @fastify/static and Testcontainers), minimatch 11.0.9 (denial of
-service on crafted patterns; used by ESLint and Testcontainers), with the new package they
-need, path-scurry, and cross-spawn 7.1.0 (command injection
-through batch files on Windows; dev only, via ESLint). react-router is pinned at 7.18.5, past the
+brace expansion limit; used by @fastify/static and Testcontainers), minimatch 11.0.10 (denial of
+service on crafted patterns, and a `__proto__` key that bypassed the matcher cache's weighting;
+used by ESLint and Testcontainers), with the new package they need, path-scurry, and
+cross-spawn 7.1.1 (command injection through batch files and through commands that are not a
+plain program name or path, on Windows; dev only, via ESLint). react-router is pinned at 7.18.5, past the
 route-matching denial of service and the prototype pollution in its vendored turbo-stream.
 
 Not dependencies, on purpose: the MurmurHash, semver parser, regex engine, SSE parser and
