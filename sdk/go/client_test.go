@@ -199,7 +199,17 @@ func (s *fakeServer) stream(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(m))
 			w.(http.Flusher).Flush()
 		case <-c.done:
-			return
+			// send then close must deliver the message before the stream
+			// ends, even when select picks done over a queued message.
+			for {
+				select {
+				case m := <-c.out:
+					_, _ = w.Write([]byte(m))
+				default:
+					w.(http.Flusher).Flush()
+					return
+				}
+			}
 		case <-r.Context().Done():
 			return
 		}
