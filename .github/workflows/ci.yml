@@ -67,6 +67,11 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
+      # The demo ends with the Go example following a rollout.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
       - name: Build the image and run the demo against it
         run: bash examples/demo.sh
       - if: always()

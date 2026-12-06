@@ -4,6 +4,58 @@ Notable changes to flagship. Each entry links the roadmap issue it belongs to.
 
 ## Unreleased
 
+### More SDKs ([#31](https://github.com/laiwf94/flagship/issues/31), 2026-12-07 to 2026-12-13)
+
+No migrations and no server settings change. The new SDKs talk to the existing SDK routes.
+
+#### Added
+
+- `@flagship/edge`, for Workers, Deno and other fetch-only runtimes. It uses only `fetch`, Web
+  Streams and Web Crypto and evaluates locally from the zod-free `@flagship/core/evaluator`
+  entry: 15 KB gzipped, and a test fails the build at 20 KB. Cold starts read the last
+  verified ruleset from a pluggable cache (`memoryCache`, `webCache`, `kvCache`) before
+  trying the server. A copy older than `maxAgeMs` is served while one conditional request
+  refreshes it. `connect()` streams with `Last-Event-ID` resume where a connection may outlive
+  a request. Request scopes (`client.run(ctx, …)`) collect exposures and conversions and send
+  them through `ctx.waitUntil`.
+- `@flagship/react`: `FlagshipProvider`, `useFlag`, `useFlagDetail`, `useFlags` and
+  `useFlagship` on `useSyncExternalStore`. Each component re-renders only when a flag it
+  reads changes value. Exposures are recorded after commit. `bootstrap(context)` and
+  `serializeBootstrap()` in `@flagship/node` give a server-rendered page the values to
+  render and hydrate with, matching what `/sdk/v1/evaluate` answers a client key.
+- `sdk/go`, a Go server SDK on the standard library alone: the model, validation and
+  evaluator ported from `@flagship/core`, held to it by about 60,000 generated vectors
+  (MurmurHash3, number formatting, semver, regex, validation issues, evaluations). It
+  streams with `Last-Event-ID` resume, falls back to ETag polling, verifies every snapshot
+  and patch against its checksum, applies stream events in batches, and sends bounded,
+  retried event batches. Evaluation allocates nothing on the usual path, and a test fails
+  if it does. `pnpm bench:go` runs the benchmarks, and fuzz tests cover the ruleset decoder.
+- The conformance cases now run through the Go SDK (`Evaluate` and a streamed client) and
+  through `@flagship/edge` in Node, Deno and workerd.
+- [`examples/go-app`](examples/go-app), [`examples/edge`](examples/edge) (bundled with
+  rolldown and served by workerd) and [`examples/react-ssr`](examples/react-ssr) (server
+  rendering with bootstrap values, hydrated by `@flagship/browser`). `examples/demo.sh` now
+  ends with `examples/runtimes.sh`: all three follow one rollout on the second instance and
+  report the same users at 25%, at 60% and after the kill switch. Users from 25% stay on at
+  60%, and all three end on the checksum both instances serve. A Playwright test hydrates
+  the React example in Chromium with no mismatch and no second render, then follows a live
+  change that re-renders only the component reading the flag.
+
+#### Changed
+
+- The CI docker job installs Go 1.24 for the Go example. The edge SDK pins deno, workerd and
+  rolldown as dev dependencies, so CI runs the same runtimes as a local run.
+- The zod equivalence property test runs as seeded parts that each fit the default timeout.
+
+#### Fixed
+
+- The Go SDK decodes invalid UTF-8 as `TextDecoder` does, so such keys hash and compare the
+  same as in JavaScript ([#96](https://github.com/laiwf94/flagship/issues/96)).
+- `pnpm audit` passes again with the cross-spawn 7.1.1 and minimatch 11.0.10 fixes
+  ([#95](https://github.com/laiwf94/flagship/issues/95)).
+- Tests cover negation over list attributes and the lenient semver forms in attribute
+  clauses ([#94](https://github.com/laiwf94/flagship/issues/94)).
+
 ### Developer workflow ([#30](https://github.com/laiwf94/flagship/issues/30), 2026-11-30 to 2026-12-06)
 
 Upgrading runs two migrations (`019_flags_managed_by`, `020_code_references`) on start.

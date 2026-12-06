@@ -19,7 +19,10 @@
 # CI script applies flags.yaml on main, a pull request's plan catches stale
 # typed accessors and changes nothing, merging it reaches the shop app over SSE
 # through the generated accessors, and a console kill switch shows up as drift.
-# Needs Docker, Node 22 and pnpm. Leaves the stack running; stop it with
+# Then examples/runtimes.sh: a Go service, an edge worker under workerd and a
+# server-rendered React page follow one rollout on B and agree user for user.
+# Needs Docker, Node 22, pnpm and Go 1.22 or later. Leaves the stack running;
+# stop it with
 #   docker compose --profile multi down -v
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -619,5 +622,8 @@ for t in $(api GET /api/tokens | json ".tokens.filter(t => t.name.endsWith(' $RU
   curl -fsS -o /dev/null -b "$JAR" -H "x-csrf-token: $CSRF" -X DELETE "$A/api/tokens/$t"
 done
 echo "both CI tokens revoked"
+
+FLAGSHIP_URL=$A FLAGSHIP_URL_B=$B FLAGSHIP_ADMIN_PASSWORD=$PASSWORD bash examples/runtimes.sh ||
+  fail "the Go, edge and React examples did not follow the rollout"
 
 step "Done. Admin UI: $A or $B (admin@example.com / $PASSWORD)"

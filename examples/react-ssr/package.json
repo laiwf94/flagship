@@ -1,0 +1,22 @@
+{
+  "name": "flagship-example-react-ssr",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@flagship/browser": "workspace:*",
+    "@flagship/node": "workspace:*",
+    "@flagship/react": "workspace:*",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "rolldown": "1.2.13"
+  }
+}

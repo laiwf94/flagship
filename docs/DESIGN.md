@@ -765,6 +765,46 @@ commit, once per mount and once per value change. React may call `getSnapshot` s
 per render and may discard a render, so recording exposures during render would count
 values nobody saw.
 
+### One rollout through every runtime
+
+`examples/runtimes.sh`, which `examples/demo.sh` runs last, puts the Go, edge and React
+examples on the second instance and changes one flag on the first. The point is agreement
+between implementations, not that each one changes at all, so every example reports the
+same thing in the same form: the count of users on among `user-0` … `user-999`, and the
+first 16 hex characters of SHA-256 over their keys joined with commas, in order. Equal
+digests mean the same users, not just the same number.
+
+- **Go** (`examples/go-app`) holds a stream and prints a line on every `OnChange` for the
+  flag, with the ruleset version and checksum. The script waits for a line printed after
+  each edit, then takes it as the expected answer.
+- **Edge** (`examples/edge`) is the worker a Workers deploy would run. `serve.ts` bundles it
+  with rolldown into one module with nothing left to import, writes a workerd config with
+  the key and URL as text bindings, and runs `workerd serve`. workerd reaches only public
+  addresses by default, so the config allows private and local ones for the demo's server.
+  The worker sets `maxAgeMs` to 500 ms; it does not stream, so it follows the rollout the
+  way a worker would: a request after the ruleset ages starts one conditional refresh, and
+  a later request sees the result.
+- **React** (`examples/react-ssr`) renders the page for each of the 1,000 users with
+  `renderToString` and counts the ones whose markup shows the new checkout. That counts what
+  the server actually rendered from `bootstrap()`, so a bootstrap that disagreed with local
+  evaluation would show up as a different digest. The page itself is checked for one user who
+  is on: the markup and the embedded bootstrap must both say so, for that user.
+
+At 25%, 60% and after the kill switch the script polls the worker and the page until both
+report the Go line, for at most 15 s. It asks the worker for each user one at a time at 25%
+and 60% and checks that no one on at 25% is off at 60%. At the end the three checksums must
+equal the one both instances serve. The flag is new for each run and client-side, since
+`bootstrap()` holds only client-side flags, and the run's keys are revoked when it ends.
+
+Hydration needs a browser, which the demo's job doesn't install, so it is tested in the
+Playwright suite instead (`e2e/react-ssr.spec.ts`). It starts the example against the e2e
+server, loads a page rendered with the flag on, and requires: no recoverable error from
+`hydrateRoot` (where React reports a mismatch), one render each for a component that reads
+the flag and one that doesn't, and no console errors or warnings. Then it turns the flag
+off on the server. The page must switch over SSE, with the flag's component rendered twice
+and the other one still once. Giving the browser a bootstrap that differs from the server's
+makes it fail with React's error 418.
+
 ## Local overrides and offline mode
 
 Developers want to see a flag's other value without editing a shared environment, and tests
