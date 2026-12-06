@@ -191,6 +191,25 @@ export interface RulesetChangesTable {
   created_at: CreatedAt;
 }
 
+export interface RulesetSnapshotsTable {
+  environment_id: string;
+  version: number;
+  checksum: string;
+  gzip: Buffer;
+  brotli: Buffer;
+  created_at: CreatedAt;
+}
+
+export interface RulesetDeltasTable {
+  environment_id: string;
+  version: number;
+  base: number;
+  checksum: string;
+  gzip: Buffer;
+  brotli: Buffer;
+  created_at: CreatedAt;
+}
+
 export interface ScheduledChangesTable {
   id: Generated<string>;
   flag_id: string;
@@ -484,6 +503,8 @@ export interface Database {
   audit_log: AuditLogTable;
   event_consumers: EventConsumersTable;
   ruleset_changes: RulesetChangesTable;
+  ruleset_snapshots: RulesetSnapshotsTable;
+  ruleset_deltas: RulesetDeltasTable;
   scheduled_changes: ScheduledChangesTable;
   rollout_plans: RolloutPlansTable;
   experiments: ExperimentsTable;

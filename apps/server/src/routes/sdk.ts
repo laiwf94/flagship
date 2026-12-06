@@ -5,14 +5,15 @@ import { authenticateSdk } from '../auth/sdk.js';
 import type { Context } from '../context.js';
 import type { KeyKind } from '../db/schema.js';
 import { AppError, parse } from '../errors.js';
-import type { RulesetCache } from '../services/cache.js';
 import { nativeSha256 } from '../services/rulesets.js';
 import type { ExperimentEventQueue } from '../services/experimentEvents.js';
 import type { ExposureQueue } from '../services/exposures.js';
 import type { Hub } from '../streaming/hub.js';
+import { pickEncoding, type Encoding } from '../storage/bodies.js';
+import type { SnapshotBuilder } from '../storage/builder.js';
 
 export interface SdkDeps {
-  cache: RulesetCache;
+  cache: SnapshotBuilder;
   hub: Hub;
   exposures: ExposureQueue;
   experiments: ExperimentEventQueue;
@@ -21,6 +22,35 @@ export interface SdkDeps {
 const LAST_EVENT_ID = /^\d{1,15}$/;
 
 const evaluateBody = z.strictObject({ context: contextSchema });
+
+const rulesetQuery = z.strictObject({
+  since: z
+    .string()
+    .regex(/^\d{1,15}$/, 'must be a ruleset version')
+    .transform(Number)
+    .optional(),
+});
+
+/** What a ruleset response's body holds. */
+export const RULESET_HEADER = 'x-flagship-ruleset';
+
+const ENCODING_SUFFIX: Record<Encoding, string> = { br: '.br', gzip: '.gz', identity: '' };
+
+/**
+ * Whether an If-None-Match header names this version in any encoding. Each
+ * encoding has its own strong tag, as RFC 9110 asks, but they all name the
+ * same ruleset, so any of them is current.
+ */
+export function etagMatches(header: string | undefined, tag: string): boolean {
+  if (header === undefined) return false;
+  for (const raw of header.split(',')) {
+    const t = raw.trim();
+    if (t === '*') return true;
+    const m = /^(?:W\/)?"([^"]*)"$/.exec(t);
+    if (m?.[1]?.replace(/\.(?:br|gz)$/, '') === tag) return true;
+  }
+  return false;
+}
 
 /** Items in one events request, counted across all three lists. */
 const MAX_EVENTS = 1000;
@@ -96,7 +126,7 @@ function cors(reply: FastifyReply): void {
   void reply.header('access-control-allow-origin', '*');
   void reply.header(
     'access-control-expose-headers',
-    `etag, retry-after, x-request-id, ${PROTECTED_HEADER}`,
+    `etag, retry-after, x-request-id, ${PROTECTED_HEADER}, ${RULESET_HEADER}`,
   );
 }
 
@@ -172,15 +202,33 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
       };
     });
 
+    /**
+     * The current ruleset. With `?since=<version>` it answers with only the
+     * flags and segments that changed after that version when it can (a
+     * delta), and with the whole ruleset when it can't; `x-flagship-ruleset`
+     * says which. Bodies come brotli or gzip compressed when the client
+     * accepts it, built once per version.
+     */
     sdk.get('/ruleset', async (request, reply) => {
       const id = await authenticateSdk(ctx.keys, request, ['server']);
+      const { since } = parse(rulesetQuery, request.query ?? {}, 'query');
       const snapshot = await deps.cache.get(id.environmentId);
+      const encoding = pickEncoding(request.headers['accept-encoding']);
       void reply
-        .header('etag', snapshot.etag)
+        .header('etag', `"${snapshot.tag}${ENCODING_SUFFIX[encoding]}"`)
         .header('cache-control', 'no-cache')
+        .header('vary', 'accept-encoding')
         .header(PROTECTED_HEADER, String(id.environmentProtected));
-      if (request.headers['if-none-match'] === snapshot.etag) return reply.status(304).send();
-      return reply.type('application/json; charset=utf-8').send(snapshot.json);
+      if (etagMatches(request.headers['if-none-match'], snapshot.tag)) {
+        return reply.status(304).send();
+      }
+      const delta = since === undefined ? undefined : await deps.cache.deltaTo(snapshot, since);
+      const body = delta ?? snapshot;
+      void reply
+        .header(RULESET_HEADER, delta === undefined ? 'full' : 'delta')
+        .type('application/json; charset=utf-8');
+      if (encoding === 'identity') return reply.send(body.json);
+      return reply.header('content-encoding', encoding).send(body[encoding]);
     });
 
     /**

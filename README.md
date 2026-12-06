@@ -524,7 +524,7 @@ Scopes: `flags`, `segments`, `change-requests` and `experiments` each `:read` an
 | `GET /api/projects/:p/webhooks/:id/deliveries/:d`                           | one delivery with its payload and every attempt (admin)                                                    |
 | `POST .../deliveries/:d/replay, POST .../webhooks/:id/replay`               | send one finished delivery again, or every one in a window not yet replayed (admin)                        |
 | `GET /sdk/v1/environment`                                                   | project, environment, key kind and whether the environment is `protected` (server and client keys)         |
-| `GET /sdk/v1/ruleset`                                                       | snapshot with ETag and `checksum` (server keys)                                                            |
+| `GET /sdk/v1/ruleset`                                                       | snapshot with ETag and `checksum`, brotli or gzip; `?since=<version>` answers with a delta (server keys)   |
 | `GET /sdk/v1/stream`                                                        | SSE: `put`, then `patch` per change, each with `checksum`                                                  |
 | `POST /sdk/v1/evaluate`                                                     | values for a context (client keys see client-side flags only)                                              |
 | `GET /sdk/v1/client-stream?key=`                                            | SSE of version numbers for browsers                                                                        |

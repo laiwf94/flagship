@@ -45,6 +45,7 @@ describe('migrations', () => {
       '018_rollout_guards',
       '019_flags_managed_by',
       '020_code_references',
+      '021_ruleset_snapshots',
     ]);
     await Promise.all(others.map((d) => d.destroy()));
 
@@ -83,6 +84,8 @@ describe('migrations', () => {
       'projects',
       'rollout_plans',
       'ruleset_changes',
+      'ruleset_deltas',
+      'ruleset_snapshots',
       'scheduled_changes',
       'segments',
       'sessions',

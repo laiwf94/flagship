@@ -277,6 +277,20 @@ export function createMetrics() {
     rulesetBuilds: registry.register(
       new Counter('flagship_ruleset_builds_total', 'Rulesets rebuilt from the database.'),
     ),
+    rulesetSnapshots: registry.register(
+      new Counter(
+        'flagship_ruleset_snapshots_total',
+        'Snapshot versions this instance started serving, by source: built here or read from the store.',
+        ['source'],
+      ),
+    ),
+    rulesetDeltas: registry.register(
+      new Counter(
+        'flagship_ruleset_deltas_total',
+        'Deltas between two ruleset versions this instance made ready, by source: built here or read from the store.',
+        ['source'],
+      ),
+    ),
   };
 }
 

@@ -5,7 +5,7 @@ import type { Db } from '../db/database.js';
 import type { KeyKind } from '../db/schema.js';
 import type { Metrics } from '../metrics.js';
 import { KEYS_CHANNEL } from '../services/apikeys.js';
-import type { RulesetCache } from '../services/cache.js';
+import type { Snapshot, SnapshotBuilder } from '../storage/builder.js';
 import { CHANGES_CHANNEL } from '../services/rulesets.js';
 
 /** The minimum a subscriber needs from a response stream. */
@@ -38,7 +38,7 @@ interface Subscriber {
 export interface HubOptions {
   db: Db;
   databaseUrl: string;
-  cache: RulesetCache;
+  cache: SnapshotBuilder;
   metrics: Metrics;
   logger: Logger;
   heartbeatMs: number;
@@ -57,7 +57,12 @@ export interface HubOptions {
 export class StreamLimitError extends Error {}
 
 export function formatEvent(event: string, id: number, data: unknown): string {
-  return `id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  return formatRaw(event, id, JSON.stringify(data));
+}
+
+/** An event whose data is JSON already; JSON.stringify never writes a newline. */
+function formatRaw(event: string, id: number, json: string): string {
+  return `id: ${id}\nevent: ${event}\ndata: ${json}\n\n`;
 }
 
 /**
@@ -189,7 +194,7 @@ export class Hub {
     if (changes === undefined) {
       // History was pruned past what we last sent: resend everything.
       const snapshot = await this.o.cache.get(environmentId);
-      for (const s of set) this.sendSnapshot(s, snapshot.version, snapshot.ruleset);
+      for (const s of set) this.sendSnapshot(s, snapshot);
       this.broadcastVersion.set(environmentId, snapshot.version);
       return;
     }
@@ -242,10 +247,12 @@ export class Hub {
     }
   }
 
-  private sendSnapshot(s: Subscriber, version: number, ruleset: unknown): void {
+  private sendSnapshot(s: Subscriber, snapshot: Snapshot): void {
+    const { version } = snapshot;
     s.sent = version;
     if (s.kind === 'server') {
-      this.write(s, formatEvent('put', version, ruleset));
+      // The snapshot's JSON is made once per version, not once per stream.
+      this.write(s, formatRaw('put', version, snapshot.json));
       this.o.metrics.streamEvents.inc({ event: 'put' });
     } else {
       this.write(s, formatEvent('version', version, { version }));
@@ -315,7 +322,7 @@ export class Hub {
           }
         }
       }
-      if (!resumed) this.sendSnapshot(s, snapshot.version, snapshot.ruleset);
+      if (!resumed) this.sendSnapshot(s, snapshot);
       // Close the gap between the snapshot we read and changes broadcast meanwhile.
       const later = (await this.changesSince(identity.environmentId, s.sent)) ?? [];
       const backlog = s.backlog ?? [];

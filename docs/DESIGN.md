@@ -146,7 +146,7 @@ cannot loop.
 
 ## Storage and the write path
 
-PostgreSQL through Kysely, with typed tables and migrations in code. Twenty-five tables; the
+PostgreSQL through Kysely, with typed tables and migrations in code. Thirty-three tables; the
 interesting ones:
 
 | Table                                                                               | Holds                                                                  |
@@ -156,6 +156,7 @@ interesting ones:
 | `segments`                                                                          | per-environment, with `version`                                        |
 | `environments`                                                                      | `ruleset_version`, bumped on every change; `required_approvals`        |
 | `ruleset_changes`                                                                   | one row per version: kind, key, new value (or null), ruleset checksum  |
+| `ruleset_snapshots`, `ruleset_deltas`                                               | built snapshots and deltas per version, gzip and brotli, never updated |
 | `audit_log`                                                                         | actor, action, before and after JSON; doubles as the event log         |
 | `event_consumers`                                                                   | each durable event consumer's position                                 |
 | `login_attempts`                                                                    | recent sign-in attempts per email and per address, shared by instances |
@@ -498,9 +499,90 @@ key's streams at once. Shutdown ends every stream so clients reconnect to anothe
 
 `GET /sdk/v1/ruleset` serves the same snapshot with a strong ETag
 (`"<env prefix>-<version>"`) and its `checksum`, and answers `304` when unchanged; SDKs poll it when streaming
-is off or down. Snapshots are cached per environment, invalidated by the notification, with
-a 30 s TTL only as a backstop for a lost notification, and loaded in a read-only
-`REPEATABLE READ` transaction so flags, segments and version agree.
+is off or down. With `?since=<version>` it answers with a delta instead (below).
+
+### Snapshots
+
+A snapshot is the environment's whole ruleset at one version, and a version never changes,
+so each is built once and kept (`apps/server/src/storage`). The builder reads the ruleset in
+a read-only `REPEATABLE READ` transaction so flags, segments and version agree, computes the
+checksum from what it read, serialises it, and compresses it twice, gzip level 6 and brotli
+quality 5, off the event loop. The JSON, both bodies and the parsed ruleset stay in memory
+for the current version; the stream's `put` is that JSON written as is, rather than
+serialised again for every stream.
+
+Requests are single-flight at each step, so a crowd costs one build:
+
+1. An environment whose head this instance doesn't know (no entry, a NOTIFY dropped it, or
+   the 30 s TTL ran out) has one lookup of `environments.ruleset_version` in flight, and every
+   request waits on it. After the TTL with nothing changed, that lookup finds the same version
+   and nothing is rebuilt.
+2. A version this instance doesn't hold has one load in flight: from the store if some
+   instance built it, otherwise a build.
+3. The Postgres store takes an advisory lock on (environment, version) around its check and
+   the build, on one connection that does all of the work, so instances that miss together
+   wait on one build and then read its row. Taking a second pooled connection while holding
+   the lock could wait forever once every connection belonged to a builder doing the same.
+
+`builder.test.ts` subscribes 10,000 streams at once with the cache cold and counts one build;
+after a change, 10,000 more, half resuming with `Last-Event-ID`, cost one more build; a third
+wave with nothing changed costs none. Two instances asked 2,000 times at once for a new
+version build it once between them and answer with identical bytes and ETags.
+
+**Stores.** Postgres (`ruleset_snapshots`, `ruleset_deltas`) by default, or files with
+`FLAGSHIP_SNAPSHOT_DIR`: one directory per environment and one file per version (a header
+with the checksum and lengths, then both bodies), written under a temporary name and
+hard-linked into place. The link fails if the name exists, so the first writer wins and a
+reader sees a whole file or none. Nothing locks across processes there, so instances sharing
+a directory can both build a version; only the first result is kept and both serve it. Both
+stores keep the first body stored for a version and hand it back to later writers, so every
+instance serves the same bytes. Only the compressed bodies are stored; loading one is a
+gunzip and a parse, and the builder refuses a stored body whose version or checksum is not
+the one it is filed under. After a build, versions more than `FLAGSHIP_SNAPSHOT_KEEP` (8)
+behind are pruned.
+
+**Encodings.** The response is brotli when `Accept-Encoding` allows it, else gzip, else plain,
+honouring q-values. Each encoding has its own strong tag (`"…-41.br"`, `"…-41.gz"`, `"…-41"`),
+as RFC 9110 asks, with `Vary: accept-encoding`, and `If-None-Match` with any of a version's
+tags is a `304`.
+
+| Flags | JSON    | gzip    | brotli 5 | gzip time | brotli 5 time | brotli 9 time | brotli 11 time |
+| ----- | ------- | ------- | -------- | --------- | ------------- | ------------- | -------------- |
+| 200   | 316 KiB | 7 KiB   | 4 KiB    | 5 ms      | 4 ms          | 36 ms         | 107 ms         |
+| 1,000 | 1.5 MiB | 35 KiB  | 19 KiB   | 7 ms      | 19 ms         | 129 ms        | 452 ms         |
+| 5,000 | 7.8 MiB | 175 KiB | 94 KiB   | 42 ms     | 93 ms         | 288 ms        | 2.9 s          |
+
+Flags of five three-clause rules and a percentage rollout each, on a 4-vCPU machine under
+Node 22. Real rulesets repeat less and compress less, but the ranking holds: quality 5 costs
+about what gzip does, and the higher qualities buy a few percent for several times the time.
+
+### Deltas
+
+`GET /sdk/v1/ruleset?since=40` answers with the changes from version 40 to the head when it
+can, and with the whole ruleset when it can't; `x-flagship-ruleset: delta` or `full` says
+which:
+
+```json
+{
+  "environment": "production",
+  "from": 40,
+  "version": 43,
+  "flags": { "new-checkout": { "key": "new-checkout", "...": "..." }, "old-banner": null },
+  "segments": {},
+  "checksum": "9c1e..."
+}
+```
+
+Each listed flag or segment replaces the old one, `null` removes it, and `checksum` is the
+whole ruleset's at `version`, which an SDK checks exactly as it checks a patch. A delta is
+built from `ruleset_changes` (the last value of each key wins), not by diffing two snapshots,
+so it doesn't need the old snapshot to still exist. When the last change's checksum and the
+snapshot's disagree, the builder refuses rather than hand out a delta nobody could verify. A
+property test plays random histories and checks that the collapsed history and a direct diff
+of the two ends give the same ruleset. The whole ruleset comes back when `since` is ahead of
+the head (a restored database) or the changes in between were pruned
+(`FLAGSHIP_CHANGE_RETENTION`). Deltas are stored and compressed like snapshots, the last 256
+are kept in memory, and a current `If-None-Match` still wins with a `304`.
 
 ## Edge runtimes
 

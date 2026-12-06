@@ -38,6 +38,8 @@ const schema = z
     FLAGSHIP_ROLLUP_INTERVAL_MS: int(1000, 3_600_000, 60_000),
     FLAGSHIP_CHANGE_RETENTION: int(10, 1_000_000, 1000),
     FLAGSHIP_IMPORT_MAX_MB: int(1, 1024, 32),
+    FLAGSHIP_SNAPSHOT_DIR: z.string().min(1).optional(),
+    FLAGSHIP_SNAPSHOT_KEEP: int(1, 1000, 8),
     FLAGSHIP_ADMIN_UI_DIR: z.string().min(1).optional(),
     FLAGSHIP_SECRET_KEY: z
       .string()
@@ -107,6 +109,10 @@ export interface Config {
   changeRetention: number;
   /** Largest project import accepted, in bytes. */
   importMaxBytes: number;
+  /** Keeps snapshots as files in this directory instead of in Postgres. */
+  snapshotDir: string | undefined;
+  /** Snapshot versions kept per environment, counting back from the newest. */
+  snapshotKeep: number;
   adminUiDir: string | undefined;
   /** Encrypts secrets at rest, such as webhook signing secrets; webhooks need it. */
   secretKey: Buffer | undefined;
@@ -163,6 +169,9 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     rollupIntervalMs: c.FLAGSHIP_ROLLUP_INTERVAL_MS,
     changeRetention: c.FLAGSHIP_CHANGE_RETENTION,
     importMaxBytes: c.FLAGSHIP_IMPORT_MAX_MB * 1024 * 1024,
+    snapshotDir:
+      c.FLAGSHIP_SNAPSHOT_DIR === undefined ? undefined : resolve(c.FLAGSHIP_SNAPSHOT_DIR),
+    snapshotKeep: c.FLAGSHIP_SNAPSHOT_KEEP,
     adminUiDir:
       c.FLAGSHIP_ADMIN_UI_DIR === undefined ? undefined : resolve(c.FLAGSHIP_ADMIN_UI_DIR),
     secretKey: c.FLAGSHIP_SECRET_KEY,

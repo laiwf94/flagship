@@ -30,6 +30,8 @@ import { createLogger } from './log.js';
  *   FLAGSHIP_ROLLUP_INTERVAL_MS    how often experiment results are rolled up from new events (60000)
  *   FLAGSHIP_CHANGE_RETENTION      ruleset changes kept per environment for stream resume (1000)
  *   FLAGSHIP_IMPORT_MAX_MB         largest project import accepted, in MiB (32)
+ *   FLAGSHIP_SNAPSHOT_DIR          keep built ruleset snapshots as files here instead of in Postgres
+ *   FLAGSHIP_SNAPSHOT_KEEP         snapshot versions kept per environment, newest first (8)
  *   FLAGSHIP_ADMIN_UI_DIR          directory of the built admin UI to serve at /
  *   FLAGSHIP_SECRET_KEY            32 random bytes, base64; encrypts webhook secrets at rest (webhooks need it)
  *   FLAGSHIP_WEBHOOK_TIMEOUT_MS    deadline for one webhook attempt, connect to last byte (10000)

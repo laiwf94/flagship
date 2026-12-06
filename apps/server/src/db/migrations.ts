@@ -669,4 +669,30 @@ export const migrations: Record<string, Migration> = {
     )`,
     `CREATE INDEX code_references_flag_idx ON code_references (project_id, flag_key)`,
   ]),
+  // Immutable snapshots: one row per environment and ruleset version, written
+  // once by whichever instance builds it first and never updated. Bodies are
+  // kept compressed only (the JSON is one gunzip away), and deltas from an
+  // older version to a newer one sit beside them. Old versions are pruned as
+  // newer ones are stored.
+  '021_ruleset_snapshots': statements([
+    `CREATE TABLE ruleset_snapshots (
+      environment_id uuid NOT NULL REFERENCES environments (id) ON DELETE CASCADE,
+      version bigint NOT NULL CHECK (version >= 0),
+      checksum text NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}$'),
+      gzip bytea NOT NULL,
+      brotli bytea NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (environment_id, version)
+    )`,
+    `CREATE TABLE ruleset_deltas (
+      environment_id uuid NOT NULL REFERENCES environments (id) ON DELETE CASCADE,
+      version bigint NOT NULL,
+      base bigint NOT NULL CHECK (base >= 0 AND base < version),
+      checksum text NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}$'),
+      gzip bytea NOT NULL,
+      brotli bytea NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (environment_id, version, base)
+    )`,
+  ]),
 };

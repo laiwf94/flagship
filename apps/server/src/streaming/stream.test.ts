@@ -63,7 +63,9 @@ describe('ruleset snapshot', () => {
     });
     expect(first.status).toBe(200);
     const etag = first.headers.get('etag') ?? '';
-    expect(etag).toMatch(/^"[0-9a-f]{8}-\d+"$/);
+    // fetch asks for gzip and decompresses it; each encoding has its own strong tag.
+    expect(first.headers.get('content-encoding')).toBe('gzip');
+    expect(etag).toMatch(/^"[0-9a-f]{8}-\d+\.gz"$/);
     const body: any = await first.json();
     expect(body.flags['etag-flag']).toMatchObject({ key: 'etag-flag', enabled: false });
     const again = await fetch(`${base}/sdk/v1/ruleset`, {

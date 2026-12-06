@@ -28,7 +28,6 @@ import { EgressPolicy } from './egress.js';
 import { SecretBox } from './secretbox.js';
 import { KeyAuthenticator } from './services/apikeys.js';
 import { pruneApiTokens, TokenAuthenticator } from './services/apitokens.js';
-import { RulesetCache } from './services/cache.js';
 import { ExperimentEventQueue, experimentWriter } from './services/experimentEvents.js';
 import { experimentRollup } from './services/experimentRollup.js';
 import { rolloutGuards } from './services/guards.js';
@@ -46,6 +45,8 @@ import {
   WEBHOOKS_CONSUMER,
   WebhookWorker,
 } from './services/webhooks.js';
+import { SnapshotBuilder } from './storage/builder.js';
+import { FileSnapshotStore, PostgresSnapshotStore } from './storage/store.js';
 
 declare module 'fastify' {
   interface FastifyContextConfig {
@@ -69,7 +70,7 @@ export interface App {
   hub: Hub;
   /** Committed changes, for in-process handlers and durable consumers. */
   events: EventBus;
-  cache: RulesetCache;
+  cache: SnapshotBuilder;
   scheduler: Scheduler;
   exposures: ExposureQueue;
   experiments: ExperimentEventQueue;
@@ -226,7 +227,16 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     },
     { prefix: '/api' },
   );
-  const cache = new RulesetCache(db, metrics);
+  const cache = new SnapshotBuilder({
+    db,
+    store:
+      config.snapshotDir === undefined
+        ? new PostgresSnapshotStore(db)
+        : new FileSnapshotStore(config.snapshotDir, db),
+    metrics,
+    logger,
+    keepVersions: config.snapshotKeep,
+  });
   const events = new EventBus({ db, logger, metrics });
   const webhooks = new WebhookWorker({
     db,
