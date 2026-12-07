@@ -183,17 +183,17 @@ $ pnpm --filter @flagship/admin dev   # UI on :5173, proxying to a server on :80
 
 ## SDKs
 
-| Package                      | For         | How it works                                                                                                                                                                              |
-| ---------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@flagship/node`             | servers     | holds the ruleset, evaluates locally, SSE with resume, ETag polling fallback with verified deltas, exposure and `track()` batching; `parseWebhook()` checks a webhook's signature and age |
-| `@flagship/node/openfeature` | OpenFeature | `OpenFeature.setProvider(new FlagshipProvider({ sdkKey, baseUrl }))`                                                                                                                      |
-| `@flagship/edge`             | edge        | Workers, Deno and other fetch-only runtimes; local evaluation, cold starts from a pluggable cache, events sent per request through `waitUntil`; 15 KB gzipped                             |
-| `@flagship/browser`          | web apps    | client key; the server evaluates the user's context and the SDK caches the values for synchronous reads; refetches when the version changes                                               |
-| `@flagship/react`            | React       | `FlagshipProvider`, `useFlag`, `useFlagDetail` and `useFlags` over `@flagship/browser`; server-rendered pages hydrate from `@flagship/node` bootstrap values                              |
-| `sdk/go`                     | Go servers  | standard library only; evaluates locally, matching `@flagship/core` on every generated vector; SSE with resume, ETag polling with deltas, checksums, batched events                       |
-| `@flagship/core`             | everything  | model, validation, evaluator; also used by the admin UI's preview                                                                                                                         |
-| `@flagship/admin-client`     | tooling     | the admin API over `fetch`, one typed method per operation, generated from `GET /api/openapi.json`; errors are `AdminApiError` with the server's code                                     |
-| `@flagship/cli`              | terminals   | the `flagship` command: profiles, flags, segments, change requests, `eval` with a trace, `export`, flags as code; `--json` everywhere                                                     |
+| Package                      | For         | How it works                                                                                                                                                                                |
+| ---------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@flagship/node`             | servers     | holds the ruleset, evaluates locally, SSE with resume, ETag polling fallback with verified deltas, exposure and `track()` batching; `parseWebhook()` checks a webhook's signature and age   |
+| `@flagship/node/openfeature` | OpenFeature | `OpenFeature.setProvider(new FlagshipProvider({ sdkKey, baseUrl }))`                                                                                                                        |
+| `@flagship/edge`             | edge        | Workers, Deno and other fetch-only runtimes; local evaluation, cold starts from a pluggable cache, events sent per request through `waitUntil`; 15 KB gzipped                               |
+| `@flagship/browser`          | web apps    | client key; the server evaluates the user's context and the SDK caches the values for synchronous reads; refetches when the version changes, getting only the values that changed, verified |
+| `@flagship/react`            | React       | `FlagshipProvider`, `useFlag`, `useFlagDetail` and `useFlags` over `@flagship/browser`; server-rendered pages hydrate from `@flagship/node` bootstrap values                                |
+| `sdk/go`                     | Go servers  | standard library only; evaluates locally, matching `@flagship/core` on every generated vector; SSE with resume, ETag polling with deltas, checksums, batched events                         |
+| `@flagship/core`             | everything  | model, validation, evaluator; also used by the admin UI's preview                                                                                                                           |
+| `@flagship/admin-client`     | tooling     | the admin API over `fetch`, one typed method per operation, generated from `GET /api/openapi.json`; errors are `AdminApiError` with the server's code                                       |
+| `@flagship/cli`              | terminals   | the `flagship` command: profiles, flags, segments, change requests, `eval` with a trace, `export`, flags as code; `--json` everywhere                                                       |
 
 ### Edge runtimes
 
@@ -526,7 +526,7 @@ Scopes: `flags`, `segments`, `change-requests` and `experiments` each `:read` an
 | `GET /sdk/v1/environment`                                                   | project, environment, key kind and whether the environment is `protected` (server and client keys)         |
 | `GET /sdk/v1/ruleset`                                                       | snapshot with ETag and `checksum`, brotli or gzip; `?since=<version>` answers with a delta (server keys)   |
 | `GET /sdk/v1/stream`                                                        | SSE: `put`, then `patch` per change, each with `checksum`                                                  |
-| `POST /sdk/v1/evaluate`                                                     | values for a context (client keys see client-side flags only)                                              |
+| `POST /sdk/v1/evaluate`                                                     | values for a context (client keys see client-side flags only); `?since=&base=` for only the changed ones   |
 | `GET /sdk/v1/client-stream?key=`                                            | SSE of version numbers for browsers                                                                        |
 | `POST /sdk/v1/events`                                                       | exposure counts, first exposures and conversions; `429` + `Retry-After` when a queue is full               |
 | `GET /healthz`, `GET /readyz`, `GET /metrics`                               | liveness, readiness (checks Postgres), Prometheus                                                          |

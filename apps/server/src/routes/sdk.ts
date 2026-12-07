@@ -1,8 +1,20 @@
-import { LIMITS, contextSchema, evaluateAll, evaluationChecksum, keySchema } from '@flagship/core';
+import {
+  LIMITS,
+  AnswerText,
+  answerDelta,
+  contextSchema,
+  evaluateAnswer,
+  evaluationChecksum,
+  keySchema,
+  own,
+  type AnsweredFlag,
+  type Flag,
+} from '@flagship/core';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { authenticateSdk } from '../auth/sdk.js';
 import type { Context } from '../context.js';
+import type { Metrics } from '../metrics.js';
 import type { KeyKind } from '../db/schema.js';
 import { AppError, parse } from '../errors.js';
 import { nativeSha256 } from '../services/rulesets.js';
@@ -10,13 +22,14 @@ import type { ExperimentEventQueue } from '../services/experimentEvents.js';
 import type { ExposureQueue } from '../services/exposures.js';
 import type { Hub } from '../streaming/hub.js';
 import { pickEncoding, type Encoding } from '../storage/bodies.js';
-import type { SnapshotBuilder } from '../storage/builder.js';
+import type { Snapshot, SnapshotBuilder } from '../storage/builder.js';
 
 export interface SdkDeps {
   cache: SnapshotBuilder;
   hub: Hub;
   exposures: ExposureQueue;
   experiments: ExperimentEventQueue;
+  metrics: Metrics;
 }
 
 const LAST_EVENT_ID = /^\d{1,15}$/;
@@ -30,6 +43,22 @@ const rulesetQuery = z.strictObject({
     .transform(Number)
     .optional(),
 });
+
+const evaluateQuery = z
+  .strictObject({
+    since: z
+      .string()
+      .regex(/^\d{1,15}$/, 'must be a ruleset version')
+      .transform(Number)
+      .optional(),
+    base: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/, 'must be the checksum of the answer the caller holds')
+      .optional(),
+  })
+  .refine((q) => (q.since === undefined) === (q.base === undefined), {
+    message: 'since and base go together',
+  });
 
 /** What a ruleset response's body holds. */
 export const RULESET_HEADER = 'x-flagship-ruleset';
@@ -131,6 +160,29 @@ function cors(reply: FastifyReply): void {
 }
 
 export function sdkRoutes(ctx: Context, deps: SdkDeps) {
+  /**
+   * The flags whose answer for `context` changed between version `since` and
+   * `head`, if the caller's answer at `since` (checksum `base`) is the one
+   * this server would have given. Only the affected flags are evaluated
+   * against the old ruleset; every other flag answers the same in both.
+   */
+  const changedSince = async (
+    head: Snapshot,
+    since: number,
+    base: string,
+    after: Record<string, AnsweredFlag>,
+    text: AnswerText,
+    context: unknown,
+    include: (flag: Flag) => boolean,
+  ) => {
+    const old = await deps.cache.evaluationBase(head, since);
+    if (old === undefined) return undefined;
+    const before = evaluateAnswer(old.ruleset, context, include, old.affected);
+    const swap = new Map(old.affected.map((key) => [key, own(before, key)]));
+    if (text.checksum(nativeSha256, swap) !== base) return undefined;
+    return answerDelta(before, after, old.affected);
+  };
+
   const stream = async (
     request: FastifyRequest,
     reply: FastifyReply,
@@ -237,32 +289,48 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
      * members, no rule ids. The context goes in the body, never a URL, so it
      * stays out of access logs and caches. `checksum` is SHA-256 of the
      * canonical JSON of `flags`, which the browser SDK verifies.
+     *
+     * With `?since=<version>&base=<checksum>` (the version and checksum of an
+     * answer the caller holds for this context) it answers with only the
+     * flags whose answer changed: `{ version, from, changed, removed,
+     * checksum }`, where `checksum` is the whole new answer's. It does so
+     * only when the old answer, rebuilt from the stored ruleset at `since`,
+     * has exactly that checksum, and answers in full otherwise. Older
+     * servers ignore the query and answer in full too.
      */
     sdk.post('/evaluate', { bodyLimit: 64 * 1024 }, async (request, reply) => {
       const id = await authenticateSdk(ctx.keys, request, ['client', 'server']);
+      const { since, base } = parse(evaluateQuery, request.query ?? {}, 'query');
       const { context } = parse(evaluateBody, request.body, 'evaluation request');
       const snapshot = await deps.cache.get(id.environmentId);
-      const results = evaluateAll(
-        snapshot.ruleset,
-        context,
-        id.kind === 'client' ? (flag) => flag.clientSide : () => true,
-      );
-      const flags: Record<string, unknown> = {};
-      for (const [key, e] of Object.entries(results)) {
-        flags[key] =
-          e.reason === 'ERROR'
-            ? { reason: e.reason, errorCode: e.errorCode }
-            : { value: e.value, variant: e.variant, reason: e.reason };
-      }
+      const include = id.kind === 'client' ? (flag: Flag) => flag.clientSide : () => true;
+      const flags = evaluateAnswer(snapshot.ruleset, context, include);
+      // Keeping each flag's text costs a little more than one pass over the
+      // whole answer, and pays off only when the old answer's checksum is needed.
+      const text = since === undefined ? undefined : new AnswerText(flags);
+      const checksum = text?.checksum(nativeSha256) ?? evaluationChecksum(flags, nativeSha256);
       void reply
         .header('cache-control', 'no-store')
         .header(PROTECTED_HEADER, String(id.environmentProtected));
-      return {
-        version: snapshot.version,
-        protected: id.environmentProtected,
-        flags,
-        checksum: evaluationChecksum(flags, nativeSha256),
-      };
+      if (text !== undefined && since !== undefined && base !== undefined) {
+        const delta =
+          base === checksum
+            ? { changed: {}, removed: [] }
+            : await changedSince(snapshot, since, base, flags, text, context, include);
+        if (delta !== undefined) {
+          deps.metrics.evaluationAnswers.inc({ kind: 'delta' });
+          return {
+            version: snapshot.version,
+            from: since,
+            protected: id.environmentProtected,
+            changed: delta.changed,
+            removed: delta.removed,
+            checksum,
+          };
+        }
+      }
+      deps.metrics.evaluationAnswers.inc({ kind: 'full' });
+      return { version: snapshot.version, protected: id.environmentProtected, flags, checksum };
     });
 
     // navigator.sendBeacon posts text/plain so the browser skips the CORS preflight.

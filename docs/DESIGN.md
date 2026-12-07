@@ -594,8 +594,49 @@ event naming the keys whose content changed. Anything else is a resync: the ETag
 the same poll asks again without `since`, so a bad delta costs one extra request and never
 leaves the SDK on a ruleset it could not verify. A body marked `full`, or one with no
 `x-flagship-ruleset` header (a server from before deltas), is taken as a whole ruleset. The
-`deltas` counter (`Deltas()` in Go) says how many polls a delta answered. The browser SDK
-evaluates on the server and gets no ruleset, so this does not apply to it.
+`deltas` counter (`Deltas()` in Go) says how many polls a delta answered.
+
+**For browsers.** The browser SDK gets evaluated values, not the ruleset, so its deltas are
+deltas of the answer. Once it holds a verified answer for the current context it posts to
+`/sdk/v1/evaluate?since=<version>&base=<that answer's checksum>`, and the server answers with
+`{ version, from, changed, removed, checksum }`: only the flags whose answer for this context
+changed, the flags that went away, and the checksum of the whole new answer. The query string
+holds no part of the context, and a server from before deltas ignores it and answers in full.
+
+The server keeps nothing per browser, so it rebuilds what the browser holds. From the ruleset
+delta between `since` and the head it takes the changed flags and segments, and
+`affectedFlags` widens them to every flag that names a changed segment or depends on an
+affected one through a prerequisite. No other flag can evaluate differently: its definition
+and all of its inputs are the same at both versions. Only the affected flags are evaluated
+again against the ruleset at `since`, read from the snapshot store, so it is the exact
+ruleset the browser was answered from. Swapping those answers into the new answer gives the
+old one. When its checksum is `base`, the browser holds exactly that answer and gets the
+difference. When it isn't (another context, or a different answer), or the old snapshot or the
+history between has been pruned, the server answers in full. `AnswerText` keeps each flag's
+canonical JSON, so the old answer's checksum is one join and one hash, not a second pass over
+every flag. The ruleset at `since` and its affected flags are loaded once per (version, head),
+single-flight, and the last 16 pairs are kept (`flagship_evaluation_answers_total{kind}` counts
+full and delta answers).
+
+The browser applies a delta to a copy of the answer it holds and keeps the result only when
+its SHA-256 (through WebCrypto) is the `checksum` sent. A delta that starts from another
+version, is malformed, or does not check out counts as a resync, and the same refresh asks
+again without `since`; the values in use stay until a verified answer replaces them. Without
+WebCrypto nothing can be verified, so the SDK never asks for deltas. `client.deltas` counts the
+refreshes a delta answered. A property test (300 runs of random rulesets, edits and contexts)
+checks that the old answer rebuilt from the affected flags alone has the same checksum as a
+full evaluation of the old ruleset, and that the delta lists exactly the flags that changed.
+
+At 1,000 client-side flags (single rules with a percentage split, 4 vCPU, Node 22), one
+changed flag and one prerequisite that depends on it:
+
+| Answer | JSON   | gzip    | Server time per request (evaluate, checksum, delta) |
+| ------ | ------ | ------- | --------------------------------------------------- |
+| Full   | 67 KiB | 2.8 KiB | 2.1 ms                                              |
+| Delta  | 274 B  | 203 B   | 2.6 ms                                              |
+
+Most of the server's time is the evaluation and the canonical JSON of the new answer, which
+both kinds need. The delta adds the per-flag text, two evaluations and one more hash.
 
 ## Edge runtimes
 

@@ -3,6 +3,7 @@ import {
   ROLLOUT_TOTAL,
   type AttributeClause,
   type Clause,
+  type Context,
   type Flag,
   type Prerequisite,
   type Ruleset,
@@ -176,3 +177,17 @@ export const rulesetArb: fc.Arbitrary<Ruleset> = fc
       segments: Object.fromEntries(ss.map((s) => [s.key, s])),
     }));
   });
+
+/** Contexts that hit the attributes, members and segment rules the arbitraries above use. */
+export const contextArb: fc.Arbitrary<Context> = fc.record(
+  {
+    key: fc.constantFrom('alice', 'bob', 'carol', 'dave', 'erin', 'frank', 'zed'),
+    country: fc.constantFrom('us', 'de', 'jp', 'xx'),
+    plan: fc.constantFrom('free', 'pro', 'acme'),
+    age: fc.integer({ min: -1, max: 101 }),
+    version: fc.tuple(fc.nat(3), fc.nat(3), fc.nat(3)).map(([a, b, c]) => `${a}.${b}.${c}`),
+    email: fc.constantFrom('alice@acme.com', 'zed@example.org', 'test@acme.com'),
+    groups: fc.uniqueArray(fc.constantFrom('beta', 'staff', 'acme'), { maxLength: 3 }),
+  },
+  { requiredKeys: ['key'] },
+);

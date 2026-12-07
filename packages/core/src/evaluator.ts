@@ -8,6 +8,7 @@ export { formatPath, type ValidationIssue, type ValidationResult } from './seman
 export * from './hash.js';
 export * from './checksum.js';
 export * from './delta.js';
+export * from './answer.js';
 export * from './bucket.js';
 export * from './semver.js';
 export * from './regex.js';

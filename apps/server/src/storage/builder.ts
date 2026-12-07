@@ -1,4 +1,4 @@
-import type { Ruleset } from '@flagship/core';
+import { affectedFlags, type Ruleset } from '@flagship/core';
 import type { Logger } from 'pino';
 import type { Db } from '../db/database.js';
 import type { Metrics } from '../metrics.js';
@@ -20,6 +20,18 @@ export interface Snapshot {
   br: Buffer;
   /** The version's entity tag, without quotes or an encoding suffix. */
   tag: string;
+}
+
+/**
+ * What answering a browser with only the flags that changed since `from`
+ * needs: the ruleset at `from`, and the flags whose evaluation may differ
+ * between it and the head, sorted.
+ */
+export interface EvaluationBase {
+  from: number;
+  version: number;
+  ruleset: Ruleset;
+  affected: readonly string[];
 }
 
 /** The changes between two versions, ready to serve. */
@@ -44,6 +56,8 @@ export interface SnapshotBuilderOptions {
   keepVersions?: number;
   /** Deltas kept in memory, most recently used first. */
   maxDeltas?: number;
+  /** Evaluation bases (older rulesets, parsed) kept in memory, most recently used first. */
+  maxEvaluationBases?: number;
 }
 
 /**
@@ -68,15 +82,19 @@ export class SnapshotBuilder {
   private readonly versionLoads = new Map<string, Promise<Snapshot>>();
   private readonly deltas = new Map<string, Delta>();
   private readonly deltaLoads = new Map<string, Promise<Delta | undefined>>();
+  private readonly bases = new Map<string, EvaluationBase | undefined>();
+  private readonly baseLoads = new Map<string, Promise<EvaluationBase | undefined>>();
   private generation = 0;
   private readonly ttlMs: number;
   private readonly keepVersions: number;
   private readonly maxDeltas: number;
+  private readonly maxBases: number;
 
   constructor(private readonly o: SnapshotBuilderOptions) {
     this.ttlMs = o.ttlMs ?? 30_000;
     this.keepVersions = o.keepVersions ?? 8;
     this.maxDeltas = o.maxDeltas ?? 256;
+    this.maxBases = o.maxEvaluationBases ?? 16;
   }
 
   /** The current snapshot of an environment. */
@@ -289,6 +307,68 @@ export class SnapshotBuilder {
       json: bodies === made ? json : await inflate(bodies),
       ...bodies,
     };
+  }
+
+  /**
+   * The ruleset at `from` and the flags that may evaluate differently in
+   * `head`, or undefined when that can't be known: `from` is not older than
+   * the head, its snapshot is no longer stored, or the history between was
+   * pruned. The old ruleset comes from the snapshot store, never rebuilt, so
+   * it is exactly what browsers were answered from.
+   *
+   * Single-flight and kept in a small most-recently-used map, misses
+   * included, since browsers on one version ask together after each change.
+   */
+  async evaluationBase(head: Snapshot, from: number): Promise<EvaluationBase | undefined> {
+    if (!Number.isSafeInteger(from) || from < 0 || from >= head.version) return undefined;
+    const key = `${head.environmentId}:${from}:${head.version}`;
+    if (this.bases.has(key)) {
+      const hit = this.bases.get(key);
+      this.bases.delete(key);
+      this.bases.set(key, hit);
+      return hit;
+    }
+    let pending = this.baseLoads.get(key);
+    if (pending === undefined) {
+      pending = this.loadEvaluationBase(head, from)
+        .then((base) => {
+          this.bases.set(key, base);
+          for (const old of this.bases.keys()) {
+            if (this.bases.size <= this.maxBases) break;
+            this.bases.delete(old);
+          }
+          return base;
+        })
+        .finally(() => this.baseLoads.delete(key));
+      this.baseLoads.set(key, pending);
+    }
+    return pending;
+  }
+
+  private async loadEvaluationBase(
+    head: Snapshot,
+    from: number,
+  ): Promise<EvaluationBase | undefined> {
+    const [delta, stored] = await Promise.all([
+      this.deltaTo(head, from),
+      this.o.store.getSnapshot(head.environmentId, from),
+    ]);
+    if (delta === undefined || stored === undefined) return undefined;
+    let old: Snapshot;
+    try {
+      old = await this.fromStore(head.environmentId, from, stored);
+    } catch (err) {
+      // A damaged old snapshot only costs browsers a full answer.
+      this.o.logger.warn({ err, environmentId: head.environmentId, from }, 'unusable old snapshot');
+      return undefined;
+    }
+    const changes = JSON.parse(delta.json) as RulesetDelta;
+    const affected = affectedFlags(
+      head.ruleset,
+      Object.keys(changes.flags),
+      Object.keys(changes.segments),
+    );
+    return { from, version: head.version, ruleset: old.ruleset, affected: [...affected].sort() };
   }
 
   private emptyDelta(head: Snapshot): RulesetDelta {

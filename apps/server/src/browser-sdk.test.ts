@@ -44,6 +44,86 @@ describe('browser SDK against the real server', () => {
   });
 });
 
+describe('browser SDK deltas against the real server', () => {
+  const P = '/api/projects/default';
+
+  async function serve(flag: string, variant: 'on' | 'off'): Promise<void> {
+    const current = (await admin.request('GET', `${P}/flags/${flag}`)).json();
+    const res = await admin.request('PUT', `${P}/flags/${flag}/environments/development`, {
+      version: current.environments.development.version,
+      enabled: true,
+      offVariant: 'off',
+      prerequisites: [],
+      rules: [],
+      fallthrough: { variant },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+  }
+
+  it('follows edits through verified deltas and ends where a fresh client starts', async () => {
+    const key = await clientKey('default', 'development');
+    for (const flag of ['delta-a', 'delta-b', 'delta-c']) {
+      const res = await admin.request('POST', `${P}/flags`, {
+        key: flag,
+        name: flag,
+        type: 'boolean',
+        clientSide: true,
+      });
+      expect(res.statusCode, res.body).toBe(201);
+    }
+    const urls: string[] = [];
+    const context = { key: 'pat', plan: 'pro' };
+    const c = createClient({
+      clientKey: key,
+      baseUrl: base,
+      context,
+      streaming: false,
+      sendExposures: false,
+      fetch: (async (url: string, init?: RequestInit) => {
+        urls.push(url);
+        return fetch(url, init);
+      }) as typeof fetch,
+    });
+    try {
+      expect(await c.ready()).toBe(true);
+      const changes: string[][] = [];
+      c.on((keys) => changes.push(keys));
+      await serve('delta-a', 'on');
+      await c.identify({ ...context });
+      await serve('delta-b', 'on');
+      await serve('delta-c', 'on');
+      await serve('delta-c', 'off');
+      await c.identify({ ...context });
+      // A version where nothing changed for this user.
+      await serve('delta-a', 'on');
+      await c.identify({ ...context });
+
+      expect(c.deltas).toBe(3);
+      expect(c.resyncs).toBe(0);
+      expect(urls.slice(1).every((u) => /\?since=\d+&base=[0-9a-f]{64}$/.test(u))).toBe(true);
+      expect(changes).toEqual([['delta-a'], ['delta-b', 'delta-c']]);
+      const fresh = createClient({
+        clientKey: key,
+        baseUrl: base,
+        context,
+        streaming: false,
+        sendExposures: false,
+      });
+      try {
+        expect(await fresh.ready()).toBe(true);
+        expect(c.all()).toEqual(fresh.all());
+        for (const flag of ['delta-a', 'delta-b', 'delta-c']) {
+          expect(c.detail(flag, null)).toEqual(fresh.detail(flag, null));
+        }
+      } finally {
+        fresh.close();
+      }
+    } finally {
+      c.close();
+    }
+  });
+});
+
 describe.each(loadCases())(
   'conformance through the browser SDK: $name',
   ({ name, ruleset, tests }) => {

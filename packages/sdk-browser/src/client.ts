@@ -145,6 +145,10 @@ export class BrowserClient {
   resyncs = 0;
   /** First exposures and conversions discarded because the buffer was full. */
   droppedEvents = 0;
+  /** Refreshes answered with only the flags that changed, applied and verified. */
+  deltas = 0;
+  /** The last verified answer and the context it is for: what a delta applies to. */
+  private held: Held | undefined;
   private readonly offline: boolean;
   private overrides: Record<string, Value> = {};
   /** True offline, else what the server last said (undefined until it has answered). */
@@ -407,13 +411,25 @@ export class BrowserClient {
     });
   }
 
-  private async refresh(): Promise<void> {
+  /**
+   * Fetches the current context's values. Once a verified answer for this
+   * context is held, it asks only for the flags whose values changed since
+   * (`?since=<version>&base=<checksum>`); the server answers with a delta
+   * when it can and in full otherwise. A delta is applied to a copy and
+   * kept only if the result has the checksum the server sent; if not, or
+   * if the delta is malformed, the same refresh asks again for the whole
+   * answer, so a bad delta costs one extra request.
+   */
+  private async refresh(full = false): Promise<void> {
     const seq = ++this.seq;
     const context = this.context;
+    const contextJson = canonicalJson(context);
     if (this.retryTimer !== null) clearTimeout(this.retryTimer);
     this.retryTimer = null;
+    const held = !full && this.held?.contextJson === contextJson ? this.held : undefined;
     try {
-      const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/evaluate`, {
+      const query = held === undefined ? '' : `?since=${held.version}&base=${held.checksum}`;
+      const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/evaluate${query}`, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${this.o.clientKey}`,
@@ -422,23 +438,33 @@ export class BrowserClient {
         body: JSON.stringify({ context }),
       });
       if (!res.ok) return;
-      const body = (await res.json()) as {
-        version: number;
-        flags: Record<string, Evaluated>;
-        checksum?: unknown;
-        protected?: unknown;
-      };
+      const body = (await res.json()) as AnswerBody | DeltaBody;
+      const isDelta = held !== undefined && isObject(body) && 'from' in body;
+      const flags = isDelta ? applyAnswerDelta(held.flags, body, held.version) : body.flags;
       const actual =
-        typeof body.checksum === 'string'
-          ? await sha256Hex(canonicalJson(body.flags), this.o.subtle)
+        flags !== undefined && typeof body.checksum === 'string'
+          ? await sha256Hex(canonicalJson(flags), this.o.subtle)
           : undefined;
       // A newer request (another identify, or a later version) has been sent since.
       if (seq !== this.seq || this.closed) return;
+      if (isDelta && (flags === undefined || actual === undefined || actual !== body.checksum)) {
+        this.resyncs++;
+        this.held = undefined;
+        await this.refresh(true);
+        return;
+      }
+      if (flags === undefined) return;
       if (actual !== undefined && actual !== body.checksum) {
         this.retry();
         return;
       }
+      if (isDelta) this.deltas++;
       this.checksumFailures = 0;
+      // Only a verified answer can be the base of a delta.
+      this.held =
+        actual === undefined
+          ? undefined
+          : { contextJson, version: body.version, checksum: actual, flags };
       const before = this.all();
       const beforeFlags = this.flags;
       // Anything but an explicit false (an older server says nothing) counts as protected.
@@ -446,7 +472,7 @@ export class BrowserClient {
       const refusedNow = !allowed && this.overridesAllowed !== false;
       this.overridesAllowed = allowed;
       if (refusedNow) this.warnRefused();
-      this.flags = body.flags;
+      this.flags = flags;
       this.version = body.version;
       const first = !this.loaded;
       this.loaded = true;
@@ -455,13 +481,13 @@ export class BrowserClient {
       const keys = [
         ...new Set([
           ...Object.keys(beforeFlags),
-          ...Object.keys(body.flags),
+          ...Object.keys(flags),
           ...Object.keys(this.overrides),
         ]),
       ].filter(
         (k) =>
           JSON.stringify(ownValue(before, k)) !== JSON.stringify(ownValue(after, k)) ||
-          JSON.stringify(ownValue(beforeFlags, k)) !== JSON.stringify(ownValue(body.flags, k)),
+          JSON.stringify(ownValue(beforeFlags, k)) !== JSON.stringify(ownValue(flags, k)),
       );
       if (!first && keys.length > 0) for (const l of this.listeners) l(keys);
     } catch {
@@ -599,6 +625,73 @@ export class BrowserClient {
     if (typeof document !== 'undefined')
       document.removeEventListener('visibilitychange', this.onHide);
   }
+}
+
+interface Held {
+  contextJson: string;
+  version: number;
+  checksum: string;
+  flags: Record<string, Evaluated>;
+}
+
+interface AnswerBody {
+  version: number;
+  flags: Record<string, Evaluated>;
+  checksum?: unknown;
+  protected?: unknown;
+}
+
+/** Only the flags whose answer changed since version `from`; see refresh(). */
+interface DeltaBody {
+  version: number;
+  from: number;
+  changed: Record<string, Evaluated>;
+  removed: string[];
+  checksum?: unknown;
+  protected?: unknown;
+  flags?: undefined;
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/**
+ * The answer `flags` becomes with a delta applied, or undefined when the
+ * delta is malformed or starts from another version. `flags` is not
+ * changed; the caller checks the result's checksum before using it.
+ */
+export function applyAnswerDelta(
+  flags: Readonly<Record<string, Evaluated>>,
+  delta: unknown,
+  from: number,
+): Record<string, Evaluated> | undefined {
+  if (!isObject(delta) || delta['from'] !== from) return undefined;
+  const { version, changed, removed } = delta;
+  if (typeof version !== 'number' || !Number.isSafeInteger(version)) return undefined;
+  if (!isObject(changed) || !Array.isArray(removed)) return undefined;
+  const gone = new Set<string>();
+  for (const key of removed) {
+    if (typeof key !== 'string' || !FLAG_KEY.test(key) || !Object.hasOwn(flags, key)) {
+      return undefined;
+    }
+    gone.add(key);
+  }
+  const out: Record<string, Evaluated> = {};
+  const put = (key: string, e: Evaluated) => {
+    Object.defineProperty(out, key, {
+      value: e,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  };
+  for (const [key, e] of Object.entries(flags)) if (!gone.has(key)) put(key, e);
+  for (const [key, e] of Object.entries(changed)) {
+    if (!FLAG_KEY.test(key) || !isObject(e) || typeof e['reason'] !== 'string') return undefined;
+    put(key, e as unknown as Evaluated);
+  }
+  return out;
 }
 
 interface CountEvent {

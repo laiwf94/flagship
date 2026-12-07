@@ -507,3 +507,194 @@ describe('answer checksums', () => {
     }
   });
 });
+
+describe('answer deltas', () => {
+  type Mode = 'ok' | 'bad-checksum' | 'full' | Record<string, unknown>;
+
+  /** A server holding every version's answer for one context, answering deltas like the real one. */
+  function deltaServer(start: Flags) {
+    const history = new Map<number, Flags>([[1, start]]);
+    const state = { version: 1, mode: 'ok' as Mode };
+    const urls: string[] = [];
+    const fetchFn = vi.fn(async (url: string) => {
+      urls.push(url);
+      const flagsNow = history.get(state.version) as Flags;
+      const checksum = checksumOf(flagsNow);
+      const q = new URL(url).searchParams;
+      const since = q.get('since');
+      const old = since === null ? undefined : history.get(Number(since));
+      if (state.mode === 'full' || old === undefined || checksumOf(old) !== q.get('base')) {
+        return Response.json({
+          version: state.version,
+          protected: true,
+          flags: flagsNow,
+          checksum,
+        });
+      }
+      const changed: Flags = {};
+      for (const [k, v] of Object.entries(flagsNow)) {
+        if (JSON.stringify(old[k]) !== JSON.stringify(v)) changed[k] = v;
+      }
+      const removed = Object.keys(old).filter((k) => !(k in flagsNow));
+      const body: Record<string, unknown> = {
+        version: state.version,
+        from: Number(since),
+        protected: true,
+        changed,
+        removed,
+        checksum: state.mode === 'bad-checksum' ? 'f'.repeat(64) : checksum,
+      };
+      return Response.json(typeof state.mode === 'object' ? { ...body, ...state.mode } : body);
+    });
+    return {
+      fetch: fetchFn as unknown as typeof fetch,
+      urls,
+      state,
+      publish(next: Flags): void {
+        state.version++;
+        history.set(state.version, next);
+      },
+    };
+  }
+
+  function deltaClient(server: ReturnType<typeof deltaServer>, extra = {}) {
+    const c = createClient({
+      clientKey: 'fsc_test',
+      baseUrl: 'https://flags.example',
+      context: { key: 'alice' },
+      fetch: server.fetch,
+      streaming: false,
+      sendExposures: false,
+      ...extra,
+    });
+    clients.push(c);
+    return c;
+  }
+
+  const refresh = (c: BrowserClient) => (c as unknown as { refresh(): Promise<void> }).refresh();
+  const query = (url: string | undefined) => (url === undefined ? '' : new URL(url).search);
+
+  it('asks for what changed since the verified answer, and applies it', async () => {
+    const server = deltaServer(flags(false));
+    const c = deltaClient(server);
+    await c.ready();
+    expect(query(server.urls[0])).toBe('');
+    const changes: string[][] = [];
+    c.on((keys) => changes.push(keys));
+
+    const { broken: _gone, ...rest } = flags(true);
+    server.publish({ ...rest, fresh: { value: 7, variant: 'seven', reason: 'DEFAULT' } });
+    await refresh(c);
+    expect(query(server.urls[1])).toBe(`?since=1&base=${checksumOf(flags(false))}`);
+    expect(c.deltas).toBe(1);
+    expect(c.resyncs).toBe(0);
+    expect(c.boolVariation('checkout', false)).toBe(true);
+    expect(c.numberVariation('fresh', 0)).toBe(7);
+    expect(c.detail('broken', true).errorCode).toBe('FLAG_NOT_FOUND');
+    expect(changes.map((k) => [...k].sort())).toEqual([['broken', 'checkout', 'fresh']]);
+
+    // Next time it starts from the merged answer, at the new version.
+    await refresh(c);
+    expect(query(server.urls[2])).toMatch(/^\?since=2&base=[0-9a-f]{64}$/);
+    expect(c.deltas).toBe(2);
+    expect(changes).toHaveLength(1);
+  });
+
+  it('asks again in full, in the same refresh, when the merged answer fails its checksum', async () => {
+    const server = deltaServer(flags(false));
+    const c = deltaClient(server);
+    await c.ready();
+    server.publish(flags(true));
+    server.state.mode = 'bad-checksum';
+    await refresh(c);
+    expect(server.urls.map(query)).toEqual(['', `?since=1&base=${checksumOf(flags(false))}`, '']);
+    expect(c.resyncs).toBe(1);
+    expect(c.deltas).toBe(0);
+    expect(c.boolVariation('checkout', false)).toBe(true);
+    // The full answer is verified, so deltas resume from it.
+    server.state.mode = 'ok';
+    await refresh(c);
+    expect(query(server.urls[3])).toBe(`?since=2&base=${checksumOf(flags(true))}`);
+    expect(c.deltas).toBe(1);
+  });
+
+  it.each([
+    ['another starting version', { from: 9 }],
+    ['a version that is not an integer', { version: 2.5 }],
+    ['changed that is not an object', { changed: [] }],
+    ['an entry that is not an object', { changed: { checkout: true } }],
+    ['an entry without a reason', { changed: { checkout: { value: true } } }],
+    ['a bad flag key', { changed: { 'bad key': { reason: 'DEFAULT' } } }],
+    ['removed that is not a list', { removed: 'checkout' }],
+    ['removing a flag it never had', { removed: ['nope'] }],
+    ['removing something that is not a key', { removed: [42] }],
+  ])('refuses a delta with %s and asks in full', async (_name, patch) => {
+    const server = deltaServer(flags(false));
+    const c = deltaClient(server);
+    await c.ready();
+    server.publish(flags(true));
+    server.state.mode = patch;
+    await refresh(c);
+    expect(server.urls.map(query)[2]).toBe('');
+    expect(c.resyncs).toBe(1);
+    expect(c.boolVariation('checkout', false)).toBe(true);
+  });
+
+  it('keeps its values when the full answer after a bad delta fails too', async () => {
+    const server = deltaServer(flags(false));
+    const c = deltaClient(server, { retryMs: { initial: 60_000, max: 60_000 } });
+    await c.ready();
+    server.publish(flags(true));
+    server.state.mode = 'bad-checksum';
+    const real = server.fetch;
+    let n = 0;
+    (c as unknown as { o: { fetch: typeof fetch } }).o.fetch = (async (url: string) => {
+      if (++n === 2) throw new TypeError('network down');
+      return real(url);
+    }) as typeof fetch;
+    await refresh(c);
+    expect(c.resyncs).toBe(1);
+    expect(c.boolVariation('checkout', true)).toBe(false);
+  });
+
+  it('takes a full answer to a delta request whole', async () => {
+    const server = deltaServer(flags(false));
+    const c = deltaClient(server);
+    await c.ready();
+    server.publish(flags(true));
+    server.state.mode = 'full';
+    await refresh(c);
+    expect(server.urls).toHaveLength(2);
+    expect(query(server.urls[1])).not.toBe('');
+    expect(c.deltas).toBe(0);
+    expect(c.boolVariation('checkout', false)).toBe(true);
+  });
+
+  it('asks in full for another context, and after starting from bootstrap values', async () => {
+    const server = deltaServer(flags(false));
+    const c = deltaClient(server, {
+      bootstrap: { version: 1, contextKey: 'alice', flags: flags(false) },
+    });
+    await vi.waitFor(() => {
+      expect(server.urls).toHaveLength(1);
+    });
+    expect(query(server.urls[0])).toBe('');
+    await c.identify({ key: 'bob' });
+    expect(query(server.urls[1])).toBe('');
+    await c.identify({ key: 'bob', plan: 'pro' });
+    expect(query(server.urls[2])).toBe('');
+    await c.identify({ plan: 'pro', key: 'bob' });
+    expect(query(server.urls[3])).toMatch(/^\?since=1&base=/);
+  });
+
+  it('never asks for deltas without WebCrypto, since it could not verify them', async () => {
+    const server = deltaServer(flags(false));
+    const c = deltaClient(server, { subtle: undefined });
+    (c as unknown as { o: { subtle: undefined } }).o.subtle = undefined;
+    await c.ready();
+    server.publish(flags(true));
+    await refresh(c);
+    expect(server.urls.map(query)).toEqual(['', '']);
+    expect(c.boolVariation('checkout', false)).toBe(true);
+  });
+});

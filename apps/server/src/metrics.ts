@@ -291,6 +291,13 @@ export function createMetrics() {
         ['source'],
       ),
     ),
+    evaluationAnswers: registry.register(
+      new Counter(
+        'flagship_evaluation_answers_total',
+        'Answers to /sdk/v1/evaluate, by kind: full, or a delta holding only the flags that changed since an answer the caller holds.',
+        ['kind'],
+      ),
+    ),
   };
 }
 

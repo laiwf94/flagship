@@ -100,6 +100,109 @@ afterAll(async () => {
   await t.close();
 });
 
+describe('evaluation bases', () => {
+  const builderWith = (maxEvaluationBases?: number) =>
+    new SnapshotBuilder({
+      db: t.db,
+      store: new PostgresSnapshotStore(t.db),
+      metrics: createMetrics(),
+      logger: t.logger,
+      ...(maxEvaluationBases === undefined ? {} : { maxEvaluationBases }),
+    });
+
+  // Development, so production's head stays unbuilt for the tests below.
+  let devId: string;
+  beforeAll(async () => {
+    devId = (
+      await t.db
+        .selectFrom('environments')
+        .select('id')
+        .where('key', '=', 'development')
+        .executeTakeFirstOrThrow()
+    ).id;
+  });
+
+  async function killInDevelopment(key: string, enabled: boolean): Promise<void> {
+    const res = await admin.request(
+      'POST',
+      `${P}/flags/${key}/environments/development/kill-switch`,
+      { enabled },
+    );
+    expect(res.statusCode, res.body).toBe(200);
+  }
+
+  /** Two stored versions of development, the second with alpha switched. */
+  async function twoVersions(builder: SnapshotBuilder) {
+    const old = await builder.get(devId);
+    await killInDevelopment('alpha', old.ruleset.flags['alpha']?.enabled !== true);
+    builder.invalidate(devId);
+    const head = await builder.get(devId);
+    expect(head.version).toBe(old.version + 1);
+    return { old, head };
+  }
+
+  it('loads the old ruleset from the store once, with the flags that may differ', async () => {
+    const builder = builderWith();
+    const { old, head } = await twoVersions(builder);
+    const all = await Promise.all(
+      Array.from({ length: 20 }, () => builder.evaluationBase(head, old.version)),
+    );
+    const base = all[0];
+    for (const b of all) expect(b).toBe(base);
+    expect(base?.from).toBe(old.version);
+    expect(base?.version).toBe(head.version);
+    expect(base?.affected).toEqual(['alpha']);
+    expect(base?.ruleset).toEqual(old.ruleset);
+    expect(await builder.evaluationBase(head, old.version)).toBe(base);
+  });
+
+  it('has none for the head, a later version, or a bad one', async () => {
+    const builder = builderWith();
+    const head = await builder.get(devId);
+    for (const from of [head.version, head.version + 1, -1, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
+      expect(await builder.evaluationBase(head, from)).toBeUndefined();
+    }
+  });
+
+  it('keeps the most recently used bases and forgets the rest', async () => {
+    const builder = builderWith(1);
+    const { old, head } = await twoVersions(builder);
+    const a = await builder.evaluationBase(head, old.version);
+    expect(await builder.evaluationBase(head, old.version)).toBe(a);
+    expect(await builder.evaluationBase(head, old.version - 1)).not.toBe(a);
+    const again = await builder.evaluationBase(head, old.version);
+    expect(again).not.toBe(a);
+    expect(again).toEqual(a);
+  });
+
+  it('has none once the old snapshot is gone or damaged, and remembers that', async () => {
+    const builder = builderWith();
+    const { old, head } = await twoVersions(builder);
+    await t.db
+      .deleteFrom('ruleset_snapshots')
+      .where('environment_id', '=', devId)
+      .where('version', '=', old.version)
+      .execute();
+    expect(await builder.evaluationBase(head, old.version)).toBeUndefined();
+    // Stored again, but this builder already knows the answer for this pair.
+    await new PostgresSnapshotStore(t.db).putSnapshot(devId, old.version, old);
+    expect(await builder.evaluationBase(head, old.version)).toBeUndefined();
+    expect(await builderWith().evaluationBase(head, old.version)).toBeDefined();
+
+    // A body filed under the wrong version is refused, not served.
+    const next = await twoVersions(builder);
+    await t.db
+      .deleteFrom('ruleset_snapshots')
+      .where('environment_id', '=', devId)
+      .where('version', '=', next.old.version)
+      .execute();
+    await new PostgresSnapshotStore(t.db).putSnapshot(devId, next.old.version, old);
+    const fresh = builderWith();
+    expect(await fresh.evaluationBase(next.head, next.old.version)).toBeUndefined();
+    expect(t.logs.join('')).toContain('unusable old snapshot');
+  });
+});
+
 describe('snapshot builder', () => {
   it('builds once per version when 10,000 SDKs reconnect at once', async () => {
     const { hub, metrics, cache } = t.app;

@@ -289,7 +289,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     now,
   });
   experiments.start();
-  await server.register(sdkRoutes(ctx, { cache, hub, exposures, experiments }), {
+  await server.register(sdkRoutes(ctx, { cache, hub, exposures, experiments, metrics }), {
     prefix: '/sdk/v1',
   });
 
