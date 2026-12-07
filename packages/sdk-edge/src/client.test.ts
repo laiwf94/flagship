@@ -208,6 +208,118 @@ describe('loading the ruleset', () => {
   });
 });
 
+describe('deltas', () => {
+  it('asks for only what changed once it has a ruleset', async () => {
+    const server = new FakeServer(ruleset([flag('a'), flag('b')]));
+    const c = client(server, { maxAgeMs: 0 });
+    const changes: unknown[] = [];
+    c.on('change', (e) => changes.push(e));
+    await c.refresh();
+    server.ruleset = ruleset([flag('a', { enabled: false }), flag('c')], 4);
+    expect(await c.refresh()).toBe(true);
+    expect(server.rulesetUrls).toEqual(['/sdk/v1/ruleset', '/sdk/v1/ruleset?since=1']);
+    expect(c.deltas).toBe(1);
+    expect(c.resyncs).toBe(0);
+    expect(c.checksum).toBe(server.ruleset.checksum);
+    expect(changes).toEqual([{ version: 4, flags: ['a', 'b', 'c'], segments: [] }]);
+    const flags = await c.scope();
+    expect(flags.version).toBe(4);
+    expect(flags.flagKeys().sort()).toEqual(['a', 'c']);
+    expect(flags.boolVariation('a', alice, true)).toBe(false);
+    // Current now: the next refresh asks from 4 with its ETag and gets a 304.
+    expect(await c.refresh()).toBe(true);
+    expect(server.rulesetUrls.at(-1)).toBe('/sdk/v1/ruleset?since=4');
+    expect(server.requests.at(-1)?.headers.get('if-none-match')).toBe('"4"');
+    expect(c.deltas).toBe(1);
+  });
+
+  it('brings a cold isolate from an old cached copy up to date with a delta', async () => {
+    const t = clock();
+    const cache = memoryCache(t.now);
+    const server = new FakeServer(ruleset([flag('checkout'), flag('banner')]));
+    const first = client(server, { cache, now: t.now, maxAgeMs: 1000 });
+    const ctx = new Ctx();
+    await first.scope(ctx);
+    await ctx.settle();
+    server.ruleset = ruleset([flag('checkout', { enabled: false }), flag('banner')], 2);
+    t.advance(1000);
+    const second = client(server, { cache, now: t.now, maxAgeMs: 1000 });
+    const later = new Ctx();
+    expect((await second.scope(later)).version).toBe(1);
+    await later.settle();
+    expect(server.rulesetUrls.at(-1)).toBe('/sdk/v1/ruleset?since=1');
+    expect(second.deltas).toBe(1);
+    expect(second.version).toBe(2);
+    // The delta's result was written back, so a third isolate starts at 2.
+    const third = client(server, { cache, now: t.now, maxAgeMs: 1000 });
+    const flags = await third.scope();
+    expect(flags.version).toBe(2);
+    expect(third.checksum).toBe(server.ruleset.checksum);
+    expect(flags.boolVariation('checkout', alice, true)).toBe(false);
+  });
+
+  it.each([
+    ['a wrong checksum', (d: Record<string, unknown>) => ({ ...d, checksum: 'e'.repeat(64) })],
+    ['another starting version', (d: Record<string, unknown>) => ({ ...d, from: 0 })],
+    [
+      'an invalid segment',
+      (d: Record<string, unknown>) => ({ ...d, segments: { s: { key: 's' } } }),
+    ],
+    ['a body that is not JSON object', () => null],
+  ])('falls back to the whole ruleset in the same refresh after %s', async (_name, mangle) => {
+    const server = new FakeServer(ruleset([flag('a')]));
+    const c = client(server, { maxAgeMs: 0 });
+    const errors: Error[] = [];
+    c.on('error', (e) => errors.push(e));
+    await c.refresh();
+    server.mangleDelta = mangle;
+    server.ruleset = ruleset([flag('a', { enabled: false })], 2);
+    expect(await c.refresh()).toBe(true);
+    expect(server.rulesetUrls.slice(1)).toEqual(['/sdk/v1/ruleset?since=1', '/sdk/v1/ruleset']);
+    expect(server.requests.at(-1)?.headers.get('if-none-match')).toBeNull();
+    expect(c.resyncs).toBe(1);
+    expect(c.deltas).toBe(0);
+    expect(errors[0]).toBeInstanceOf(ChecksumError);
+    expect(c.checksum).toBe(server.ruleset.checksum);
+    expect(c.status).toBe('ready');
+  });
+
+  it('keeps the ruleset in use while the fallback fails too', async () => {
+    const server = new FakeServer(ruleset([flag('a')]));
+    let calls = 0;
+    // The third request, the fallback after a bad delta, finds the network down.
+    const c = client(server, {
+      maxAgeMs: 0,
+      fetch: (input, init) =>
+        ++calls === 3 ? Promise.reject(new TypeError('down')) : server.fetch(input, init),
+    });
+    await c.refresh();
+    server.mangleDelta = (d) => ({ ...d, checksum: 'e'.repeat(64) });
+    server.ruleset = ruleset([flag('a', { enabled: false })], 2);
+    expect(await c.refresh()).toBe(false);
+    expect(c.version).toBe(1);
+    expect(c.status).toBe('stale');
+    expect(c.checksum).toBe(ruleset([flag('a')]).checksum);
+    server.mangleDelta = undefined;
+    expect(await c.refresh()).toBe(true);
+    expect(c.version).toBe(2);
+    expect(c.deltas).toBe(1);
+    expect(c.status).toBe('ready');
+  });
+
+  it('works with a server that ignores since', async () => {
+    const server = new FakeServer(ruleset([flag('a')]));
+    server.deltas = false;
+    const c = client(server, { maxAgeMs: 0 });
+    await c.refresh();
+    server.ruleset = ruleset([flag('a', { enabled: false })], 2);
+    expect(await c.refresh()).toBe(true);
+    expect(c.deltas).toBe(0);
+    expect(c.resyncs).toBe(0);
+    expect(c.version).toBe(2);
+  });
+});
+
 describe('the cache', () => {
   it('lets a cold isolate start from the copy another one stored', async () => {
     const t = clock();

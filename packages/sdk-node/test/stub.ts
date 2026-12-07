@@ -8,7 +8,15 @@ import { rulesetChecksum, type Flag, type Ruleset, type Segment } from '@flagshi
  * gets (and can be told to answer 429).
  */
 export class StubServer {
-  ruleset: Ruleset;
+  private current!: Ruleset;
+  /** Every ruleset the stub has held, by version, so it can answer `?since=`. */
+  private readonly history = new Map<number, Ruleset>();
+  /** Answer `?since=` with a delta when the version is known, as the real server does. */
+  deltas = true;
+  /** Rewrites a delta before it is sent, to simulate a broken one. */
+  mangleDelta: ((delta: Record<string, unknown>) => unknown) | undefined;
+  /** The path and query of every ruleset request. */
+  readonly rulesetUrls: string[] = [];
   readonly streams = new Set<http.ServerResponse>();
   readonly events: unknown[] = [];
   /** Every accepted events request body, whole. */
@@ -35,6 +43,41 @@ export class StubServer {
     readonly key = `fss_${'k'.repeat(43)}`,
   ) {
     this.ruleset = ruleset;
+  }
+
+  get ruleset(): Ruleset {
+    return this.current;
+  }
+
+  set ruleset(next: Ruleset) {
+    this.current = next;
+    this.history.set(next.version, next);
+  }
+
+  /** Forgets every version but the current one, as a server that pruned its history. */
+  forgetHistory(): void {
+    this.history.clear();
+    this.history.set(this.current.version, this.current);
+  }
+
+  /** What `?since=<from>` gets: the entries that differ, with the checksum of the whole. */
+  delta(from: Ruleset): Record<string, unknown> {
+    const diff = <T>(a: Record<string, T>, b: Record<string, T>) => {
+      const out: Record<string, T | null> = {};
+      for (const [k, v] of Object.entries(b)) {
+        if (JSON.stringify(a[k]) !== JSON.stringify(v)) out[k] = v;
+      }
+      for (const k of Object.keys(a)) if (!Object.hasOwn(b, k)) out[k] = null;
+      return out;
+    };
+    return {
+      environment: this.ruleset.environment,
+      from: from.version,
+      version: this.ruleset.version,
+      flags: diff(from.flags, this.ruleset.flags),
+      segments: diff(from.segments, this.ruleset.segments),
+      checksum: this.snapshotChecksum ?? rulesetChecksum(this.ruleset),
+    };
   }
 
   /** What the server sends as a snapshot: the ruleset and, unless turned off, its checksum. */
@@ -66,15 +109,36 @@ export class StubServer {
       this.protected === undefined
         ? {}
         : { 'x-flagship-environment-protected': String(this.protected) };
-    if (req.url === '/sdk/v1/ruleset') {
+    const url = new URL(req.url ?? '/', 'http://stub');
+    if (url.pathname === '/sdk/v1/ruleset') {
       this.rulesetRequests++;
+      this.rulesetUrls.push(`${url.pathname}${url.search}`);
       const etag = `"${this.ruleset.version}"`;
       if (req.headers['if-none-match'] === etag) {
         res.writeHead(304, env).end();
         return;
       }
+      const since = url.searchParams.get('since');
+      const from = since === null ? undefined : this.history.get(Number(since));
+      if (this.deltas && from !== undefined && this.checksums) {
+        const delta = this.delta(from);
+        res
+          .writeHead(200, {
+            'content-type': 'application/json',
+            etag,
+            'x-flagship-ruleset': 'delta',
+            ...env,
+          })
+          .end(JSON.stringify(this.mangleDelta === undefined ? delta : this.mangleDelta(delta)));
+        return;
+      }
       res
-        .writeHead(200, { 'content-type': 'application/json', etag, ...env })
+        .writeHead(200, {
+          'content-type': 'application/json',
+          etag,
+          ...(this.deltas ? { 'x-flagship-ruleset': 'full' } : {}),
+          ...env,
+        })
         .end(JSON.stringify(this.snapshot()));
       return;
     }

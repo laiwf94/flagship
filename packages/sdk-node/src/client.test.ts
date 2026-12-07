@@ -323,9 +323,9 @@ describe('checksums', () => {
     await client.ready();
     stub.ruleset = { ...ruleset(flag('checkout', { enabled: false, version: 2 })), version: 11 };
     stub.snapshotChecksum = '0'.repeat(64);
-    await until(() => client.resyncs >= 1);
+    // The poll asks for a delta, refuses it, then refuses the whole ruleset too.
+    await until(() => client.resyncs >= 2 && client.status === 'stale');
     expect(client.version).toBe(10);
-    expect(client.status).toBe('stale');
     stub.snapshotChecksum = undefined;
     await until(() => client.version === 11);
     expect(client.status).toBe('ready');
@@ -348,6 +348,129 @@ describe('checksums', () => {
     expect(client.resyncs).toBe(0);
     expect(client.checksum).toBe(rulesetChecksum(stub.ruleset));
     expect(client.boolVariation('checkout', alice, true)).toBe(false);
+  });
+});
+
+describe('FlagshipClient deltas', () => {
+  const polling = { streaming: false, pollIntervalMs: 30 } as const;
+
+  it('polls for only what changed once it has a ruleset', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout'), flag('banner'), flag('old')), {
+      ...polling,
+    });
+    await client.ready();
+    const changes: ChangeEvent[] = [];
+    client.on('change', (e) => changes.push(e));
+    stub.patch(
+      'flag',
+      'checkout',
+      { ...flag('checkout'), enabled: false, version: 2 },
+      { send: false },
+    );
+    stub.patch('flag', 'old', null, { send: false });
+    stub.patch(
+      'segment',
+      'beta',
+      { key: 'beta', included: ['alice'], excluded: [], rules: [], version: 1 },
+      { send: false },
+    );
+    await until(() => client.version === 13);
+    expect(stub.rulesetUrls[0]).toBe('/sdk/v1/ruleset');
+    expect(stub.rulesetUrls).toContain('/sdk/v1/ruleset?since=10');
+    expect(client.deltas).toBe(1);
+    expect(client.resyncs).toBe(0);
+    expect(client.checksum).toBe(rulesetChecksum(stub.ruleset));
+    expect(client.flagKeys().sort()).toEqual(['banner', 'checkout']);
+    expect(client.boolVariation('checkout', alice, true)).toBe(false);
+    expect(changes).toEqual([{ version: 13, flags: ['checkout', 'old'], segments: ['beta'] }]);
+    // Up to date: the next polls ask from the new version and get 304s.
+    const before = stub.rulesetUrls.length;
+    await until(() => stub.rulesetUrls.length >= before + 2);
+    expect(stub.rulesetUrls.at(-1)).toBe('/sdk/v1/ruleset?since=13');
+    expect(client.deltas).toBe(1);
+  });
+
+  it.each([
+    ['a wrong checksum', (d: Record<string, unknown>) => ({ ...d, checksum: 'e'.repeat(64) })],
+    ['another starting version', (d: Record<string, unknown>) => ({ ...d, from: 9 })],
+    ['another environment', (d: Record<string, unknown>) => ({ ...d, environment: 'staging' })],
+    [
+      'an invalid flag',
+      (d: Record<string, unknown>) => ({ ...d, flags: { checkout: { key: 'checkout' } } }),
+    ],
+    [
+      'a flag under another key',
+      (d: Record<string, unknown>) => ({ ...d, flags: { banner: flag('checkout') } }),
+    ],
+    ['a body that is not a delta', () => [1, 2, 3]],
+  ])('falls back to the whole ruleset in the same poll after %s', async (_name, mangle) => {
+    const { stub, client } = await setup(ruleset(flag('checkout'), flag('banner')), polling);
+    await client.ready();
+    const errors: Error[] = [];
+    client.on('error', (e) => errors.push(e));
+    stub.mangleDelta = mangle;
+    const urls = stub.rulesetUrls.length;
+    stub.patchFlag('checkout', { enabled: false, version: 2 });
+    await until(() => client.version === 11);
+    expect(stub.rulesetUrls.slice(urls, urls + 2)).toEqual([
+      '/sdk/v1/ruleset?since=10',
+      '/sdk/v1/ruleset',
+    ]);
+    expect(client.resyncs).toBe(1);
+    expect(client.deltas).toBe(0);
+    expect(errors[0]).toBeInstanceOf(ChecksumError);
+    expect(client.checksum).toBe(rulesetChecksum(stub.ruleset));
+    expect(client.boolVariation('checkout', alice, true)).toBe(false);
+    expect(client.status).toBe('ready');
+  });
+
+  it('keeps the ruleset in use while neither the delta nor the whole ruleset checks out', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout')), polling);
+    await client.ready();
+    stub.snapshotChecksum = '0'.repeat(64);
+    stub.patchFlag('checkout', { enabled: false, version: 2 });
+    await until(() => client.resyncs >= 2 && client.status === 'stale');
+    expect(client.version).toBe(10);
+    expect(client.boolVariation('checkout', alice, false)).toBe(true);
+    stub.snapshotChecksum = undefined;
+    await until(() => client.version === 11);
+    expect(client.status).toBe('ready');
+  });
+
+  it('takes the whole ruleset when the server no longer has the history', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout')), polling);
+    await client.ready();
+    stub.patchFlag('checkout', { enabled: false, version: 2 });
+    stub.forgetHistory();
+    await until(() => client.version === 11);
+    expect(client.deltas).toBe(0);
+    expect(client.resyncs).toBe(0);
+    expect(stub.rulesetUrls).toContain('/sdk/v1/ruleset?since=10');
+    expect(client.checksum).toBe(rulesetChecksum(stub.ruleset));
+  });
+
+  it('works with a server that ignores since and sends no x-flagship-ruleset', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout')), polling);
+    stub.deltas = false;
+    await client.ready();
+    stub.patchFlag('checkout', { enabled: false, version: 2 });
+    await until(() => client.version === 11);
+    expect(client.deltas).toBe(0);
+    expect(client.resyncs).toBe(0);
+    expect(client.boolVariation('checkout', alice, true)).toBe(false);
+  });
+
+  it('applies an empty delta without announcing a change', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout')), polling);
+    await client.ready();
+    const changes: ChangeEvent[] = [];
+    client.on('change', (e) => changes.push(e));
+    // A flag changed and changed back: the version moves, the content does not.
+    stub.patchFlag('checkout', { enabled: false, version: 2 });
+    stub.patchFlag('checkout', { enabled: true, version: 1 });
+    await until(() => client.version === 12);
+    expect(client.deltas).toBe(1);
+    expect(changes).toEqual([]);
   });
 });
 

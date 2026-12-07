@@ -301,6 +301,38 @@ export class RulesetDigest {
     };
   }
 
+  /**
+   * prepare() for several entries at once, as a delta brings them. Each
+   * kind and key may appear once; a repeat throws, because the result would
+   * depend on the order the entries were listed in.
+   */
+  prepareAll(changes: Iterable<{ kind: EntryKind; key: string; value: Flag | Segment | null }>): {
+    checksum: string;
+    apply: () => void;
+  } {
+    const sum = this.sum.slice();
+    const next = new Map<string, Uint8Array | undefined>();
+    for (const { kind, key, value } of changes) {
+      const id = `${kind}:${key}`;
+      if (next.has(id)) throw new RangeError(`${kind} ${key} is listed twice`);
+      const before = this.entries.get(id);
+      const after = value === null ? undefined : entryDigest(kind, key, value, this.hash);
+      if (before !== undefined) accumulate(sum, before, -1);
+      if (after !== undefined) accumulate(sum, after, 1);
+      next.set(id, after);
+    }
+    return {
+      checksum: sumHex(sum),
+      apply: () => {
+        this.sum.set(sum);
+        for (const [id, after] of next) {
+          if (after === undefined) this.entries.delete(id);
+          else this.entries.set(id, after);
+        }
+      },
+    };
+  }
+
   private put(kind: EntryKind, key: string, value: Flag | Segment): void {
     const digest = entryDigest(kind, key, value, this.hash);
     accumulate(this.sum, digest, 1);

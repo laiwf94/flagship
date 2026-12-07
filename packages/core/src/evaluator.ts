@@ -7,6 +7,7 @@ export * from './shape.js';
 export { formatPath, type ValidationIssue, type ValidationResult } from './semantics.js';
 export * from './hash.js';
 export * from './checksum.js';
+export * from './delta.js';
 export * from './bucket.js';
 export * from './semver.js';
 export * from './regex.js';

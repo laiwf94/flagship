@@ -1,20 +1,13 @@
-import { canonicalJson, type Flag, type Ruleset, type Segment } from '@flagship/core';
+import {
+  canonicalJson,
+  type Flag,
+  type Ruleset,
+  type RulesetDelta,
+  type Segment,
+} from '@flagship/core';
 
-/**
- * What changed in one environment between two ruleset versions. Applying it
- * to the ruleset at `from` gives the ruleset at `version`: every listed flag
- * or segment is replaced by its value, and a null value removes it. The
- * checksum is the whole ruleset's at `version`, so an SDK verifies the result
- * exactly as it verifies a patch.
- */
-export interface RulesetDelta {
-  environment: string;
-  from: number;
-  version: number;
-  flags: Record<string, Flag | null>;
-  segments: Record<string, Segment | null>;
-  checksum: string;
-}
+/** The delta SDKs apply; the shape lives in @flagship/core so they share it. */
+export type { RulesetDelta };
 
 /** One recorded change, as ruleset_changes holds it. */
 export interface RecordedChange {

@@ -111,7 +111,7 @@ describe('the edge SDK against the real server', () => {
     await Promise.all([a.close(), b.close()]);
   });
 
-  it('follows edits over the stream with verified patches, and refreshes with ETags', async () => {
+  it('follows edits over the stream with verified patches, and refreshes with deltas and ETags', async () => {
     const cache = memoryCache();
     const streamed = new EdgeClient({ sdkKey: key, baseUrl: base, cache });
     const stop = new AbortController();
@@ -132,6 +132,9 @@ describe('the edge SDK against the real server', () => {
     expect(await polled.refresh()).toBe(true);
     expect(polled.version).toBe(streamed.version);
     expect(polled.checksum).toBe(streamed.checksum);
+    // The refresh asked for what changed since its version and verified the delta.
+    expect(polled.deltas).toBe(1);
+    expect(polled.resyncs).toBe(0);
     // Nothing changed since, so the next refresh is a 304 that keeps the same ruleset.
     expect(await polled.refresh()).toBe(true);
     expect(polled.version).toBe(streamed.version);

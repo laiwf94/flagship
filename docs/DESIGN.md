@@ -584,6 +584,19 @@ the head (a restored database) or the changes in between were pruned
 (`FLAGSHIP_CHANGE_RETENTION`). Deltas are stored and compressed like snapshots, the last 256
 are kept in memory, and a current `If-None-Match` still wins with a `304`.
 
+**In the SDKs.** The Node, edge and Go SDKs poll with `?since=<the version in use>` once they
+hold a verified ruleset (the edge SDK also on a cold isolate that started from a cached copy).
+`applyRulesetDelta` in `@flagship/core` (and `batch.delta` in Go) checks the whole delta before
+anything changes: the environment, that `from` is the version in use, every key and entry as a
+patch's would be, and that the entries' digests, added to and taken from the ones in use with
+`RulesetDigest.prepareAll`, give `checksum`. Only then is it applied, as one swap and one change
+event naming the keys whose content changed. Anything else is a resync: the ETag is dropped and
+the same poll asks again without `since`, so a bad delta costs one extra request and never
+leaves the SDK on a ruleset it could not verify. A body marked `full`, or one with no
+`x-flagship-ruleset` header (a server from before deltas), is taken as a whole ruleset. The
+`deltas` counter (`Deltas()` in Go) says how many polls a delta answered. The browser SDK
+evaluates on the server and gets no ruleset, so this does not apply to it.
+
 ## Edge runtimes
 
 Workers-style runtimes start an isolate per burst of traffic, freeze it between requests and

@@ -8,6 +8,8 @@ import { PASSWORD, signIn, type Client } from '../test/session.js';
 let t: TestApp;
 let admin: Client;
 let sdk: FlagshipClient;
+let sdkKey: string;
+let baseUrl: string;
 
 const P = '/api/projects/default';
 const T = `${P}/flags/new-checkout/environments/production`;
@@ -56,15 +58,16 @@ beforeAll(async () => {
   admin = await signIn(t.app.server, 'root@example.com');
   await t.app.server.listen({ port: 0, host: '127.0.0.1' });
   const port = (t.app.server.server.address() as AddressInfo).port;
-  const key = (
+  sdkKey = (
     await admin.request('POST', `${P}/environments/production/api-keys`, {
       kind: 'server',
       name: 'e2e',
     })
   ).json().secret;
+  baseUrl = `http://127.0.0.1:${port}`;
   sdk = new FlagshipClient({
-    sdkKey: key,
-    baseUrl: `http://127.0.0.1:${port}`,
+    sdkKey,
+    baseUrl,
     exposureFlushMs: 100,
   });
   expect(await sdk.ready()).toBe(true);
@@ -151,5 +154,40 @@ describe('Node SDK against the real server', () => {
         value: ten.size,
       },
     ]);
+  });
+
+  it('keeps a polling SDK current with deltas, and verifies each against the checksum', async () => {
+    const poller = new FlagshipClient({
+      sdkKey,
+      baseUrl,
+      streaming: false,
+      pollIntervalMs: 20,
+      sendExposures: false,
+    });
+    try {
+      expect(await poller.ready()).toBe(true);
+      expect(poller.deltas).toBe(0);
+      const sameAsStream = () =>
+        users.every(
+          (u) =>
+            poller.boolVariation('new-checkout', u, false) ===
+            sdk.boolVariation('new-checkout', u, false),
+        );
+      await rollout(30);
+      await until(() => poller.version === sdk.version && sdk.checksum === poller.checksum);
+      expect(sameAsStream()).toBe(true);
+      await admin.request('POST', `${P}/flags`, {
+        key: 'delta-only',
+        name: 'Delta',
+        type: 'boolean',
+      });
+      await until(() => poller.flagKeys().includes('delta-only'));
+      expect(poller.deltas).toBeGreaterThanOrEqual(2);
+      expect(poller.resyncs).toBe(0);
+      expect(poller.checksum).toBe(sdk.checksum);
+      expect(sameAsStream()).toBe(true);
+    } finally {
+      await poller.close();
+    }
   });
 });

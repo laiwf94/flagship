@@ -183,17 +183,17 @@ $ pnpm --filter @flagship/admin dev   # UI on :5173, proxying to a server on :80
 
 ## SDKs
 
-| Package                      | For         | How it works                                                                                                                                                         |
-| ---------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@flagship/node`             | servers     | holds the ruleset, evaluates locally, SSE with resume, ETag polling fallback, exposure and `track()` batching; `parseWebhook()` checks a webhook's signature and age |
-| `@flagship/node/openfeature` | OpenFeature | `OpenFeature.setProvider(new FlagshipProvider({ sdkKey, baseUrl }))`                                                                                                 |
-| `@flagship/edge`             | edge        | Workers, Deno and other fetch-only runtimes; local evaluation, cold starts from a pluggable cache, events sent per request through `waitUntil`; 15 KB gzipped        |
-| `@flagship/browser`          | web apps    | client key; the server evaluates the user's context and the SDK caches the values for synchronous reads; refetches when the version changes                          |
-| `@flagship/react`            | React       | `FlagshipProvider`, `useFlag`, `useFlagDetail` and `useFlags` over `@flagship/browser`; server-rendered pages hydrate from `@flagship/node` bootstrap values         |
-| `sdk/go`                     | Go servers  | standard library only; evaluates locally, matching `@flagship/core` on every generated vector; SSE with resume, ETag polling fallback, checksums, batched events     |
-| `@flagship/core`             | everything  | model, validation, evaluator; also used by the admin UI's preview                                                                                                    |
-| `@flagship/admin-client`     | tooling     | the admin API over `fetch`, one typed method per operation, generated from `GET /api/openapi.json`; errors are `AdminApiError` with the server's code                |
-| `@flagship/cli`              | terminals   | the `flagship` command: profiles, flags, segments, change requests, `eval` with a trace, `export`, flags as code; `--json` everywhere                                |
+| Package                      | For         | How it works                                                                                                                                                                              |
+| ---------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@flagship/node`             | servers     | holds the ruleset, evaluates locally, SSE with resume, ETag polling fallback with verified deltas, exposure and `track()` batching; `parseWebhook()` checks a webhook's signature and age |
+| `@flagship/node/openfeature` | OpenFeature | `OpenFeature.setProvider(new FlagshipProvider({ sdkKey, baseUrl }))`                                                                                                                      |
+| `@flagship/edge`             | edge        | Workers, Deno and other fetch-only runtimes; local evaluation, cold starts from a pluggable cache, events sent per request through `waitUntil`; 15 KB gzipped                             |
+| `@flagship/browser`          | web apps    | client key; the server evaluates the user's context and the SDK caches the values for synchronous reads; refetches when the version changes                                               |
+| `@flagship/react`            | React       | `FlagshipProvider`, `useFlag`, `useFlagDetail` and `useFlags` over `@flagship/browser`; server-rendered pages hydrate from `@flagship/node` bootstrap values                              |
+| `sdk/go`                     | Go servers  | standard library only; evaluates locally, matching `@flagship/core` on every generated vector; SSE with resume, ETag polling with deltas, checksums, batched events                       |
+| `@flagship/core`             | everything  | model, validation, evaluator; also used by the admin UI's preview                                                                                                                         |
+| `@flagship/admin-client`     | tooling     | the admin API over `fetch`, one typed method per operation, generated from `GET /api/openapi.json`; errors are `AdminApiError` with the server's code                                     |
+| `@flagship/cli`              | terminals   | the `flagship` command: profiles, flags, segments, change requests, `eval` with a trace, `export`, flags as code; `--json` everywhere                                                     |
 
 ### Edge runtimes
 
@@ -248,7 +248,7 @@ client.Track("purchase", user)
 ```
 
 - **Streaming.** The client holds `/sdk/v1/stream` open and resumes with `Last-Event-ID` after a drop, with jittered backoff (1 s up to 30 s, or the server's `Retry-After`). A stream silent for 60 s is reopened. Stream events that arrive together are applied to a private copy and published as one swap, with one `OnChange` call, up to `MaxStreamBatch` (256) at a time.
-- **Polling.** While the stream is down, or with `DisableStreaming`, the client polls `/sdk/v1/ruleset` every 30 s with `If-None-Match`.
+- **Polling.** While the stream is down, or with `DisableStreaming`, the client polls `/sdk/v1/ruleset` every 30 s with `If-None-Match` and `?since=<version>`, so a change brings only the flags and segments it touched. A delta is checked against its checksum before it is applied; one that does not check out sends the same poll back for the whole ruleset. `Deltas()` counts the polls a delta answered.
 - **Checksums.** Every snapshot and patch is checked against the server's checksum before it is used, one entry hash per patch. On a mismatch or an invalid patch the client keeps its last verified ruleset and reconnects without `Last-Event-ID` to get a full snapshot.
 - **Events.** Exposure counts, first exposures for split contexts and `Track` conversions are kept in bounded buffers (`MaxExposureKeys`, `MaxEvents`, 10,000 each). Every 10 s they are sent in requests packed to the server's limits. A failed send is kept and retried after a backoff or `Retry-After`. `Dropped()` counts what didn't fit.
 - **Example.** [`examples/go-app`](examples/go-app) follows one flag for 1,000 users and prints which are on after every change: `FLAGSHIP_SDK_KEY=fss_... go run . new-checkout`.

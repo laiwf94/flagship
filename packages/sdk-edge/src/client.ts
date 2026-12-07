@@ -1,5 +1,6 @@
 import {
   RulesetDigest,
+  applyRulesetDelta,
   evaluate,
   isKey,
   own,
@@ -203,6 +204,8 @@ export class EdgeClient {
   private readonly o: ResolvedOptions;
   /** Full refetches forced because a ruleset or patch did not match its checksum. */
   resyncs = 0;
+  /** Refreshes answered with only what changed (a delta) rather than the whole ruleset. */
+  deltas = 0;
 
   constructor(options: EdgeOptions) {
     if (typeof options.sdkKey !== 'string' || !/^fss_/.test(options.sdkKey)) {
@@ -402,21 +405,10 @@ export class EdgeClient {
     const d = deadline(this.o.requestTimeoutMs, this.lifetime.signal);
     let ok = false;
     try {
-      const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/ruleset`, {
-        headers: this.headers(this.etag === undefined ? {} : { 'if-none-match': this.etag }),
-        signal: d.signal,
-      });
-      if (res.status === 304 && this.ruleset !== undefined) {
-        ok = true;
-      } else if (res.ok) {
-        const etag = res.headers.get('etag') ?? undefined;
-        ok = this.accept(await res.json(), 'poll');
-        if (ok) this.etag = etag;
-      } else if (res.status === 401 || res.status === 403) {
-        this.fail(new AuthError(`the server refused the SDK key (${res.status})`));
-      } else {
-        this.o.logger.warn('ruleset request failed', { status: res.status });
-      }
+      let result = await this.fetchRuleset(true, d.signal);
+      if (result === 'fallback' && !d.signal.aborted)
+        result = await this.fetchRuleset(false, d.signal);
+      ok = result === true;
     } catch (err) {
       if (!this.lifetime.signal.aborted) {
         this.o.logger.warn('ruleset request failed', { error: String(err) });
@@ -430,6 +422,73 @@ export class EdgeClient {
     }
     this.setStatus(this.ruleset === undefined ? 'initializing' : ok ? 'ready' : 'stale');
     return ok;
+  }
+
+  /**
+   * One conditional fetch. With a ruleset in use it asks only for what
+   * changed since its version; 'fallback' means the delta did not apply and
+   * the whole ruleset is wanted.
+   */
+  private async fetchRuleset(
+    useDelta: boolean,
+    signal: AbortSignal,
+  ): Promise<boolean | 'fallback'> {
+    const current = this.ruleset;
+    const query = useDelta && current !== undefined ? `?since=${current.version}` : '';
+    const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/ruleset${query}`, {
+      headers: this.headers(this.etag === undefined ? {} : { 'if-none-match': this.etag }),
+      signal,
+    });
+    if (res.status === 304 && current !== undefined) return true;
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        this.fail(new AuthError(`the server refused the SDK key (${res.status})`));
+      } else {
+        this.o.logger.warn('ruleset request failed', { status: res.status });
+      }
+      return false;
+    }
+    const etag = res.headers.get('etag') ?? undefined;
+    const body: unknown = await res.json();
+    if (res.headers.get('x-flagship-ruleset') === 'delta') {
+      // A stream patch replaced the ruleset while this request was out.
+      if (current !== this.ruleset) return false;
+      if (!this.applyDelta(body, current)) return 'fallback';
+      this.etag = etag;
+      return true;
+    }
+    const ok = this.accept(body, 'poll');
+    if (ok) this.etag = etag;
+    return ok;
+  }
+
+  /** Applies a fetched delta; false (after a resync) when it does not fit the ruleset in use. */
+  private applyDelta(body: unknown, current: Ruleset | undefined): boolean {
+    const digest = this.digest;
+    if (current === undefined || digest === undefined) {
+      this.resync('a delta arrived for a request that asked for the whole ruleset');
+      return false;
+    }
+    const result = applyRulesetDelta(current, digest, body, {
+      flag: parseFlag,
+      segment: parseSegment,
+    });
+    if (!result.ok) {
+      this.resync(result.reason, result.meta);
+      return false;
+    }
+    result.commit();
+    this.ruleset = result.ruleset;
+    this.checksumFailures = 0;
+    this.deltas++;
+    if (result.flags.length > 0 || result.segments.length > 0) {
+      this.emit('change', {
+        version: result.ruleset.version,
+        flags: result.flags,
+        segments: result.segments,
+      });
+    }
+    return true;
   }
 
   private fail(err: Error): void {

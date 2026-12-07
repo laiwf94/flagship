@@ -4,6 +4,7 @@ import { readFileSync, statSync, type Stats } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import {
   RulesetDigest,
+  applyRulesetDelta,
   evaluate,
   evaluateAll,
   keySchema,
@@ -22,6 +23,9 @@ import type { Bootstrap, BootstrapFlag } from './bootstrap.js';
 import { SseParser, type SseMessage } from './sse.js';
 
 type JsonValue = Flag['variants'][number]['value'];
+
+/** Says whether a ruleset response holds the whole ruleset or a delta. */
+const RULESET_HEADER = 'x-flagship-ruleset';
 
 export interface Logger {
   warn(message: string, meta?: Record<string, unknown>): void;
@@ -218,6 +222,8 @@ export class FlagshipClient extends EventEmitter<Events> {
    * or garbled something and the client recovered by fetching it all again.
    */
   resyncs = 0;
+  /** Polls answered with only what changed (a delta) rather than the whole ruleset. */
+  deltas = 0;
 
   constructor(options: ClientOptions) {
     super();
@@ -847,35 +853,86 @@ export class FlagshipClient extends EventEmitter<Events> {
     this.pollTimer.unref();
   }
 
-  /** One ETag-conditional fetch of the ruleset. Does nothing offline. */
+  /**
+   * One ETag-conditional fetch of the ruleset. Does nothing offline. With a
+   * ruleset in use it asks only for what changed since its version; a delta
+   * that does not apply (or a server that cannot give one) costs one more
+   * request for the whole ruleset.
+   */
   async poll(): Promise<void> {
     if (this.offline) return;
     try {
-      const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/ruleset`, {
-        headers: this.headers(this.etag === undefined ? {} : { 'if-none-match': this.etag }),
-        signal: AbortSignal.any([
-          this.lifetime.signal,
-          AbortSignal.timeout(this.o.requestTimeoutMs),
-        ]),
-      });
-      if (res.ok || res.status === 304) this.learnProtection(res);
-      if (res.status === 304) {
-        this.pollOk = true;
-      } else if (res.ok) {
-        const ok = this.accept(await res.json(), 'poll');
-        if (ok) this.etag = res.headers.get('etag') ?? undefined;
-        this.pollOk = ok;
-      } else {
-        this.pollOk = false;
-        if (res.status === 401 || res.status === 403) {
-          this.emit('error', new AuthError(`the server refused the SDK key (${res.status})`));
-        }
+      let result = await this.fetchRuleset(true);
+      if (result === 'fallback' && !this.lifetime.signal.aborted) {
+        result = await this.fetchRuleset(false);
       }
+      this.pollOk = result === true;
     } catch (err) {
       this.pollOk = false;
       if (!this.lifetime.signal.aborted) this.o.logger.warn('poll failed', { error: String(err) });
     }
     this.refreshStatus();
+  }
+
+  /** True when the ruleset in use is current; 'fallback' when a delta was refused. */
+  private async fetchRuleset(useDelta: boolean): Promise<boolean | 'fallback'> {
+    const current = this.ruleset;
+    const since = useDelta && current !== undefined ? current.version : undefined;
+    const query = since === undefined ? '' : `?since=${since}`;
+    const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/ruleset${query}`, {
+      headers: this.headers(this.etag === undefined ? {} : { 'if-none-match': this.etag }),
+      signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(this.o.requestTimeoutMs)]),
+    });
+    if (res.ok || res.status === 304) this.learnProtection(res);
+    if (res.status === 304) return true;
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        this.emit('error', new AuthError(`the server refused the SDK key (${res.status})`));
+      }
+      return false;
+    }
+    const etag = res.headers.get('etag') ?? undefined;
+    const body: unknown = await res.json();
+    if (res.headers.get(RULESET_HEADER) === 'delta') {
+      // The stream replaced the ruleset while this request was out: the
+      // delta starts from a version no longer in use, and the next poll asks again.
+      if (current !== this.ruleset) return false;
+      if (!this.applyDelta(body, current)) return 'fallback';
+      this.etag = etag;
+      return true;
+    }
+    const ok = this.accept(body, 'poll');
+    if (ok) this.etag = etag;
+    return ok;
+  }
+
+  /** Applies a polled delta; false (after a resync) when it does not fit the ruleset in use. */
+  private applyDelta(body: unknown, current: Ruleset | undefined): boolean {
+    const digest = this.digest;
+    if (current === undefined || digest === undefined) {
+      this.resync('a delta arrived for a request that asked for the whole ruleset');
+      return false;
+    }
+    const result = applyRulesetDelta(current, digest, body, {
+      flag: validateFlag,
+      segment: validateSegment,
+    });
+    if (!result.ok) {
+      this.resync(result.reason, result.meta);
+      return false;
+    }
+    result.commit();
+    this.ruleset = result.ruleset;
+    this.checksumFailures = 0;
+    this.deltas++;
+    if (result.flags.length > 0 || result.segments.length > 0) {
+      this.emit('change', {
+        version: result.ruleset.version,
+        flags: result.flags,
+        segments: result.segments,
+      });
+    }
+    return true;
   }
 
   private recordExposure(flag: string, variant: string): void {

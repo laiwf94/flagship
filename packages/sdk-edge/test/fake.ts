@@ -67,7 +67,15 @@ interface Stream {
  * endpoint that records what it is sent.
  */
 export class FakeServer {
-  ruleset: Ruleset;
+  private current!: Ruleset;
+  /** Every ruleset the fake has held, by version, so it can answer `?since=`. */
+  private readonly history = new Map<number, Ruleset>();
+  /** Answer `?since=` with a delta when the version is known, as the real server does. */
+  deltas = true;
+  /** Rewrites a delta before it is sent, to simulate a broken one. */
+  mangleDelta: ((delta: Record<string, unknown>) => unknown) | undefined;
+  /** The path and query of every ruleset request. */
+  readonly rulesetUrls: string[] = [];
   /** Status the next ruleset requests answer with instead of the ruleset. */
   rulesetStatus: number[] = [];
   /** Status the next events requests answer with instead of 202. */
@@ -85,6 +93,35 @@ export class FakeServer {
 
   constructor(r: Ruleset) {
     this.ruleset = r;
+  }
+
+  get ruleset(): Ruleset {
+    return this.current;
+  }
+
+  set ruleset(next: Ruleset) {
+    this.current = next;
+    this.history.set(next.version, next);
+  }
+
+  /** What `?since=<from>` gets: the entries that differ, with the checksum of the whole. */
+  delta(from: Ruleset): Record<string, unknown> {
+    const diff = <T>(a: Record<string, T>, b: Record<string, T>) => {
+      const out: Record<string, T | null> = {};
+      for (const [k, v] of Object.entries(b)) {
+        if (JSON.stringify(a[k]) !== JSON.stringify(v)) out[k] = v;
+      }
+      for (const k of Object.keys(a)) if (!Object.hasOwn(b, k)) out[k] = null;
+      return out;
+    };
+    return {
+      environment: this.ruleset.environment,
+      from: from.version,
+      version: this.ruleset.version,
+      flags: diff(from.flags, this.ruleset.flags),
+      segments: diff(from.segments, this.ruleset.segments),
+      checksum: this.ruleset.checksum,
+    };
   }
 
   get etag(): string {
@@ -116,7 +153,12 @@ export class FakeServer {
     }
     switch (url.pathname) {
       case '/sdk/v1/ruleset':
-        return this.answerRuleset(headers, init?.signal ?? undefined);
+        this.rulesetUrls.push(`${url.pathname}${url.search}`);
+        return this.answerRuleset(
+          headers,
+          init?.signal ?? undefined,
+          url.searchParams.get('since'),
+        );
       case '/sdk/v1/events':
         return this.answerEvents(init);
       case '/sdk/v1/stream':
@@ -129,6 +171,7 @@ export class FakeServer {
   private async answerRuleset(
     headers: Headers,
     signal: AbortSignal | undefined,
+    since: string | null,
   ): Promise<Response> {
     if (this.gate !== null) {
       const gate = this.gate;
@@ -145,8 +188,24 @@ export class FakeServer {
     if (headers.get('if-none-match') === this.etag) {
       return new Response(null, { status: 304, headers: { etag: this.etag } });
     }
+    const from = since === null ? undefined : this.history.get(Number(since));
+    if (this.deltas && from !== undefined) {
+      const delta = this.delta(from);
+      const body = this.mangleDelta === undefined ? delta : this.mangleDelta(delta);
+      return new Response(JSON.stringify(body), {
+        headers: {
+          'content-type': 'application/json',
+          etag: this.etag,
+          'x-flagship-ruleset': 'delta',
+        },
+      });
+    }
     return new Response(JSON.stringify(this.ruleset), {
-      headers: { 'content-type': 'application/json', etag: this.etag },
+      headers: {
+        'content-type': 'application/json',
+        etag: this.etag,
+        ...(this.deltas ? { 'x-flagship-ruleset': 'full' } : {}),
+      },
     });
   }
 

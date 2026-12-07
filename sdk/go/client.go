@@ -195,6 +195,7 @@ type Client struct {
 	readyCh   chan struct{}
 	readyOnce sync.Once
 	resyncs   atomic.Int64
+	deltas    atomic.Int64
 
 	mu        sync.Mutex // guards status and the listeners
 	status    Status
@@ -319,6 +320,12 @@ func (c *Client) Checksum() string {
 // Resyncs counts full refetches forced by a checksum mismatch or an invalid patch.
 func (c *Client) Resyncs() int64 {
 	return c.resyncs.Load()
+}
+
+// Deltas counts polls answered with only what changed since the version in
+// use rather than the whole ruleset.
+func (c *Client) Deltas() int64 {
+	return c.deltas.Load()
 }
 
 // Dropped counts exposures and events (first exposures and conversions)
@@ -637,6 +644,24 @@ func (b *batch) patch(msg *jsObject, version int64) bool {
 		return false
 	}
 	b.own()
+	b.set(kind, key, flag, segment)
+	rs := b.rs
+	rs.Version = version
+	rs.Checksum = ""
+	if hasChecksum {
+		rs.Checksum = expected
+	}
+	c.digest.apply(id, after, sum)
+	// The ETag names the snapshot before this patch.
+	c.etag = ""
+	b.dirty = true
+	b.touch(kind, key)
+	return true
+}
+
+// set replaces one entry of the working ruleset, or removes it when flag
+// (for a flag) or segment (for a segment) is nil. The batch must own it.
+func (b *batch) set(kind, key string, flag *Flag, segment *Segment) {
 	rs := b.rs
 	if kind == "flag" {
 		_, had := rs.Flags[key]
@@ -661,17 +686,6 @@ func (b *batch) patch(msg *jsObject, version int64) bool {
 			}
 		}
 	}
-	rs.Version = version
-	rs.Checksum = ""
-	if hasChecksum {
-		rs.Checksum = expected
-	}
-	c.digest.apply(id, after, sum)
-	// The ETag names the snapshot before this patch.
-	c.etag = ""
-	b.dirty = true
-	b.touch(kind, key)
-	return true
 }
 
 func without(order []string, key string, had bool) []string {
@@ -924,11 +938,16 @@ func (c *Client) pollLoop() {
 	}
 }
 
-// poll makes one ETag-conditional fetch of the ruleset.
+// poll makes one ETag-conditional fetch of the ruleset. With a ruleset in
+// use it asks only for what changed since its version; a delta that does not
+// apply costs one more request, for the whole ruleset.
 func (c *Client) poll() error {
 	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.RequestTimeout)
 	defer cancel()
-	err := c.pollOnce(ctx)
+	err := c.pollOnce(ctx, true)
+	if err == errDeltaRefused && ctx.Err() == nil {
+		err = c.pollOnce(ctx, false)
+	}
 	c.pollOK = err == nil
 	if err != nil && err != errStreamAuth && c.ctx.Err() == nil {
 		c.cfg.Logger.Warn("poll failed", "error", err.Error())
@@ -937,8 +956,16 @@ func (c *Client) poll() error {
 	return err
 }
 
-func (c *Client) pollOnce(ctx context.Context) error {
-	req, err := c.newRequest(ctx, http.MethodGet, "/sdk/v1/ruleset", nil)
+// errDeltaRefused means a delta did not apply and the whole ruleset is wanted.
+var errDeltaRefused = errors.New("delta refused")
+
+func (c *Client) pollOnce(ctx context.Context, useDelta bool) error {
+	cur := c.snap.Load()
+	path := "/sdk/v1/ruleset"
+	if useDelta && cur != nil {
+		path += "?since=" + strconv.FormatInt(cur.rs.Version, 10)
+	}
+	req, err := c.newRequest(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return err
 	}
@@ -951,7 +978,7 @@ func (c *Client) pollOnce(ctx context.Context) error {
 	}
 	defer res.Body.Close()
 	switch {
-	case res.StatusCode == http.StatusNotModified && c.snap.Load() != nil:
+	case res.StatusCode == http.StatusNotModified && cur != nil:
 		return nil
 	case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden:
 		c.fail(&AuthError{Status: res.StatusCode})
@@ -970,8 +997,15 @@ func (c *Client) pollOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("ruleset is not JSON: %w", err)
 	}
-	b := &batch{c: c, first: c.snap.Load() == nil}
-	if !b.put(v) {
+	b := &batch{c: c, first: cur == nil}
+	if res.Header.Get(rulesetHeader) == "delta" {
+		if cur != nil {
+			b.rs = cur.rs
+		}
+		if !b.delta(v) {
+			return errDeltaRefused
+		}
+	} else if !b.put(v) {
 		return errors.New("ruleset refused")
 	}
 	b.finish()

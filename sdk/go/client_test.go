@@ -139,13 +139,17 @@ type fakeServer struct {
 	t       *testing.T
 	streams chan *streamConn
 
-	mu               sync.Mutex
-	streamStatus     int
-	streamRequests   int
-	ruleset          string
-	etag             string
-	rulesetStatus    int
-	pollHeaders      []http.Header
+	mu             sync.Mutex
+	streamStatus   int
+	streamRequests int
+	ruleset        string
+	etag           string
+	rulesetStatus  int
+	pollHeaders    []http.Header
+	pollURLs       []string
+	// deltaFor, when set, answers ?since=<version> with a delta body; ""
+	// sends the whole ruleset (with x-flagship-ruleset: full) instead.
+	deltaFor         func(since string) string
 	eventStatuses    []int
 	eventRetryAfter  string
 	events           []eventBatch
@@ -220,6 +224,7 @@ func (s *fakeServer) rulesetHandler(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pollHeaders = append(s.pollHeaders, r.Header.Clone())
+	s.pollURLs = append(s.pollURLs, r.URL.RequestURI())
 	if s.rulesetStatus != 0 {
 		w.WriteHeader(s.rulesetStatus)
 		return
@@ -228,6 +233,16 @@ func (s *fakeServer) rulesetHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("If-None-Match") == s.etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
+	}
+	if s.deltaFor != nil {
+		if since := r.URL.Query().Get("since"); since != "" {
+			if body := s.deltaFor(since); body != "" {
+				w.Header().Set("X-Flagship-Ruleset", "delta")
+				_, _ = w.Write([]byte(body))
+				return
+			}
+		}
+		w.Header().Set("X-Flagship-Ruleset", "full")
 	}
 	_, _ = w.Write([]byte(s.ruleset))
 }
