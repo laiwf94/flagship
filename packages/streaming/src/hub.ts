@@ -316,11 +316,16 @@ export class Hub {
       for (const change of [...later, ...backlog].sort((a, b) => a.version - b.version)) {
         this.deliver(s, change);
       }
-      const known = this.broadcastVersion.get(identity.environmentId);
-      if (this.subscribers.get(identity.environmentId)?.has(s) === true) {
-        if (known === undefined || known < s.sent) {
-          this.broadcastVersion.set(identity.environmentId, s.sent);
-        }
+      // Only the first stream of an environment sets where catch-up starts.
+      // Moving it forward for a later one would skip the streams already
+      // open past a change this one read for itself before its broadcast;
+      // catch-up from the old point reaches this stream too, and it skips
+      // what it already has.
+      if (
+        this.subscribers.get(identity.environmentId)?.has(s) === true &&
+        !this.broadcastVersion.has(identity.environmentId)
+      ) {
+        this.broadcastVersion.set(identity.environmentId, s.sent);
       }
     } catch (err) {
       this.remove(s);

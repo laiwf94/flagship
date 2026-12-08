@@ -181,6 +181,29 @@ describe('Hub', () => {
     expect(sinks[0]!.events('put')).toHaveLength(2);
   });
 
+  it('holds changes that arrive while a snapshot is being read, and never skips the streams already open (#98)', async () => {
+    const source = new MemorySource();
+    const { hub } = hubWith(source);
+    const early = new MemorySink();
+    await hub.subscribe(server('a'), early, undefined);
+    let open!: () => void;
+    source.gate = new Promise((r) => (open = r));
+    const sink = new MemorySink();
+    const joining = hub.subscribe(server('b'), sink, undefined);
+    // The snapshot below is read at version 4, and 5 arrives while it is.
+    source.push();
+    hub.notify('e');
+    await hub.settled();
+    source.push();
+    open();
+    source.gate = undefined;
+    await joining;
+    hub.notify('e');
+    await hub.settled();
+    expect(sink.ids()).toEqual([5]);
+    expect(early.ids()).toEqual([3, 4, 5]);
+  });
+
   it('enforces the total and per-key limits, but not per client key', async () => {
     const { hub } = hubWith(new MemorySource(), { maxStreams: 3, maxStreamsPerKey: 1 });
     await hub.subscribe(server('k'), new MemorySink(), undefined);
