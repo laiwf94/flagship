@@ -628,6 +628,7 @@ modes, limits and what would change to scale further. The code is laid out like 
 packages/core          ruleset model, validation, evaluator, bucketing, semver, regex engine, diff
 packages/conformance   JSON cases every evaluator must pass, and the runner
 packages/stats         distributions, Welch's t-test, delta-method lift and the sample ratio check
+packages/streaming     SSE fan-out hub shared by the server and the relay, and its HTTP helpers
 packages/sdk-node      Node SDK and OpenFeature provider
 packages/sdk-browser   browser SDK
 packages/sdk-edge      edge SDK: fetch, Web Streams and Web Crypto only
@@ -636,6 +637,7 @@ sdk/go                 Go server SDK: evaluator ported from packages/core, strea
 packages/admin-client  typed admin API client, generated from the OpenAPI document
 packages/cli           the flagship command line
 apps/server            Fastify server: admin API, SDK endpoints, streaming hub, scheduler, exposures
+apps/relay             relay: holds SDK streams, subscribes to the server once per environment
 apps/admin             React admin UI
 e2e                    Playwright and axe tests
 bench                  evaluation, fan-out, fault and audit search benchmarks

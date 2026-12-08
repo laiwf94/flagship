@@ -102,6 +102,21 @@ importers:
         specifier: 8.3.4
         version: 8.3.4(@types/node@22.20.4)(yaml@2.9.1)
 
+  apps/relay:
+    dependencies:
+      '@flagship/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@flagship/node':
+        specifier: workspace:*
+        version: link:../../packages/sdk-node
+      '@flagship/streaming':
+        specifier: workspace:*
+        version: link:../../packages/streaming
+      zod:
+        specifier: 4.6.6
+        version: 4.6.6
+
   apps/server:
     dependencies:
       '@fastify/cookie':
@@ -116,6 +131,9 @@ importers:
       '@flagship/stats':
         specifier: workspace:*
         version: link:../../packages/stats
+      '@flagship/streaming':
+        specifier: workspace:*
+        version: link:../../packages/streaming
       fastify:
         specifier: 5.12.7
         version: 5.12.7
@@ -309,6 +327,12 @@ importers:
         version: 19.3.0(react@19.3.0)
 
   packages/stats: {}
+
+  packages/streaming:
+    dependencies:
+      '@flagship/core':
+        specifier: workspace:*
+        version: link:../core
 
 packages:
 

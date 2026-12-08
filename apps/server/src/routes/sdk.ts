@@ -10,6 +10,16 @@ import {
   type AnsweredFlag,
   type Flag,
 } from '@flagship/core';
+import {
+  ENCODING_SUFFIX,
+  PROTECTED_HEADER,
+  RULESET_HEADER,
+  STREAM_PREAMBLE,
+  etagMatches,
+  parseLastEventId,
+  pickEncoding,
+  streamHeaders,
+} from '@flagship/streaming';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { authenticateSdk } from '../auth/sdk.js';
@@ -21,7 +31,6 @@ import { nativeSha256 } from '../services/rulesets.js';
 import type { ExperimentEventQueue } from '../services/experimentEvents.js';
 import type { ExposureQueue } from '../services/exposures.js';
 import type { Hub } from '../streaming/hub.js';
-import { pickEncoding, type Encoding } from '../storage/bodies.js';
 import type { Snapshot, SnapshotBuilder } from '../storage/builder.js';
 
 export interface SdkDeps {
@@ -31,8 +40,6 @@ export interface SdkDeps {
   experiments: ExperimentEventQueue;
   metrics: Metrics;
 }
-
-const LAST_EVENT_ID = /^\d{1,15}$/;
 
 const evaluateBody = z.strictObject({ context: contextSchema });
 
@@ -60,26 +67,7 @@ const evaluateQuery = z
     message: 'since and base go together',
   });
 
-/** What a ruleset response's body holds. */
-export const RULESET_HEADER = 'x-flagship-ruleset';
-
-const ENCODING_SUFFIX: Record<Encoding, string> = { br: '.br', gzip: '.gz', identity: '' };
-
-/**
- * Whether an If-None-Match header names this version in any encoding. Each
- * encoding has its own strong tag, as RFC 9110 asks, but they all name the
- * same ruleset, so any of them is current.
- */
-export function etagMatches(header: string | undefined, tag: string): boolean {
-  if (header === undefined) return false;
-  for (const raw of header.split(',')) {
-    const t = raw.trim();
-    if (t === '*') return true;
-    const m = /^(?:W\/)?"([^"]*)"$/.exec(t);
-    if (m?.[1]?.replace(/\.(?:br|gz)$/, '') === tag) return true;
-  }
-  return false;
-}
+export { PROTECTED_HEADER, RULESET_HEADER, etagMatches };
 
 /** Items in one events request, counted across all three lists. */
 const MAX_EVENTS = 1000;
@@ -133,20 +121,6 @@ const eventsBody = z
     { message: `between 1 and ${MAX_EVENTS} items in all` },
   );
 
-function lastEventId(request: FastifyRequest): number | undefined {
-  const raw = request.headers['last-event-id'];
-  return typeof raw === 'string' && LAST_EVENT_ID.test(raw) ? Number(raw) : undefined;
-}
-
-/**
- * Tells an SDK whether its environment needs approvals for changes. SDKs
- * apply local overrides only when this says false, so a production key never
- * serves a value someone set on their machine. It is sent on every answer, so
- * an SDK notices on its next poll or reconnect when an environment becomes
- * protected.
- */
-export const PROTECTED_HEADER = 'x-flagship-environment-protected';
-
 /**
  * SDK routes are called from other origins (browser apps using a client
  * key), never with cookies, so CORS is open and credentials are off.
@@ -196,17 +170,8 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
     }
     reply.hijack();
     const res = reply.raw;
-    res.writeHead(200, {
-      'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache, no-transform',
-      connection: 'keep-alive',
-      'x-accel-buffering': 'no',
-      'x-request-id': request.id,
-      'access-control-allow-origin': '*',
-      [PROTECTED_HEADER]: String(id.environmentProtected),
-    });
-    // Ask EventSource to wait a little before reconnecting after a drop.
-    res.write('retry: 2000\n\n');
+    res.writeHead(200, streamHeaders(request.id, id.environmentProtected));
+    res.write(STREAM_PREAMBLE);
     const state: { gone: boolean; unsubscribe?: () => void } = { gone: false };
     request.raw.on('close', () => {
       state.gone = true;
@@ -216,7 +181,7 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
       state.unsubscribe = await deps.hub.subscribe(
         { kind: id.kind, keyId: id.keyId, environmentId: id.environmentId },
         res,
-        lastEventId(request),
+        parseLastEventId(request.headers['last-event-id']),
       );
       // The client may have left while we were writing the snapshot.
       if (state.gone) state.unsubscribe();

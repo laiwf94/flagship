@@ -5,6 +5,7 @@ WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 COPY packages/core/package.json packages/core/
 COPY packages/stats/package.json packages/stats/
+COPY packages/streaming/package.json packages/streaming/
 COPY packages/conformance/package.json packages/conformance/
 COPY packages/sdk-node/package.json packages/sdk-node/
 COPY packages/sdk-browser/package.json packages/sdk-browser/
@@ -14,9 +15,10 @@ COPY packages/admin-client/package.json packages/admin-client/
 COPY packages/cli/package.json packages/cli/
 COPY apps/server/package.json apps/server/
 COPY apps/admin/package.json apps/admin/
+COPY apps/relay/package.json apps/relay/
 RUN pnpm install --frozen-lockfile
 COPY . .
-RUN pnpm --filter @flagship/core --filter @flagship/stats --filter @flagship/server --filter @flagship/admin build \
+RUN pnpm --filter @flagship/core --filter @flagship/stats --filter @flagship/streaming --filter @flagship/server --filter @flagship/admin build \
  && pnpm --filter @flagship/server deploy --prod --legacy /out \
  && cp -r apps/admin/dist /out/admin
 

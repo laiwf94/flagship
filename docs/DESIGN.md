@@ -638,6 +638,65 @@ changed flag and one prerequisite that depends on it:
 Most of the server's time is the evaluation and the canonical JSON of the new answer, which
 both kinds need. The delta adds the per-flag text, two evaluations and one more hash.
 
+## The relay
+
+`apps/relay` is an SDK-facing server that sits near the apps and answers like a flagship server
+for `/sdk/v1/stream`, `/sdk/v1/client-stream`, `/sdk/v1/ruleset`, `/sdk/v1/evaluate`,
+`/sdk/v1/events` and `/sdk/v1/environment`, while it holds one upstream stream per environment.
+SDKs point `baseUrl` at it and change nothing else.
+
+**One hub, two sources.** The fan-out (subscribers per environment, catch-up serialised per
+environment in version order, joining without a gap, resume from `Last-Event-ID`, per-key and
+total limits, slow-client drops, revocation, heartbeats) lives in `packages/streaming` as `Hub`,
+and reads from a `ChangeSource`: `snapshot(environment)` and `changesSince(environment, version)`,
+which answers `undefined` when the changes are not all on record. The server's `Hub`
+(`apps/server/src/streaming/hub.ts`) is that hub fed from Postgres: the snapshot builder and
+`ruleset_changes`, woken by LISTEN. The relay's source is its upstream feed. Both write the same
+bytes in the same order, so an SDK cannot tell them apart. The package also holds the shared HTTP
+pieces: encoding negotiation, ETag matching, gzip and brotli bodies and the stream headers.
+
+**Upstream feeds.** `EnvironmentFeed` opens `GET /sdk/v1/stream` with a server key the first time
+an environment is needed, and checks everything the way an SDK does before passing it on: a `put`
+must be a valid ruleset whose checksum matches, a `patch` must be the next version, a valid entry,
+and give the checksum it carries. Anything else drops the connection and reconnects without
+`Last-Event-ID`, so the server starts again with a `put`; the relay keeps serving the ruleset it
+had until a verified one replaces it. A `put` is passed on byte for byte; after patches the relay
+serialises the ruleset once per version, in the server's field order. The last
+`FLAGSHIP_RELAY_HISTORY` (1,000) changes are kept, so SDK streams resume with patches and
+`?since=` polls get deltas identical to the server's; anything older gets the whole ruleset. A
+dropped or silent (60 s) upstream reconnects with `Last-Event-ID` and backs off from 1 s to 30 s.
+
+**Keys.** The relay has no database, so it asks the server about each key with
+`GET /sdk/v1/environment` and remembers the answer (`KeyCache`): single-flight per key, accepted
+keys for `FLAGSHIP_RELAY_KEY_TTL_SECONDS` (30), refused ones for
+`FLAGSHIP_RELAY_NEGATIVE_KEY_TTL_SECONDS` (5), and at most `FLAGSHIP_RELAY_MAX_KEYS` (100,000),
+least recently used first, never one with open streams. Strings that are not shaped like a key are
+refused without asking. An accepted key whose TTL ran out is still served while one check runs in
+the background, and keeps being served while the server can't be reached; a key never seen before
+gets `503` with `Retry-After` then. Every TTL a sweep checks each key with open streams, plus the
+keys feeds subscribe with, so a revoked key's streams close within one TTL rather than at once as
+on the server. A feed whose key is refused moves to another server key seen for the environment,
+and with none left the environment's streams are closed so their SDKs reconnect.
+
+**Which environments.** Every server key the relay accepts is one it can subscribe with. Client
+keys are served for an environment once the relay holds a server key for it, either because a
+server SDK connected through it or because the key is in `FLAGSHIP_RELAY_SERVER_KEYS`; until then
+they get `503`. Configured environments are subscribed at start and kept; `/readyz` answers `200`
+once each has its ruleset. Others are dropped after `FLAGSHIP_RELAY_IDLE_ENVIRONMENT_SECONDS`
+(300) with no streams or requests.
+
+**Answers.** Rulesets carry their own strong ETags (`"<hash of the environment>-<version>"`, with
+the same `.br` and `.gz` suffixes) and compressed bodies built once per version. `/evaluate` is
+evaluated on the relay and always answered in full, which the browser SDK takes in place of a
+delta. `/events` is passed through to the server with its key, and its answer passed back.
+`/metrics` reports streams by kind, environments followed, upstream streams connected and key
+checks by outcome.
+
+`relay.test.ts` runs the relay in front of a real server: 501 SDK streams cost the server one
+stream and one key check, every SDK stream gets the server's patch byte for byte, polls and deltas
+equal the server's, and with a proxy between them cut the relay keeps answering known keys, then
+resumes from its last version and delivers exactly the missed patches.
+
 ## Edge runtimes
 
 Workers-style runtimes start an isolate per burst of traffic, freeze it between requests and
@@ -2248,8 +2307,8 @@ same database, which is what the demo uses to show both sharing one sign-in budg
 identical checksums.
 
 One LISTEN connection per instance is fine for hundreds of instances. For millions of streams,
-put a relay tier in front that holds the client streams and subscribes once per environment,
-which is how hosted flag services fan out to edge locations.
+put a tier of relays (`apps/relay`, see [The relay](#the-relay)) in front: each holds SDK streams
+and subscribes once per environment, which is how hosted flag services fan out to edge locations.
 
 For large rulesets, patches are already per flag, and the snapshot is the expensive part.
 Snapshots can be served from object storage, keyed by version, and carried by a CDN. Exposure

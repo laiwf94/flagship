@@ -1,0 +1,303 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  formatEvent,
+  Hub,
+  StreamLimitError,
+  type Change,
+  type ChangeSource,
+  type DropReason,
+  type HubOptions,
+  type Sink,
+  type StreamEvent,
+} from './hub.js';
+
+class MemorySink implements Sink {
+  chunks: string[] = [];
+  ended = false;
+  writableLength = 0;
+  write(chunk: string): boolean {
+    this.chunks.push(chunk);
+    return true;
+  }
+  end(): void {
+    this.ended = true;
+  }
+  events(name: string): string[] {
+    return this.chunks.filter((c) => c.includes(`event: ${name}\n`));
+  }
+  ids(): number[] {
+    return this.chunks.flatMap((c) => {
+      const m = /^id: (\d+)\n/.exec(c);
+      return m?.[1] === undefined ? [] : [Number(m[1])];
+    });
+  }
+}
+
+/** An environment's history kept in memory, with everything before `pruned` forgotten. */
+class MemorySource implements ChangeSource {
+  version = 3;
+  pruned = 0;
+  log: Change[] = [1, 2, 3].map((v) => change(v));
+  snapshots = 0;
+  gate: Promise<void> | undefined;
+
+  async snapshot(environmentId: string) {
+    this.snapshots++;
+    if (this.gate !== undefined) await this.gate;
+    return {
+      version: this.version,
+      json: JSON.stringify({ environment: environmentId, version: this.version }),
+    };
+  }
+  async changesSince(_environmentId: string, version: number) {
+    if (version < this.pruned) return undefined;
+    return this.log.filter((c) => c.version > version);
+  }
+  push(): Change {
+    this.version++;
+    const c = change(this.version);
+    this.log.push(c);
+    return c;
+  }
+}
+
+function change(version: number): Change {
+  return {
+    version,
+    kind: 'flag',
+    key: `f${version}`,
+    value: null,
+    checksum: version % 2 === 0 ? null : 'a'.repeat(64),
+  };
+}
+
+const hubs: Hub[] = [];
+afterEach(async () => {
+  for (const hub of hubs.splice(0)) await hub.close();
+});
+
+function hubWith(source: ChangeSource, extra: Partial<HubOptions> = {}) {
+  const events: StreamEvent[] = [];
+  const drops: DropReason[] = [];
+  const environments: [string, boolean][] = [];
+  const errors: unknown[] = [];
+  const hub = new Hub({
+    source,
+    logger: { error: (obj) => errors.push(obj) },
+    heartbeatMs: 60_000,
+    maxStreams: 100,
+    maxStreamsPerKey: 10,
+    onEvent: (e) => events.push(e),
+    onDrop: (r) => drops.push(r),
+    onEnvironment: (id, active) => environments.push([id, active]),
+    ...extra,
+  });
+  hubs.push(hub);
+  return { hub, events, drops, environments, errors };
+}
+
+const server = (keyId = 'k', environmentId = 'e') => ({
+  kind: 'server' as const,
+  keyId,
+  environmentId,
+});
+const client = (keyId = 'c', environmentId = 'e') => ({
+  kind: 'client' as const,
+  keyId,
+  environmentId,
+});
+
+describe('Hub', () => {
+  it('sends a put, then a patch for each change in order, once each', async () => {
+    const source = new MemorySource();
+    const { hub, events } = hubWith(source);
+    const sink = new MemorySink();
+    await hub.subscribe(server(), sink, undefined);
+    expect(sink.chunks[0]).toBe('id: 3\nevent: put\ndata: {"environment":"e","version":3}\n\n');
+    source.push();
+    source.push();
+    hub.notify('e');
+    hub.notify('e');
+    await hub.settled();
+    expect(sink.ids()).toEqual([3, 4, 5]);
+    expect(sink.events('patch')[0]).toBe(
+      'id: 4\nevent: patch\ndata: {"kind":"flag","key":"f4","value":null}\n\n',
+    );
+    expect(sink.events('patch')[1]).toContain(`"checksum":"${'a'.repeat(64)}"`);
+    expect(events).toEqual(['put', 'patch', 'patch']);
+  });
+
+  it('tells client streams only the version', async () => {
+    const source = new MemorySource();
+    const { hub } = hubWith(source);
+    const sink = new MemorySink();
+    await hub.subscribe(client(), sink, undefined);
+    source.push();
+    hub.notify('e');
+    await hub.settled();
+    expect(sink.chunks).toEqual([
+      formatEvent('version', 3, { version: 3 }),
+      formatEvent('version', 4, { version: 4 }),
+    ]);
+  });
+
+  it('resumes from Last-Event-ID with exactly the missed changes', async () => {
+    const source = new MemorySource();
+    const { hub } = hubWith(source);
+    const sink = new MemorySink();
+    await hub.subscribe(server(), sink, 1);
+    expect(sink.ids()).toEqual([2, 3]);
+    expect(sink.events('put')).toHaveLength(0);
+    // A client already up to date hears its version again, so it knows it is.
+    const current = new MemorySink();
+    await hub.subscribe(client(), current, 3);
+    expect(current.chunks).toEqual([formatEvent('version', 3, { version: 3 })]);
+  });
+
+  it('sends a put when the history was pruned or the id is from the future', async () => {
+    const source = new MemorySource();
+    source.pruned = 2;
+    const { hub } = hubWith(source);
+    const old = new MemorySink();
+    await hub.subscribe(server(), old, 1);
+    expect(old.events('put')).toHaveLength(1);
+    const future = new MemorySink();
+    await hub.subscribe(server(), future, 99);
+    expect(future.ids()).toEqual([3]);
+    expect(future.events('put')).toHaveLength(1);
+  });
+
+  it('resends a put to everyone when the source lost the history it was sending from', async () => {
+    const source = new MemorySource();
+    const { hub } = hubWith(source);
+    const sinks = [new MemorySink(), new MemorySink()];
+    for (const s of sinks) await hub.subscribe(server(), s, undefined);
+    source.push();
+    source.push();
+    source.pruned = 5;
+    hub.notifyAll();
+    await hub.settled();
+    for (const s of sinks) expect(s.ids()).toEqual([3, 5]);
+    expect(sinks[0]!.events('put')).toHaveLength(2);
+  });
+
+  it('enforces the total and per-key limits, but not per client key', async () => {
+    const { hub } = hubWith(new MemorySource(), { maxStreams: 3, maxStreamsPerKey: 1 });
+    await hub.subscribe(server('k'), new MemorySink(), undefined);
+    expect(hub.canAccept(server('k'))).toBe('this key has reached its stream limit');
+    await expect(hub.subscribe(server('k'), new MemorySink(), undefined)).rejects.toBeInstanceOf(
+      StreamLimitError,
+    );
+    await hub.subscribe(client('c'), new MemorySink(), undefined);
+    await hub.subscribe(client('c'), new MemorySink(), undefined);
+    expect(hub.canAccept(client('d'))).toBe('this server has reached its stream limit');
+    expect(hub.counts()).toEqual({ server: 1, client: 2 });
+    expect(hub.streamsFor('c')).toBe(2);
+    expect(hub.keys().sort()).toEqual(['c', 'k']);
+  });
+
+  it('drops a stream that stops reading', async () => {
+    const source = new MemorySource();
+    const { hub, drops } = hubWith(source, { maxBufferedBytes: 10 });
+    const sink = new MemorySink();
+    await hub.subscribe(server(), sink, undefined);
+    sink.writableLength = 11;
+    source.push();
+    hub.notify('e');
+    await hub.settled();
+    expect(sink.ended).toBe(true);
+    expect(drops).toEqual(['slow']);
+    expect(hub.connections).toBe(0);
+  });
+
+  it('closes the streams of a revoked key and of an environment it can no longer serve', async () => {
+    const { hub, drops } = hubWith(new MemorySource());
+    const a = new MemorySink();
+    const b = new MemorySink();
+    const c = new MemorySink();
+    await hub.subscribe(server('a'), a, undefined);
+    await hub.subscribe(server('b'), b, undefined);
+    await hub.subscribe(server('c', 'other'), c, undefined);
+    hub.revoke('nobody');
+    hub.revoke('a');
+    expect([a.ended, b.ended, c.ended]).toEqual([true, false, false]);
+    hub.drop('e');
+    hub.drop('missing');
+    expect(b.ended).toBe(true);
+    expect(drops).toEqual(['revoked', 'gone']);
+    expect(hub.environments()).toEqual(['other']);
+  });
+
+  it('reports when an environment gains its first stream and loses its last', async () => {
+    const { hub, environments } = hubWith(new MemorySource());
+    const stop1 = await hub.subscribe(server('a'), new MemorySink(), undefined);
+    const stop2 = await hub.subscribe(client('b'), new MemorySink(), undefined);
+    stop1();
+    stop1();
+    expect(environments).toEqual([['e', true]]);
+    stop2();
+    expect(environments).toEqual([
+      ['e', true],
+      ['e', false],
+    ]);
+  });
+
+  it('removes a stream whose snapshot could not be read and passes the error on', async () => {
+    const source = new MemorySource();
+    source.snapshot = () => Promise.reject(new Error('upstream is down'));
+    const { hub, environments } = hubWith(source);
+    await expect(hub.subscribe(server(), new MemorySink(), undefined)).rejects.toThrow(
+      'upstream is down',
+    );
+    expect(hub.connections).toBe(0);
+    expect(environments).toEqual([
+      ['e', true],
+      ['e', false],
+    ]);
+  });
+
+  it('logs a failed catch-up and keeps serving', async () => {
+    const source = new MemorySource();
+    const { hub, errors } = hubWith(source);
+    const sink = new MemorySink();
+    await hub.subscribe(server(), sink, undefined);
+    const real = source.changesSince.bind(source);
+    source.changesSince = () => Promise.reject(new Error('read failed'));
+    source.push();
+    hub.notify('e');
+    await hub.settled();
+    expect(errors).toHaveLength(1);
+    source.changesSince = real;
+    hub.notify('e');
+    await hub.settled();
+    expect(sink.ids()).toEqual([3, 4]);
+  });
+
+  it('sends heartbeats and ends every stream on close', async () => {
+    vi.useFakeTimers();
+    try {
+      const { hub } = hubWith(new MemorySource(), { heartbeatMs: 1000 });
+      hub.startHeartbeat();
+      hub.startHeartbeat();
+      const sink = new MemorySink();
+      await hub.subscribe(client(), sink, undefined);
+      vi.advanceTimersByTime(2500);
+      expect(sink.chunks.filter((c) => c === ': ping\n\n')).toHaveLength(2);
+      await hub.close();
+      expect(sink.ended).toBe(true);
+      expect(hub.isClosed).toBe(true);
+      expect(hub.canAccept(client())).toBe('server is shutting down');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('notifies nobody for an environment without streams', async () => {
+    const source = new MemorySource();
+    const spy = vi.spyOn(source, 'changesSince');
+    const { hub } = hubWith(source);
+    hub.notify('e');
+    await hub.settled();
+    expect(spy).not.toHaveBeenCalled();
+  });
+});

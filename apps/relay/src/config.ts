@@ -1,0 +1,85 @@
+import { z } from 'zod';
+
+const int = (min: number, max: number, fallback: number) =>
+  z.coerce.number().int().min(min).max(max).default(fallback);
+
+const schema = z.object({
+  FLAGSHIP_UPSTREAM_URL: z.url({ protocol: /^https?$/ }),
+  FLAGSHIP_HOST: z.string().min(1).default('0.0.0.0'),
+  FLAGSHIP_PORT: int(0, 65_535, 8090),
+  FLAGSHIP_LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error', 'silent']).default('info'),
+  FLAGSHIP_RELAY_SERVER_KEYS: z
+    .string()
+    .default('')
+    .transform((s) =>
+      s
+        .split(',')
+        .map((k) => k.trim())
+        .filter((k) => k !== ''),
+    )
+    .pipe(z.array(z.string().regex(/^fss_[A-Za-z0-9_-]{43}$/, 'must be server keys (fss_...)'))),
+  FLAGSHIP_RELAY_KEY_TTL_SECONDS: int(1, 3600, 30),
+  FLAGSHIP_RELAY_NEGATIVE_KEY_TTL_SECONDS: int(1, 3600, 5),
+  FLAGSHIP_RELAY_MAX_KEYS: int(1, 10_000_000, 100_000),
+  FLAGSHIP_RELAY_HISTORY: int(1, 1_000_000, 1000),
+  FLAGSHIP_RELAY_IDLE_ENVIRONMENT_SECONDS: int(1, 86_400, 300),
+  FLAGSHIP_RELAY_UPSTREAM_TIMEOUT_SECONDS: int(1, 300, 10),
+  FLAGSHIP_MAX_STREAMS: int(1, 10_000_000, 100_000),
+  FLAGSHIP_MAX_STREAMS_PER_KEY: int(1, 10_000_000, 10_000),
+  FLAGSHIP_HEARTBEAT_SECONDS: int(1, 300, 15),
+});
+
+export interface RelayConfig {
+  /** The flagship server (or another relay) to subscribe to. */
+  upstream: string;
+  host: string;
+  port: number;
+  logLevel: 'debug' | 'info' | 'warn' | 'error' | 'silent';
+  /** Server keys whose environments are subscribed at start and kept warm. */
+  serverKeys: string[];
+  keyTtlMs: number;
+  negativeKeyTtlMs: number;
+  maxKeys: number;
+  /** Changes kept per environment for resuming streams and answering ?since=. */
+  historyLimit: number;
+  /** An environment nothing has used for this long is unsubscribed. */
+  idleEnvironmentMs: number;
+  /** Timeout for one upstream request, and for the first ruleset of an environment. */
+  upstreamTimeoutMs: number;
+  /** Reconnect an upstream stream that is silent this long. */
+  upstreamIdleMs: number;
+  reconnectMs: { initial: number; max: number };
+  maxStreams: number;
+  maxStreamsPerKey: number;
+  heartbeatMs: number;
+}
+
+export class ConfigError extends Error {}
+
+export function loadConfig(env: Record<string, string | undefined>): RelayConfig {
+  const parsed = schema.safeParse(env);
+  if (!parsed.success) {
+    const lines = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`);
+    throw new ConfigError(`invalid relay configuration:\n  ${lines.join('\n  ')}`);
+  }
+  const c = parsed.data;
+  return {
+    upstream: c.FLAGSHIP_UPSTREAM_URL.replace(/\/+$/, ''),
+    host: c.FLAGSHIP_HOST,
+    port: c.FLAGSHIP_PORT,
+    logLevel: c.FLAGSHIP_LOG_LEVEL,
+    serverKeys: c.FLAGSHIP_RELAY_SERVER_KEYS,
+    keyTtlMs: c.FLAGSHIP_RELAY_KEY_TTL_SECONDS * 1000,
+    negativeKeyTtlMs: c.FLAGSHIP_RELAY_NEGATIVE_KEY_TTL_SECONDS * 1000,
+    maxKeys: c.FLAGSHIP_RELAY_MAX_KEYS,
+    historyLimit: c.FLAGSHIP_RELAY_HISTORY,
+    idleEnvironmentMs: c.FLAGSHIP_RELAY_IDLE_ENVIRONMENT_SECONDS * 1000,
+    upstreamTimeoutMs: c.FLAGSHIP_RELAY_UPSTREAM_TIMEOUT_SECONDS * 1000,
+    // The server pings every 15 s by default; four missed pings mean the connection is gone.
+    upstreamIdleMs: 60_000,
+    reconnectMs: { initial: 1000, max: 30_000 },
+    maxStreams: c.FLAGSHIP_MAX_STREAMS,
+    maxStreamsPerKey: c.FLAGSHIP_MAX_STREAMS_PER_KEY,
+    heartbeatMs: c.FLAGSHIP_HEARTBEAT_SECONDS * 1000,
+  };
+}

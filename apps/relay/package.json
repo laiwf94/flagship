@@ -1,0 +1,19 @@
+{
+  "name": "@flagship/relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "flagship relay: holds SDK streams near the apps, subscribes to the server once per environment and caches key checks.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@flagship/core": "workspace:*",
+    "@flagship/node": "workspace:*",
+    "@flagship/streaming": "workspace:*",
+    "zod": "4.6.6"
+  }
+}

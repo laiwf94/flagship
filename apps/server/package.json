@@ -26,6 +26,7 @@
     "@fastify/static": "10.1.6",
     "@flagship/core": "workspace:*",
     "@flagship/stats": "workspace:*",
+    "@flagship/streaming": "workspace:*",
     "fastify": "5.12.7",
     "kysely": "0.29.6",
     "pg": "8.23.1",

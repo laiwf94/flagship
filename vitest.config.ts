@@ -13,6 +13,7 @@ export default defineConfig({
         '**/test/**',
         '**/*.d.ts',
         'apps/server/src/main.ts',
+        'apps/relay/src/main.ts',
       ],
       reporter: ['text-summary', 'text'],
       thresholds: { lines: 90 },
