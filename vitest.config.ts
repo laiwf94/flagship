@@ -14,6 +14,7 @@ export default defineConfig({
         '**/*.d.ts',
         'apps/server/src/main.ts',
         'apps/relay/src/main.ts',
+        'apps/relay/src/bundle-main.ts',
       ],
       reporter: ['text-summary', 'text'],
       thresholds: { lines: 90 },

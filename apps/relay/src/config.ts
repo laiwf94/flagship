@@ -3,31 +3,49 @@ import { z } from 'zod';
 const int = (min: number, max: number, fallback: number) =>
   z.coerce.number().int().min(min).max(max).default(fallback);
 
-const schema = z.object({
-  FLAGSHIP_UPSTREAM_URL: z.url({ protocol: /^https?$/ }),
-  FLAGSHIP_HOST: z.string().min(1).default('0.0.0.0'),
-  FLAGSHIP_PORT: int(0, 65_535, 8090),
-  FLAGSHIP_LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error', 'silent']).default('info'),
-  FLAGSHIP_RELAY_SERVER_KEYS: z
-    .string()
-    .default('')
-    .transform((s) =>
-      s
-        .split(',')
-        .map((k) => k.trim())
-        .filter((k) => k !== ''),
-    )
-    .pipe(z.array(z.string().regex(/^fss_[A-Za-z0-9_-]{43}$/, 'must be server keys (fss_...)'))),
-  FLAGSHIP_RELAY_KEY_TTL_SECONDS: int(1, 3600, 30),
-  FLAGSHIP_RELAY_NEGATIVE_KEY_TTL_SECONDS: int(1, 3600, 5),
-  FLAGSHIP_RELAY_MAX_KEYS: int(1, 10_000_000, 100_000),
-  FLAGSHIP_RELAY_HISTORY: int(1, 1_000_000, 1000),
-  FLAGSHIP_RELAY_IDLE_ENVIRONMENT_SECONDS: int(1, 86_400, 300),
-  FLAGSHIP_RELAY_UPSTREAM_TIMEOUT_SECONDS: int(1, 300, 10),
-  FLAGSHIP_MAX_STREAMS: int(1, 10_000_000, 100_000),
-  FLAGSHIP_MAX_STREAMS_PER_KEY: int(1, 10_000_000, 10_000),
-  FLAGSHIP_HEARTBEAT_SECONDS: int(1, 300, 15),
-});
+const schema = z
+  .object({
+    FLAGSHIP_UPSTREAM_URL: z.url({ protocol: /^https?$/ }),
+    FLAGSHIP_HOST: z.string().min(1).default('0.0.0.0'),
+    FLAGSHIP_PORT: int(0, 65_535, 8090),
+    FLAGSHIP_LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error', 'silent']).default('info'),
+    FLAGSHIP_RELAY_SERVER_KEYS: z
+      .string()
+      .default('')
+      .transform((s) =>
+        s
+          .split(',')
+          .map((k) => k.trim())
+          .filter((k) => k !== ''),
+      )
+      .pipe(z.array(z.string().regex(/^fss_[A-Za-z0-9_-]{43}$/, 'must be server keys (fss_...)'))),
+    FLAGSHIP_RELAY_KEY_TTL_SECONDS: int(1, 3600, 30),
+    FLAGSHIP_RELAY_NEGATIVE_KEY_TTL_SECONDS: int(1, 3600, 5),
+    FLAGSHIP_RELAY_MAX_KEYS: int(1, 10_000_000, 100_000),
+    FLAGSHIP_RELAY_HISTORY: int(1, 1_000_000, 1000),
+    FLAGSHIP_RELAY_IDLE_ENVIRONMENT_SECONDS: int(1, 86_400, 300),
+    FLAGSHIP_RELAY_UPSTREAM_TIMEOUT_SECONDS: int(1, 300, 10),
+    FLAGSHIP_MAX_STREAMS: int(1, 10_000_000, 100_000),
+    FLAGSHIP_MAX_STREAMS_PER_KEY: int(1, 10_000_000, 10_000),
+    FLAGSHIP_HEARTBEAT_SECONDS: int(1, 300, 15),
+    FLAGSHIP_RELAY_BUNDLE: z.string().min(1).optional(),
+    FLAGSHIP_RELAY_BUNDLE_PUBLIC_KEY: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{43}$/, 'must be an Ed25519 public key (32 bytes in base64url)')
+      .optional(),
+    FLAGSHIP_RELAY_EVENT_BUFFER_DIR: z.string().min(1).optional(),
+    FLAGSHIP_RELAY_EVENT_BUFFER_MAX_MB: int(1, 1_000_000, 64),
+    FLAGSHIP_RELAY_EVENT_BUFFER_MAX_AGE_HOURS: int(1, 720, 24),
+  })
+  .refine(
+    (c) =>
+      c.FLAGSHIP_RELAY_BUNDLE === undefined || c.FLAGSHIP_RELAY_BUNDLE_PUBLIC_KEY !== undefined,
+    {
+      path: ['FLAGSHIP_RELAY_BUNDLE_PUBLIC_KEY'],
+      message:
+        'is required with FLAGSHIP_RELAY_BUNDLE: a bundle is only used once its signature checks out',
+    },
+  );
 
 export interface RelayConfig {
   /** The flagship server (or another relay) to subscribe to. */
@@ -52,6 +70,12 @@ export interface RelayConfig {
   maxStreams: number;
   maxStreamsPerKey: number;
   heartbeatMs: number;
+  /** A signed offline bundle to start from, and the public key it must be signed with. */
+  bundle?: { file: string; publicKey: string };
+  /** Where events wait while the upstream is down; without it they are refused with 503. */
+  eventBuffer?: { dir: string; maxBytes: number; maxAgeMs: number };
+  /** How often buffered events are offered to the upstream again. */
+  eventRetryMs: number;
 }
 
 export class ConfigError extends Error {}
@@ -81,5 +105,18 @@ export function loadConfig(env: Record<string, string | undefined>): RelayConfig
     maxStreams: c.FLAGSHIP_MAX_STREAMS,
     maxStreamsPerKey: c.FLAGSHIP_MAX_STREAMS_PER_KEY,
     heartbeatMs: c.FLAGSHIP_HEARTBEAT_SECONDS * 1000,
+    ...(c.FLAGSHIP_RELAY_BUNDLE !== undefined && c.FLAGSHIP_RELAY_BUNDLE_PUBLIC_KEY !== undefined
+      ? { bundle: { file: c.FLAGSHIP_RELAY_BUNDLE, publicKey: c.FLAGSHIP_RELAY_BUNDLE_PUBLIC_KEY } }
+      : {}),
+    ...(c.FLAGSHIP_RELAY_EVENT_BUFFER_DIR !== undefined
+      ? {
+          eventBuffer: {
+            dir: c.FLAGSHIP_RELAY_EVENT_BUFFER_DIR,
+            maxBytes: c.FLAGSHIP_RELAY_EVENT_BUFFER_MAX_MB * 1024 * 1024,
+            maxAgeMs: c.FLAGSHIP_RELAY_EVENT_BUFFER_MAX_AGE_HOURS * 3_600_000,
+          },
+        }
+      : {}),
+    eventRetryMs: 5000,
   };
 }

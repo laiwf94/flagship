@@ -132,6 +132,18 @@ export class EnvironmentFeed {
     return { version: state.version, json: this.json };
   }
 
+  /**
+   * Starts from a ruleset the relay already trusts (one from a signed
+   * offline bundle) before anything has come from the upstream. It is
+   * checked like a put; the first connection then asks for the changes
+   * since its version.
+   */
+  seed(ruleset: Ruleset): void {
+    if (this.state !== undefined) throw new Error('the feed already holds a ruleset');
+    const failed = this.put(ruleset, JSON.stringify(ruleset));
+    if (failed !== undefined) throw new Error(failed.reason);
+  }
+
   /** Changes after `version`, or undefined when they are not all on record here. */
   changesSince(version: number): Change[] | undefined {
     const state = this.state;

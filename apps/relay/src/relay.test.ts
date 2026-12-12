@@ -1,10 +1,14 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { FlagshipClient } from '@flagship/node';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { testApp, type TestApp } from '../../server/test/app.js';
 import { PASSWORD, signIn, type Client } from '../../server/test/session.js';
 import { openStream, type SseClient } from '../../server/test/sse.js';
+import { BundleError, bundleCli, generateBundleKeys } from './bundle.js';
 import { loadConfig, type RelayConfig } from './config.js';
 import { createLogger } from './log.js';
 import { startRelay, type Relay } from './relay.js';
@@ -500,5 +504,247 @@ describe('relay', () => {
     expect(c.upstream).toBe('https://flags.example.com');
     expect(c.port).toBe(8090);
     expect(c.serverKeys).toEqual([]);
+    expect(c.bundle).toBeUndefined();
+    expect(c.eventBuffer).toBeUndefined();
+    expect(() =>
+      loadConfig({ FLAGSHIP_UPSTREAM_URL: 'https://x', FLAGSHIP_RELAY_BUNDLE: '/b.json' }),
+    ).toThrow(/FLAGSHIP_RELAY_BUNDLE_PUBLIC_KEY: is required/);
+    const full = loadConfig({
+      FLAGSHIP_UPSTREAM_URL: 'https://x',
+      FLAGSHIP_RELAY_BUNDLE: '/b.json',
+      FLAGSHIP_RELAY_BUNDLE_PUBLIC_KEY: 'A'.repeat(43),
+      FLAGSHIP_RELAY_EVENT_BUFFER_DIR: '/var/lib/relay/events',
+      FLAGSHIP_RELAY_EVENT_BUFFER_MAX_MB: '8',
+    });
+    expect(full.bundle).toEqual({ file: '/b.json', publicKey: 'A'.repeat(43) });
+    expect(full.eventBuffer).toEqual({
+      dir: '/var/lib/relay/events',
+      maxBytes: 8 * 1024 * 1024,
+      maxAgeMs: 24 * 3_600_000,
+    });
+  });
+});
+
+describe('relay offline', () => {
+  let dir: string;
+  const bundleKeys = generateBundleKeys();
+
+  beforeAll(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'flagship-relay-'));
+  });
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const makeBundle = async (file: string, keys: string[]) => {
+    const out: string[] = [];
+    const code = await bundleCli(
+      ['create', file],
+      {
+        FLAGSHIP_UPSTREAM_URL: serverUrl,
+        FLAGSHIP_RELAY_BUNDLE_KEYS: keys.join(','),
+        FLAGSHIP_RELAY_BUNDLE_SIGNING_KEY: bundleKeys.signingKey,
+      },
+      { out: (t) => out.push(t), err: (t) => out.push(t) },
+    );
+    expect(code, out.join('')).toBe(0);
+    return out.join('');
+  };
+
+  const exposures = async (variant: string) => {
+    await t.app.exposures.flush();
+    const res = await admin.request(
+      'GET',
+      `${P}/flags/checkout/exposures?environment=production&hours=2`,
+    );
+    const totals = res.json<{ totals: { variant: string; count: number }[] }>().totals;
+    return totals.find((x) => x.variant === variant)?.count ?? 0;
+  };
+
+  it('starts from a signed bundle with the server unreachable, then catches up from its version', async () => {
+    const file = path.join(dir, 'bundle.json');
+    const summary = await makeBundle(file, [serverKey, clientKey]);
+    expect(summary).toMatch(/1 environments, 2 keys/);
+    const bundled = JSON.parse(await readFile(file, 'utf8')) as { payload: string };
+    // Keys are in the bundle only as hashes.
+    expect(Buffer.from(bundled.payload, 'base64').toString()).not.toContain(serverKey);
+
+    const server = (await (
+      await fetch(`${serverUrl}/sdk/v1/ruleset`, { headers: bearer(serverKey) })
+    ).json()) as { version: number };
+    const proxy = await cuttableProxy(serverUrl);
+    proxy.cut();
+    try {
+      const r = await relay(
+        {
+          upstreamIdleMs: 1500,
+          bundle: { file, publicKey: bundleKeys.publicKey },
+          serverKeys: [],
+        },
+        proxy.url,
+      );
+      expect(r.bundle?.environments).toHaveLength(1);
+      // Ready at once: the bundle's environments are pinned and hold their rulesets.
+      expect((await fetch(`${r.url}/readyz`)).status).toBe(200);
+
+      // A client key works before any server key has been seen, from the bundle alone.
+      const evaluated = await fetch(`${r.url}/sdk/v1/evaluate`, {
+        method: 'POST',
+        headers: { ...bearer(clientKey), 'content-type': 'application/json' },
+        body: JSON.stringify({ context: { key: 'u-offline' } }),
+      });
+      expect(evaluated.status).toBe(200);
+      const fromServer = await fetch(`${serverUrl}/sdk/v1/evaluate`, {
+        method: 'POST',
+        headers: { ...bearer(clientKey), 'content-type': 'application/json' },
+        body: JSON.stringify({ context: { key: 'u-offline' } }),
+      });
+      expect(await evaluated.json()).toEqual(await fromServer.json());
+
+      const ruleset = await fetch(`${r.url}/sdk/v1/ruleset`, { headers: bearer(serverKey) });
+      expect(ruleset.status).toBe(200);
+      expect(((await ruleset.json()) as { version: number }).version).toBe(server.version);
+      const s = await openStream(`${r.url}/sdk/v1/stream`, bearer(serverKey));
+      expect(Number((await s.next((e) => e.event === 'put')).id)).toBe(server.version);
+
+      // Keys outside the bundle still can't be checked.
+      const unseen = await newKey('client');
+      const refused = await fetch(`${r.url}/sdk/v1/environment`, {
+        headers: bearer(unseen.secret),
+      });
+      expect(refused.status).toBe(503);
+      const metrics = await (await fetch(`${r.url}/metrics`)).text();
+      expect(metrics).toMatch(/flagship_relay_key_checks_total\{result="bundle"\} 2/);
+
+      // The server comes back: the feed asks for the changes since the bundle's version.
+      await kill('banner', true);
+      proxy.restore();
+      const patch = await s.next((e) => e.event === 'patch', 10_000);
+      expect(Number(patch.id)).toBe(server.version + 1);
+      expect(s.events.filter((e) => e.event === 'put')).toHaveLength(1);
+      s.close();
+      await kill('banner', false);
+    } finally {
+      proxy.cut();
+      await proxy.close();
+    }
+  });
+
+  it('refuses to start from a bundle that was edited, or signed with another key', async () => {
+    const file = path.join(dir, 'edited.json');
+    await makeBundle(file, [serverKey]);
+    const original = JSON.parse(await readFile(file, 'utf8')) as Record<string, string>;
+    const payload = Buffer.from(original.payload ?? '', 'base64')
+      .toString()
+      .replace('"protected":false', '"protected":true');
+    await writeFile(
+      file,
+      JSON.stringify({ ...original, payload: Buffer.from(payload).toString('base64') }),
+    );
+    await expect(relay({ bundle: { file, publicKey: bundleKeys.publicKey } })).rejects.toThrow(
+      BundleError,
+    );
+    await makeBundle(file, [serverKey]);
+    await expect(
+      relay({ bundle: { file, publicKey: generateBundleKeys().publicKey } }),
+    ).rejects.toThrow(/signed with key/);
+    // A bundle with only a client key for an environment can't hold its ruleset.
+    const out: string[] = [];
+    const code = await bundleCli(
+      ['create', file],
+      {
+        FLAGSHIP_UPSTREAM_URL: serverUrl,
+        FLAGSHIP_RELAY_BUNDLE_KEYS: clientKey,
+        FLAGSHIP_RELAY_BUNDLE_SIGNING_KEY: bundleKeys.signingKey,
+      },
+      { out: (x) => out.push(x), err: (x) => out.push(x) },
+    );
+    expect(code).toBe(1);
+    expect(out.join('')).toMatch(/has only client keys/);
+  });
+
+  it('refuses events with 503 while the server is down and no buffer is configured', async () => {
+    const proxy = await cuttableProxy(serverUrl);
+    try {
+      const r = await relay({}, proxy.url);
+      expect(
+        (await fetch(`${r.url}/sdk/v1/environment`, { headers: bearer(clientKey) })).status,
+      ).toBe(200);
+      proxy.cut();
+      const res = await fetch(`${r.url}/sdk/v1/events`, {
+        method: 'POST',
+        headers: { ...bearer(clientKey), 'content-type': 'application/json' },
+        body: JSON.stringify({ events: [{ flag: 'checkout', variant: 'nobuffer', count: 1 }] }),
+      });
+      expect(res.status).toBe(503);
+    } finally {
+      proxy.cut();
+      await proxy.close();
+    }
+  });
+
+  it('buffers events on disk through an outage and a restart, and delivers each once', async () => {
+    const buffered = path.join(dir, 'events');
+    const eventBuffer = { dir: buffered, maxBytes: 1024 * 1024, maxAgeMs: 3_600_000 };
+    const proxy = await cuttableProxy(serverUrl);
+    const before = await exposures('buffered');
+    const post = (url: string, count: number, key = clientKey) =>
+      fetch(`${url}/sdk/v1/events?key=${key}`, {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain' },
+        body: JSON.stringify({ events: [{ flag: 'checkout', variant: 'buffered', count }] }),
+      });
+    try {
+      const first = await relay({ eventBuffer, eventRetryMs: 60_000 }, proxy.url);
+      // The key is checked while the server is up, and events pass straight through.
+      expect((await post(first.url, 1)).status).toBe(202);
+      await vi.waitFor(async () => {
+        expect(await exposures('buffered')).toBe(before + 1);
+      });
+
+      proxy.cut();
+      const a = await post(first.url, 2);
+      expect(a.status).toBe(202);
+      expect(await a.json()).toEqual({ accepted: 1, dropped: 0 });
+      expect((await post(first.url, 4)).status).toBe(202);
+      // Not something the server would take: refused now rather than buffered.
+      const bad = await fetch(`${first.url}/sdk/v1/events`, {
+        method: 'POST',
+        headers: { ...bearer(clientKey), 'content-type': 'application/json' },
+        body: JSON.stringify({ events: [] }),
+      });
+      expect(bad.status).toBe(400);
+      expect(first.eventBuffer?.pending).toBe(2);
+      // Still down: the drain stops at the first record and keeps it.
+      await first.drainEvents();
+      expect(first.eventBuffer?.pending).toBe(2);
+      const metrics = await (await fetch(`${first.url}/metrics`)).text();
+      expect(metrics).toContain('flagship_relay_events_total{result="buffered"} 2');
+      expect(metrics).toContain('flagship_relay_events_buffered 2');
+      await first.close();
+
+      // A new relay on the same directory, with the server back.
+      proxy.restore();
+      const second = await relay({ eventBuffer, eventRetryMs: 60_000 }, proxy.url);
+      expect(second.eventBuffer?.pending).toBe(2);
+      // It has not seen the key since the restart, so the records wait for it.
+      await second.drainEvents();
+      expect(second.eventBuffer?.pending).toBe(2);
+      expect(await exposures('buffered')).toBe(before + 1);
+      // New events queue behind the buffered ones, and the SDK's key comes back with them.
+      expect((await post(second.url, 8)).status).toBe(202);
+      await second.drainEvents();
+      expect(second.eventBuffer?.pending).toBe(0);
+      expect(await exposures('buffered')).toBe(before + 1 + 2 + 4 + 8);
+      const after = await (await fetch(`${second.url}/metrics`)).text();
+      expect(after).toContain('flagship_relay_events_total{result="replayed"} 3');
+      // Passing straight through again.
+      expect((await post(second.url, 16)).status).toBe(202);
+      expect(second.eventBuffer?.pending).toBe(0);
+      expect(await exposures('buffered')).toBe(before + 31);
+    } finally {
+      proxy.cut();
+      await proxy.close();
+    }
   });
 });

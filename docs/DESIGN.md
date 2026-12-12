@@ -692,10 +692,53 @@ delta. `/events` is passed through to the server with its key, and its answer pa
 `/metrics` reports streams by kind, environments followed, upstream streams connected and key
 checks by outcome.
 
+**Signed offline bundles.** A relay that has never reached the server knows no keys and holds
+no rulesets, so it can't answer anything. `flagship-relay-bundle create <file>` (`pnpm --filter
+@flagship/relay bundle`) asks the server about each key in `FLAGSHIP_RELAY_BUNDLE_KEYS`, fetches
+each environment's ruleset with one of its server keys, checks every checksum and writes a bundle:
+the rulesets, whether each environment is protected, the SHA-256 of every key (never a key
+itself), a creation time and an expiry (`FLAGSHIP_RELAY_BUNDLE_TTL_HOURS`, 168). The contents are
+signed with Ed25519 as the exact bytes stored (base64 in the file), so nothing is canonicalised
+before verifying. `keygen` prints a key pair as two 32-byte base64url strings; the relay holds only
+the public half. A relay given `FLAGSHIP_RELAY_BUNDLE` and `FLAGSHIP_RELAY_BUNDLE_PUBLIC_KEY`
+refuses to start unless the signer is that key, the signature holds, the bundle has not expired
+and was not made more than 5 minutes in the future, and every ruleset is valid and matches its
+checksum. An old bundle can't be replayed forever to bring back revoked keys, and nobody with
+write access to the relay's disk alone can change what it serves. Each bundled environment is
+seeded into its feed and pinned, so `/readyz` is `200` at once and client keys are served even
+before a server key reaches the relay. Bundled keys are used only when the server can't be asked:
+once it answers, its word wins, so a key revoked since the bundle was made is refused. When a
+server key arrives the feed connects with `Last-Event-ID` set to the bundle's version and gets
+the missed patches, or a put if the server no longer has them.
+
+**Events through an outage.** With `FLAGSHIP_RELAY_EVENT_BUFFER_DIR` set, an events request the
+server can't take (unreachable, timing out or `5xx`) is written to disk and answered `202` with
+the count the server would give. Requests that can't be events (not an object of `events`,
+`exposures` and `conversions` lists, or not 1 to 1,000 items) get `400` rather than being stored.
+Records are newline-delimited JSON in segment files of 1 MiB, each written and fsynced before the
+answer, so an accepted request survives a crash. Like the bundle, a record holds the key's
+SHA-256 and not the key: SDK secrets never reach the disk. Every
+`FLAGSHIP_RELAY_EVENT_BUFFER_MAX_MB` (64) at most is kept, after which requests get `503` as
+before. A drain every 5 s closes the segment being written and replays the closed ones in order
+with the key the relay holds for each record. A record whose key the relay has not seen since a
+restart goes to the back until an SDK brings the key again. A refused one (`4xx`, say a revoked
+key) is dropped, and one older than `FLAGSHIP_RELAY_EVENT_BUFFER_MAX_AGE_HOURS` (24) expires. The
+drain stops at the first record the server fails on (`5xx`, `429` or no answer) and starts there
+next time. Progress through the oldest segment is saved after every record, so a crash mid-drain
+sends at most the one record in flight twice. While anything is buffered, new requests queue
+behind it rather than overtake it. A torn last line from a crash during a write is cut off at
+start. `/metrics` counts requests forwarded, buffered, replayed, dropped and refused for a full
+buffer (`flagship_relay_events_total`), records waiting (`flagship_relay_events_buffered`) and
+keys accepted from the bundle (`flagship_relay_key_checks_total{result="bundle"}`).
+
 `relay.test.ts` runs the relay in front of a real server: 501 SDK streams cost the server one
 stream and one key check, every SDK stream gets the server's patch byte for byte, polls and deltas
 equal the server's, and with a proxy between them cut the relay keeps answering known keys, then
-resumes from its last version and delivers exactly the missed patches.
+resumes from its last version and delivers exactly the missed patches. With the server
+unreachable from the start, a relay given a bundle made by the CLI answers rulesets, streams and
+evaluations equal to the server's, and catches up from the bundle's version when the server is
+back; an edited bundle or one signed by another key stops it from starting. Events sent during an
+outage reach the server exactly once, across a restart of the relay in between.
 
 ## Edge runtimes
 

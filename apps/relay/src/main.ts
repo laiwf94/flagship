@@ -1,3 +1,4 @@
+import { BundleError } from './bundle.js';
 import { ConfigError, loadConfig } from './config.js';
 import { createLogger } from './log.js';
 import { startRelay } from './relay.js';
@@ -13,7 +14,16 @@ try {
   throw err;
 }
 const logger = createLogger(config.logLevel);
-const relay = await startRelay(config, { logger });
+let relay;
+try {
+  relay = await startRelay(config, { logger });
+} catch (err) {
+  if (err instanceof BundleError) {
+    process.stderr.write(`the relay will not start from its offline bundle: ${err.message}\n`);
+    process.exit(2);
+  }
+  throw err;
+}
 
 let stopping = false;
 const stop = (signal: string) => {

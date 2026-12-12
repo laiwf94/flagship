@@ -23,9 +23,18 @@ import {
   type KeyKind,
 } from '@flagship/streaming';
 import { z } from 'zod';
+import { readBundle, verifyingKey, type Bundle } from './bundle.js';
+import { EventBuffer, type BufferedEvents, type Delivery } from './buffer.js';
 import type { RelayConfig } from './config.js';
 import { EnvironmentFeed } from './feed.js';
-import { KeyCache, keyId, upstreamLookup, UpstreamError, type KeyInfo } from './keys.js';
+import {
+  KeyCache,
+  keyId,
+  upstreamLookup,
+  UpstreamError,
+  type KeyInfo,
+  type KeyLookup,
+} from './keys.js';
 import type { Logger } from './log.js';
 
 const sha256 = (text: string): Uint8Array => createHash('sha256').update(text, 'utf8').digest();
@@ -69,6 +78,12 @@ export interface Relay {
   url: string;
   /** Checks keys with open streams and drops idle environments now, as the timers do. */
   sweep: () => Promise<void>;
+  /** The offline bundle the relay started from, if any. */
+  bundle: Bundle | undefined;
+  /** Events waiting for the upstream, when FLAGSHIP_RELAY_EVENT_BUFFER_DIR is set. */
+  eventBuffer: EventBuffer | undefined;
+  /** Offers buffered events to the upstream now, as the timer does. */
+  drainEvents: () => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -95,6 +110,23 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
   const now = deps.now ?? Date.now;
   const tracked = new Map<string, Tracked>();
   const pinnedKeys = new Set(config.serverKeys);
+  // A bad bundle stops the relay: it was asked to start from it.
+  const bundle =
+    config.bundle === undefined
+      ? undefined
+      : await readBundle(config.bundle.file, verifyingKey(config.bundle.publicKey), now());
+  if (bundle !== undefined) {
+    logger.info(
+      {
+        signer: bundle.signer,
+        createdAt: bundle.createdAt,
+        expiresAt: bundle.expiresAt,
+        environments: bundle.environments.length,
+        keys: bundle.keys.length,
+      },
+      'starting from a signed offline bundle',
+    );
+  }
 
   const hub: Hub = new Hub({
     source: {
@@ -117,8 +149,25 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     },
   });
 
+  const upstream = upstreamLookup(config.upstream, config.upstreamTimeoutMs);
+  // While the upstream can't be asked, keys in the bundle are taken as it describes them.
+  // Once it answers, its word wins: a key revoked since the bundle was made is refused.
+  const lookup: KeyLookup =
+    bundle === undefined
+      ? upstream
+      : async (raw) => {
+          try {
+            return await upstream(raw);
+          } catch (err) {
+            const known = bundle.details.get(keyId(raw));
+            if (known === undefined) throw err;
+            bundleKeyUses++;
+            return known;
+          }
+        };
+  let bundleKeyUses = 0;
   const keys: KeyCache = new KeyCache({
-    lookup: upstreamLookup(config.upstream, config.upstreamTimeoutMs),
+    lookup,
     ttlMs: config.keyTtlMs,
     negativeTtlMs: config.negativeKeyTtlMs,
     maxEntries: config.maxKeys,
@@ -145,10 +194,9 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     hub.drop(environmentId);
   };
 
-  const follow = (info: KeyInfo, raw: string): Tracked => {
-    let t = tracked.get(info.environmentId);
+  const track = (environmentId: string): Tracked => {
+    let t = tracked.get(environmentId);
     if (t === undefined) {
-      const environmentId = info.environmentId;
       const feed = new EnvironmentFeed({
         upstream: config.upstream,
         environmentId,
@@ -174,6 +222,11 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
       tracked.set(environmentId, t);
       logger.info({ environment: environmentId }, 'subscribing to an environment upstream');
     }
+    return t;
+  };
+
+  const follow = (info: KeyInfo, raw: string): Tracked => {
+    const t = track(info.environmentId);
     t.lastUsed = now();
     if (info.kind === 'server') {
       if (pinnedKeys.has(raw)) t.pinned = true;
@@ -182,6 +235,14 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     }
     return t;
   };
+
+  // Bundled environments are served from the start and kept, whether or not the
+  // upstream is reachable; a server key (configured or from an SDK) brings them up to date.
+  for (const e of bundle?.environments ?? []) {
+    const t = track(`${e.project}/${e.environment}`);
+    t.pinned = true;
+    t.feed.seed(e.ruleset);
+  }
 
   for (const raw of config.serverKeys) {
     try {
@@ -262,7 +323,8 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
   /** The environment's feed once it holds a verified ruleset. */
   const ready = async (info: KeyInfo, raw: string) => {
     const t = follow(info, raw);
-    if (!t.feed.hasKey) {
+    // An environment from the bundle is served from it until a server key brings updates.
+    if (!t.feed.hasKey && t.feed.current === undefined) {
       throw unavailable(
         'the relay holds no server key for this environment yet; give it one in FLAGSHIP_RELAY_SERVER_KEYS',
       );
@@ -454,27 +516,82 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     );
   };
 
+  const eventStats = { forwarded: 0, buffered: 0, replayed: 0, dropped: 0, full: 0 };
+
+  /** Items in an events body, or undefined when it can't be one the server takes. */
+  const countEvents = (body: string): number | undefined => {
+    let data: unknown;
+    try {
+      data = JSON.parse(body);
+    } catch {
+      return undefined;
+    }
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) return undefined;
+    let n = 0;
+    for (const [field, value] of Object.entries(data)) {
+      if (!['events', 'exposures', 'conversions'].includes(field) || !Array.isArray(value)) {
+        return undefined;
+      }
+      n += value.length;
+    }
+    return n >= 1 && n <= 1000 ? n : undefined;
+  };
+
+  const buffer = async (
+    res: http.ServerResponse,
+    info: KeyInfo,
+    contentType: string,
+    body: string,
+  ): Promise<void> => {
+    const n = countEvents(body);
+    if (n === undefined) {
+      throw new HttpError(400, 'invalid_argument', 'events request is not valid');
+    }
+    const record: BufferedEvents = { at: now(), keyId: info.keyId, contentType, body };
+    if (eventBuffer === undefined || !(await eventBuffer.append(record))) {
+      eventStats.full++;
+      throw unavailable('the relay cannot reach the upstream and its event buffer is full');
+    }
+    eventStats.buffered++;
+    scheduleDrain(config.eventRetryMs);
+    // What the server answers; anything it would refuse is dropped when replayed.
+    json(res, 202, { accepted: n, dropped: 0 });
+  };
+
   const events = async (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => {
-    await authenticate(req, url, ['client', 'server'], true);
-    const body = await readBody(req, 256 * 1024);
-    const headers: Record<string, string> = {
-      'content-type': req.headers['content-type'] ?? 'application/json',
-    };
+    const { info } = await authenticate(req, url, ['client', 'server'], true);
+    // Events are JSON (or JSON sent as text/plain by sendBeacon).
+    const body = (await readBody(req, 256 * 1024)).toString('utf8');
+    const contentType = req.headers['content-type'] ?? 'application/json';
+    // While anything is buffered, new events queue behind it rather than overtake it.
+    if (eventBuffer !== undefined && (eventBuffer.pending > 0 || eventBuffer.isDraining)) {
+      await buffer(res, info, contentType, body);
+      return;
+    }
+    const headers: Record<string, string> = { 'content-type': contentType };
     if (typeof req.headers.authorization === 'string') {
       headers.authorization = req.headers.authorization;
     }
-    let upstream: Response;
+    let upstream: Response | undefined;
     try {
       upstream = await fetch(new URL(`/sdk/v1/events${url.search}`, config.upstream), {
         method: 'POST',
         headers,
-        // Events are JSON (or JSON sent as text/plain by sendBeacon).
-        body: body.toString('utf8'),
+        body,
         signal: AbortSignal.timeout(config.upstreamTimeoutMs),
       });
     } catch {
+      upstream = undefined;
+    }
+    if (upstream === undefined || upstream.status >= 500) {
+      await upstream?.body?.cancel();
+      if (eventBuffer !== undefined) {
+        await buffer(res, info, contentType, body);
+        return;
+      }
       throw unavailable('the relay cannot reach the upstream to deliver events');
     }
+    eventStats.forwarded++;
     const text = await upstream.text();
     const out: Record<string, string> = {
       'content-type': upstream.headers.get('content-type') ?? 'application/json; charset=utf-8',
@@ -483,6 +600,58 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     if (retry !== null) out['retry-after'] = retry;
     res.writeHead(upstream.status, out);
     res.end(text);
+  };
+
+  /** Sends one buffered record with its key, if the relay holds that key again. */
+  const replay = async (record: BufferedEvents): Promise<Delivery> => {
+    const known = keys.peek(record.keyId);
+    if (known === undefined) return 'later';
+    let upstream: Response;
+    try {
+      upstream = await fetch(new URL('/sdk/v1/events', config.upstream), {
+        method: 'POST',
+        headers: { authorization: `Bearer ${known.raw}`, 'content-type': record.contentType },
+        body: record.body,
+        signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+      });
+    } catch {
+      return 'retry';
+    }
+    await upstream.body?.cancel();
+    if (upstream.status >= 500 || upstream.status === 429) return 'retry';
+    if (upstream.ok) {
+      eventStats.replayed++;
+      return 'delivered';
+    }
+    eventStats.dropped++;
+    logger.warn(
+      { status: upstream.status, key: record.keyId.slice(0, 12) },
+      'the upstream refused buffered events; dropping them',
+    );
+    return 'refused';
+  };
+
+  let drainTimer: NodeJS.Timeout | null = null;
+  let closing = false;
+  const drainEvents = async (): Promise<void> => {
+    if (eventBuffer === undefined || eventBuffer.pending === 0) return;
+    const result = await eventBuffer.drain(replay);
+    eventStats.dropped += result.expired;
+    if (result.delivered + result.refused + result.expired > 0 || result.stopped) {
+      logger.info({ ...result, pending: eventBuffer.pending }, 'replayed buffered events');
+    }
+    if (eventBuffer.pending > 0) scheduleDrain(config.eventRetryMs);
+  };
+  const scheduleDrain = (delayMs: number) => {
+    if (drainTimer !== null || closing) return;
+    drainTimer = setTimeout(() => {
+      drainTimer = null;
+      void drainEvents().catch((err: unknown) => {
+        logger.warn({ err }, 'could not replay buffered events');
+        scheduleDrain(config.eventRetryMs);
+      });
+    }, delayMs);
+    drainTimer.unref();
   };
 
   const metrics = (res: http.ServerResponse) => {
@@ -506,6 +675,15 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
       `flagship_relay_key_checks_total{result="upstream"} ${keys.stats.lookups}`,
       `flagship_relay_key_checks_total{result="refused"} ${keys.stats.rejected}`,
       `flagship_relay_key_checks_total{result="failed"} ${keys.stats.failures}`,
+      `flagship_relay_key_checks_total{result="bundle"} ${bundleKeyUses}`,
+      '# HELP flagship_relay_events_total Events requests by what the relay did with them.',
+      '# TYPE flagship_relay_events_total counter',
+      ...Object.entries(eventStats).map(
+        ([result, n]) => `flagship_relay_events_total{result="${result}"} ${n}`,
+      ),
+      '# HELP flagship_relay_events_buffered Events requests waiting on disk for the upstream.',
+      '# TYPE flagship_relay_events_buffered gauge',
+      `flagship_relay_events_buffered ${eventBuffer?.pending ?? 0}`,
       '',
     ];
     res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });
@@ -613,6 +791,12 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
       );
     });
   });
+  const eventBuffer =
+    config.eventBuffer === undefined ? undefined : await EventBuffer.open(config.eventBuffer);
+  if (eventBuffer !== undefined && eventBuffer.pending > 0) {
+    logger.info({ pending: eventBuffer.pending }, 'events from before a restart are waiting');
+    scheduleDrain(config.eventRetryMs);
+  }
   hub.startHeartbeat();
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -632,8 +816,14 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     feeds: tracked,
     url: `http://${host === '0.0.0.0' || host === '[::]' ? '127.0.0.1' : host}:${address.port}`,
     sweep,
+    bundle,
+    eventBuffer,
+    drainEvents,
     close: async () => {
       clearInterval(sweeper);
+      closing = true;
+      if (drainTimer !== null) clearTimeout(drainTimer);
+      await eventBuffer?.close();
       await hub.close();
       for (const t of tracked.values()) t.feed.stop();
       tracked.clear();
