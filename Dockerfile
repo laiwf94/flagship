@@ -18,11 +18,23 @@ COPY apps/admin/package.json apps/admin/
 COPY apps/relay/package.json apps/relay/
 RUN pnpm install --frozen-lockfile
 COPY . .
-RUN pnpm --filter @flagship/core --filter @flagship/stats --filter @flagship/streaming --filter @flagship/server --filter @flagship/admin build \
+RUN pnpm --filter @flagship/core --filter @flagship/stats --filter @flagship/streaming --filter @flagship/node --filter @flagship/server --filter @flagship/relay --filter @flagship/admin build \
  && pnpm --filter @flagship/server deploy --prod --legacy /out \
- && cp -r apps/admin/dist /out/admin
+ && cp -r apps/admin/dist /out/admin \
+ && pnpm --filter @flagship/relay deploy --prod --legacy /relay
 
-FROM gcr.io/distroless/nodejs22-debian12:nonroot
+# The relay: `docker build --target relay .`. Configured through FLAGSHIP_UPSTREAM_URL
+# and the other FLAGSHIP_RELAY_* settings; see the relay section of docs/DESIGN.md.
+FROM gcr.io/distroless/nodejs22-debian12:nonroot AS relay
+WORKDIR /app
+COPY --from=build /relay /app
+ENV NODE_ENV=production
+USER nonroot:nonroot
+EXPOSE 8090
+CMD ["dist/main.js"]
+
+# The server and admin UI, the default target.
+FROM gcr.io/distroless/nodejs22-debian12:nonroot AS server
 WORKDIR /app
 COPY --from=build /out /app
 ENV NODE_ENV=production FLAGSHIP_ADMIN_UI_DIR=/app/admin

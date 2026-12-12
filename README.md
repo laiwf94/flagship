@@ -607,7 +607,8 @@ dates: every query's p95 is under 3 ms against a 50 ms budget
 `pnpm bench`, `pnpm bench:go` and `pnpm bench:fanout` reproduce the first three tables. `pnpm bench:faults` runs
 the fault suite with 10 rounds per fault and writes recovery times to
 [`bench/results/faults.json`](bench/results/faults.json); a nightly CI job runs it too and
-keeps the JSON as an artifact.
+keeps the JSON as an artifact. `pnpm bench:scale` runs the server, relays and load generators in
+Docker and times changes reaching every stream through the relays.
 
 ## Admin screens
 
@@ -640,6 +641,6 @@ apps/server            Fastify server: admin API, SDK endpoints, streaming hub, 
 apps/relay             relay: holds SDK streams, subscribes to the server once per environment
 apps/admin             React admin UI
 e2e                    Playwright and axe tests
-bench                  evaluation, fan-out, fault and audit search benchmarks
+bench                  evaluation, fan-out, fault, audit search and scale benchmarks
 examples               demo script, small Node apps and a webhook receiver
 ```

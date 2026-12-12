@@ -1,0 +1,124 @@
+# The scale benchmark's stack: Postgres, one flagship server, RELAYS relays and
+# GENERATORS load generators holding STREAMS SDK streams spread over the relays,
+# and a driver that makes CHANGES changes and times each one reaching every
+# stream. bench/scale/run.sh starts it, waits for the driver and tears it down:
+#   STREAMS=10000 bench/scale/run.sh
+# The report lands in bench/results/$OUT. TARGETS=http://server:8080 skips the
+# relays and puts every stream on the server, for comparison.
+# Passwords and tokens below are for this benchmark only.
+name: flagship-scale
+
+# Every stream is a file descriptor in a generator and in a relay. NOFILE can't
+# exceed the Docker host's own hard limit; spread streams over more relays and
+# generators when it is low.
+x-files: &files
+  ulimits:
+    nofile: { soft: '${NOFILE:-1048576}', hard: '${NOFILE:-1048576}' }
+
+x-node-healthcheck: &node-healthcheck
+  interval: 2s
+  timeout: 3s
+  retries: 60
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: flagship
+      POSTGRES_PASSWORD: flagship
+      POSTGRES_DB: flagship
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U flagship']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  server:
+    <<: *files
+    image: flagship:local
+    build: { context: ../.., target: server }
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      FLAGSHIP_DATABASE_URL: postgres://flagship:flagship@postgres:5432/flagship
+      FLAGSHIP_ADMIN_EMAIL: scale@example.com
+      FLAGSHIP_ADMIN_PASSWORD: scale-benchmark-password
+      FLAGSHIP_METRICS_TOKEN: scale-benchmark-metrics-token
+      FLAGSHIP_MAX_STREAMS: '1000000'
+      FLAGSHIP_MAX_STREAMS_PER_KEY: '1000000'
+      FLAGSHIP_LOG_LEVEL: warn
+    healthcheck:
+      <<: *node-healthcheck
+      test:
+        - CMD
+        - /nodejs/bin/node
+        - -e
+        - "fetch('http://127.0.0.1:8080/readyz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+
+  relay:
+    <<: *files
+    image: flagship-relay:local
+    build: { context: ../.., target: relay }
+    depends_on:
+      server: { condition: service_healthy }
+    deploy:
+      replicas: ${RELAYS:-2}
+    environment:
+      FLAGSHIP_UPSTREAM_URL: http://server:8080
+      FLAGSHIP_MAX_STREAMS: '1000000'
+      FLAGSHIP_MAX_STREAMS_PER_KEY: '1000000'
+      FLAGSHIP_LOG_LEVEL: warn
+    healthcheck:
+      <<: *node-healthcheck
+      test:
+        - CMD
+        - /nodejs/bin/node
+        - -e
+        - "fetch('http://127.0.0.1:8090/readyz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+
+  generator:
+    <<: *files
+    image: node:22.23.4-alpine
+    command: [node, /bench/client.mjs, generator, --port, '9100']
+    volumes: ['./:/bench:ro']
+    deploy:
+      replicas: ${GENERATORS:-2}
+    # Each generator opens tens of thousands of connections to a few addresses.
+    sysctls:
+      net.ipv4.ip_local_port_range: 1024 65535
+    healthcheck:
+      <<: *node-healthcheck
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:9100/healthz']
+    user: node
+    read_only: true
+    cap_drop: [ALL]
+
+  driver:
+    image: node:22.23.4-alpine
+    depends_on:
+      relay: { condition: service_healthy }
+      generator: { condition: service_healthy }
+    command:
+      - node
+      - /bench/client.mjs
+      - drive
+      - --server=http://server:8080
+      - --targets=${TARGETS:-dns:relay:8090}
+      - --generators=dns:generator:9100
+      - --streams=${STREAMS:-10000}
+      - --changes=${CHANGES:-20}
+      - --label=${LABEL:-}
+      - --out=/results/${OUT:-scale.json}
+    volumes: ['./:/bench:ro', '../results:/results']
+    environment:
+      FLAGSHIP_ADMIN_EMAIL: scale@example.com
+      FLAGSHIP_ADMIN_PASSWORD: scale-benchmark-password
+      FLAGSHIP_METRICS_TOKEN: scale-benchmark-metrics-token
+      GIT_COMMIT: ${GIT_COMMIT:-}

@@ -20,6 +20,7 @@
     "bench": "pnpm --filter @flagship/core build && node bench/evaluate.mjs",
     "bench:fanout": "pnpm build && node bench/fanout.mjs",
     "bench:faults": "node bench/faults.mjs",
+    "bench:scale": "bash bench/scale/run.sh",
     "bench:go": "cd sdk/go && go test -run '^$' -bench . -benchmem -count 3",
     "bench:audit": "pnpm --filter @flagship/core build && pnpm --filter @flagship/server build && node bench/audit.mjs"
   },

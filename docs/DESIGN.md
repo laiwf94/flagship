@@ -2247,6 +2247,28 @@ transaction is included) to each stream receiving the patch:
 
 Client and server share one machine, so these numbers include the client threads' own parsing.
 
+`pnpm bench:scale` (`bench/scale/run.sh`) measures the same thing through relays, at a scale
+one process can't hold. `bench/scale/docker-compose.yml` runs Postgres, the server, `RELAYS`
+relays (2) built from the Dockerfile's `relay` target, and `GENERATORS` load generators (2),
+each a `bench/scale/client.mjs generator`. A driver then signs in, switches off the bench flags,
+makes a server key and has the generators open `STREAMS` SDK streams (10,000), spread evenly
+over every relay. It makes `CHANGES` kill-switch changes (20) one at a time and, for each, waits
+until every stream has the next version. The time runs from sending the API call to each
+stream's patch arriving. Generators hold their streams the way an SDK does, from worker
+threads: they reconnect with `Last-Event-ID`, count gaps in the versions and read only each
+event's `id:` and `event:` lines. `dns:relay:8090` in a list stands for every replica's
+address. The JSON report (in `bench/results`, `OUT`) holds the commit and machine, the time
+to connect, what the server and each relay hold while measuring (from their `/metrics`),
+latency percentiles overall and per change, each generator's failures, reconnects and gaps,
+and the busiest generator thread's event-loop utilisation during a change. Above 0.9, the
+generators rather than the relays set the pace, and the driver warns. It exits 1 if a change
+doesn't reach every stream within `--change-timeout` (60 s) or any stream saw a gap.
+`TARGETS=http://server:8080` points the streams at the server instead, for comparison.
+`NOFILE` sets the open files per container, which can't exceed the Docker host's hard limit.
+`apps/relay/src/scale-bench.test.ts` runs the generator and driver against a real server and
+two relays. Every stream has to time every change, the server has to hold one stream per
+relay, and runs that can't connect or get bad arguments have to fail.
+
 `pnpm bench:audit [--entries N] [--runs N] [--budget MS] [--out FILE]` seeds one project
 with 1,000,000 audit entries over 400 days in a stock `postgres:17-alpine` (2,000 flags, 200
 segments, 50 actors with a skewed share of changes, a reason on one entry in three and a link
