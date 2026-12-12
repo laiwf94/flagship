@@ -1,6 +1,6 @@
 import { loadCases, mismatch, type Observed } from '@flagship/conformance';
 import { evaluationChecksum } from '@flagship/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { testApp, type TestApp } from '../../test/app.js';
 import { PASSWORD, signIn, type Client } from '../../test/session.js';
 import { seedRuleset } from '../../test/seed.js';
@@ -184,13 +184,32 @@ describe('POST /sdk/v1/evaluate?since=&base= (answer deltas)', () => {
     checksum: string;
   }
 
-  const ask = (key: string, context: object, held?: Full) =>
-    t.app.server.inject({
+  /**
+   * Waits until the server's snapshot cache holds the environment's committed
+   * head. Admin writes reach the cache through LISTEN/NOTIFY after they
+   * commit, so a request sent right after one can still be answered from the
+   * version before it, which is fine for SDKs but not for these tests.
+   */
+  async function caughtUp(): Promise<void> {
+    const { ruleset_version: head } = await t.db
+      .selectFrom('environments')
+      .select('ruleset_version')
+      .where('id', '=', environmentId)
+      .executeTakeFirstOrThrow();
+    await vi.waitFor(async () => {
+      expect((await t.app.cache.get(environmentId)).version).toBe(head);
+    });
+  }
+
+  const ask = async (key: string, context: object, held?: Full) => {
+    await caughtUp();
+    return t.app.server.inject({
       method: 'POST',
       url: `/sdk/v1/evaluate${held === undefined ? '' : `?since=${held.version}&base=${held.checksum}`}`,
       headers: { authorization: `Bearer ${key}` },
       payload: { context },
     });
+  };
 
   async function full(key: string, context: object): Promise<Full> {
     const res = await ask(key, context);
