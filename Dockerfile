@@ -21,13 +21,17 @@ COPY . .
 RUN pnpm --filter @flagship/core --filter @flagship/stats --filter @flagship/streaming --filter @flagship/node --filter @flagship/server --filter @flagship/relay --filter @flagship/admin build \
  && pnpm --filter @flagship/server deploy --prod --legacy /out \
  && cp -r apps/admin/dist /out/admin \
- && pnpm --filter @flagship/relay deploy --prod --legacy /relay
+ && pnpm --filter @flagship/relay deploy --prod --legacy /relay \
+ && mkdir -p /relay-data
 
 # The relay: `docker build --target relay .`. Configured through FLAGSHIP_UPSTREAM_URL
 # and the other FLAGSHIP_RELAY_* settings; see the relay section of docs/DESIGN.md.
 FROM gcr.io/distroless/nodejs22-debian12:nonroot AS relay
 WORKDIR /app
 COPY --from=build /relay /app
+# /data belongs to nonroot, so a volume mounted there starts out writable for
+# the bundle and the event buffer.
+COPY --from=build --chown=65532:65532 /relay-data /data
 ENV NODE_ENV=production
 USER nonroot:nonroot
 EXPOSE 8090

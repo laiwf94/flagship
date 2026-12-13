@@ -4,6 +4,64 @@ Notable changes to flagship. Each entry links the roadmap issue it belongs to.
 
 ## Unreleased
 
+### Scale ([#32](https://github.com/laiwf94/flagship/issues/32), 2026-12-14 to 2026-12-20)
+
+Migration 021 adds `ruleset_snapshots` and `ruleset_deltas`. New server settings:
+`FLAGSHIP_SNAPSHOT_DIR` (store snapshots on disk instead of Postgres) and
+`FLAGSHIP_SNAPSHOT_KEEP` (8). SDKs that predate deltas keep working: the server answers them in
+full.
+
+#### Added
+
+- Immutable ruleset snapshots (`apps/server/src/storage`). Each version is built once, with
+  single-flight at every step and an advisory lock across instances, then stored with gzip and
+  brotli bodies in Postgres or in files. 10,000 streams connecting with a cold cache cost one
+  build, and two instances asked 2,000 times for a new version build it once between them.
+  `/sdk/v1/ruleset` serves brotli, gzip or plain JSON with a strong ETag for each.
+- Ruleset deltas: `GET /sdk/v1/ruleset?since=<version>` answers only the changed flags and
+  segments, or the whole ruleset when the history is gone (`x-flagship-ruleset: delta|full`).
+  The Node, edge and Go SDKs poll with `since`, check a delta whole against its checksum
+  before applying it, and fetch the full ruleset in the same poll when anything is off.
+- Answer deltas for browsers: `POST /sdk/v1/evaluate?since=<version>&base=<checksum>` answers
+  only the flags whose evaluated values changed, with no state per browser on the server. The
+  browser SDK verifies the result with SHA-256 and falls back to a full answer.
+- `apps/relay` and the `relay` target of the Dockerfile. It answers the SDK routes like the
+  server and holds one upstream stream per environment, verifying every put and patch. It
+  caches key checks from upstream and keeps serving known keys through upstream outages. The
+  fan-out hub it shares with the server moved to `packages/streaming`.
+- Signed offline bundles: `flagship-relay-bundle keygen|create|verify` writes the rulesets and
+  key hashes, signed with Ed25519 and expiring after `FLAGSHIP_RELAY_BUNDLE_TTL_HOURS` (168).
+  A relay given one starts without the server and refuses an edited, foreign or expired
+  bundle.
+- A disk-backed event buffer in the relay (`FLAGSHIP_RELAY_EVENT_BUFFER_DIR`): events the
+  server can't take are fsynced, answered `202` and replayed in order. They survive restarts,
+  reach the server once and never put an SDK key on disk.
+- The scale benchmark: `bench/scale/client.mjs` (generators holding SDK streams, and a driver
+  timing each change to every stream), `pnpm bench:scale` on a compose stack, and
+  `bench/scale/local.sh` as local processes. On one 4-vCPU host, a change reaches 10,000
+  streams through two relays at p50 43 ms / p99 113 ms, and 50,000 streams through four relays
+  at p50 175 ms / p99 429 ms, with the server holding one stream per relay
+  ([`bench/results/scale-50k.json`](bench/results/scale-50k.json)).
+- `examples/relay.sh`, run at the end of `examples/demo.sh`, and the compose profile `relay`.
+  A relay starts from a fresh bundle in front of instance A, and A is SIGKILLed. The Node app
+  keeps evaluating, a cold-started app gets the same checksum, a client key is answered and
+  events are buffered. A change saved on B waits, and the relay restarts from its bundle. When
+  A is back the app gets the change, everything agrees on one checksum and the buffered
+  exposures are counted once. `examples/node-app/app.mjs` takes `FLAGSHIP_FLAG` and
+  re-evaluates on `SIGUSR1`.
+
+#### Changed
+
+- The hub encodes each patch, version and put event once and writes the same bytes to every
+  stream. Before, it encoded them once per stream. This cut p50 at 50,000 streams from 208 ms
+  to 175 ms.
+- Stop the demo stack with `docker compose --profile multi --profile relay down -v`.
+
+#### Fixed
+
+- A stream joining while a change was broadcast could make open streams miss that change
+  ([#98](https://github.com/laiwf94/flagship/issues/98)).
+
 ### More SDKs ([#31](https://github.com/laiwf94/flagship/issues/31), 2026-12-07 to 2026-12-13)
 
 No migrations and no server settings change. The new SDKs talk to the existing SDK routes.

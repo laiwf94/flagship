@@ -21,9 +21,11 @@
 # through the generated accessors, and a console kill switch shows up as drift.
 # Then examples/runtimes.sh: a Go service, an edge worker under workerd and a
 # server-rendered React page follow one rollout on B and agree user for user.
+# And examples/relay.sh: a relay in front of A started from a signed offline
+# bundle, A killed, and apps still evaluating through the relay until it's back.
 # Needs Docker, Node 22, pnpm and Go 1.22 or later. Leaves the stack running;
 # stop it with
-#   docker compose --profile multi down -v
+#   docker compose --profile multi --profile relay down -v
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export COMPOSE_PROFILES=multi
@@ -625,5 +627,7 @@ echo "both CI tokens revoked"
 
 FLAGSHIP_URL=$A FLAGSHIP_URL_B=$B FLAGSHIP_ADMIN_PASSWORD=$PASSWORD bash examples/runtimes.sh ||
   fail "the Go, edge and React examples did not follow the rollout"
+FLAGSHIP_URL=$A FLAGSHIP_URL_B=$B FLAGSHIP_ADMIN_PASSWORD=$PASSWORD bash examples/relay.sh ||
+  fail "apps did not keep evaluating through the relay with A down"
 
 step "Done. Admin UI: $A or $B (admin@example.com / $PASSWORD)"

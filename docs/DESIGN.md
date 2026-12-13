@@ -740,6 +740,34 @@ evaluations equal to the server's, and catches up from the bundle's version when
 back; an edited bundle or one signed by another key stops it from starting. Events sent during an
 outage reach the server exactly once, across a restart of the relay in between.
 
+### Relay demo against the Docker stack
+
+`examples/relay.sh`, which `examples/demo.sh` runs after the other runtimes, puts the relay
+image (the `relay` target of the Dockerfile, the compose profile `relay`) in front of instance
+A. Its `/data` volume holds the bundle and the event buffer; the image creates `/data` owned by
+the nonroot user so a fresh volume is writable without running anything as root. The script
+creates a flag at 30% in production, a server key and a client key, runs `keygen` and `create`
+with the image's bundle command (the signing key stays outside the relay's own environment,
+which gets only the public half), verifies the bundle, and starts the relay. The Node app
+(`examples/node-app/app.mjs` with `FLAGSHIP_FLAG`) follows the flag through it and must hold
+A's checksum. Then A is SIGKILLed and each step is checked rather than printed:
+
+1. The relay's `flagship_relay_upstream_connected` drops to 0, and the app, asked with
+   `SIGUSR1` to evaluate its 1,000 users again, is still `ready` with the same count and
+   checksum.
+2. A second app started cold against the relay is ready in about 250 ms with that checksum.
+3. A client key's `/sdk/v1/evaluate` is answered, and three events requests are answered
+   `202` and wait on disk (with the apps' own exposure batches).
+4. A kill switch saved on B does not reach the app: the relay follows A only.
+5. `docker compose restart relay`: the relay is ready in about 270 ms from its bundle, the
+   buffer still holds every request, and the app reconnects with its key accepted from the
+   bundle (`flagship_relay_key_checks_total{result="bundle"}`).
+
+When A starts again the relay's feed reconnects with `Last-Event-ID`. The app gets B's kill
+switch 0.9 to 2.3 seconds after A starts in five local runs, and the app, A and the relay serve
+one checksum. The buffer drains to 0, and the exposures the script sent are counted on the
+server exactly once (21 of 21). The cleanup starts A again if the script fails part way.
+
 ## Edge runtimes
 
 Workers-style runtimes start an isolate per burst of traffic, freeze it between requests and

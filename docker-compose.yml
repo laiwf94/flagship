@@ -4,6 +4,11 @@
 # The `multi` profile adds a second instance on :8081 against the same
 # database, as examples/demo.sh uses it:
 #   docker compose --profile multi up -d --build --wait
+#
+# The `relay` profile adds a relay on :8090 in front of the first instance,
+# started by examples/relay.sh: it makes a key pair and a signed offline
+# bundle into the relay-data volume and exports the public key first, because
+# the relay refuses to start without both.
 x-flagship: &flagship
   image: flagship:local
   build: .
@@ -64,5 +69,34 @@ services:
     ports:
       - '8081:8080'
 
+  relay:
+    image: flagship-relay:local
+    build: { context: ., target: relay }
+    profiles: [relay]
+    # No depends_on: the relay starts from its bundle whether or not the
+    # server is up, and examples/relay.sh restarts it while the server is down.
+    environment:
+      FLAGSHIP_UPSTREAM_URL: http://flagship:8080
+      FLAGSHIP_RELAY_BUNDLE: /data/bundle.json
+      FLAGSHIP_RELAY_BUNDLE_PUBLIC_KEY: ${FLAGSHIP_RELAY_BUNDLE_PUBLIC_KEY:-}
+      FLAGSHIP_RELAY_EVENT_BUFFER_DIR: /data/events
+    volumes:
+      - relay-data:/data
+    ports:
+      - '8090:8090'
+    healthcheck:
+      test:
+        - CMD
+        - /nodejs/bin/node
+        - -e
+        - "fetch('http://127.0.0.1:8090/readyz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+
 volumes:
   pgdata:
+  relay-data:
