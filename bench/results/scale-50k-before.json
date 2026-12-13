@@ -1,0 +1,249 @@
+{
+  "schema": 1,
+  "label": "before: each event serialised and encoded once per stream (4d093a5)",
+  "startedAt": "2026-12-13T02:37:58.206Z",
+  "commit": "4d093a59d43dec4a88049bccf6f492d4ea577429",
+  "machine": {
+    "cpus": 4,
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "memoryBytes": 16868585472,
+    "node": "v22.23.5",
+    "platform": "linux 6.18.44-fc-v1607"
+  },
+  "config": {
+    "streams": 50000,
+    "targets": 4,
+    "generators": 4,
+    "changes": 20,
+    "flags": 50,
+    "pauseMs": 300
+  },
+  "connect": {
+    "ms": 3972
+  },
+  "upstream": {
+    "server": {
+      "url": "http://127.0.0.1:8080",
+      "kind": "server",
+      "streams": 4
+    },
+    "targets": [
+      {
+        "url": "http://127.0.1.1:8090",
+        "kind": "relay",
+        "streams": 12500,
+        "upstreamConnected": 1
+      },
+      {
+        "url": "http://127.0.1.2:8090",
+        "kind": "relay",
+        "streams": 12500,
+        "upstreamConnected": 1
+      },
+      {
+        "url": "http://127.0.1.3:8090",
+        "kind": "relay",
+        "streams": 12500,
+        "upstreamConnected": 1
+      },
+      {
+        "url": "http://127.0.1.4:8090",
+        "kind": "relay",
+        "streams": 12500,
+        "upstreamConnected": 1
+      }
+    ]
+  },
+  "latencyMs": {
+    "count": 1000000,
+    "min": 37.18,
+    "p50": 207.61,
+    "p90": 331.05,
+    "p99": 472.17,
+    "p999": 537.33,
+    "max": 549.5,
+    "mean": 212.6
+  },
+  "rounds": [
+    {
+      "version": 101,
+      "flag": "scale-0",
+      "p50": 325.58,
+      "p99": 543.65,
+      "max": 549.5
+    },
+    {
+      "version": 102,
+      "flag": "scale-1",
+      "p50": 327.39,
+      "p99": 477.68,
+      "max": 482.36
+    },
+    {
+      "version": 103,
+      "flag": "scale-2",
+      "p50": 230.08,
+      "p99": 379.31,
+      "max": 384.61
+    },
+    {
+      "version": 104,
+      "flag": "scale-3",
+      "p50": 189.91,
+      "p99": 337.35,
+      "max": 342.12
+    },
+    {
+      "version": 105,
+      "flag": "scale-4",
+      "p50": 187.06,
+      "p99": 352.83,
+      "max": 358.83
+    },
+    {
+      "version": 106,
+      "flag": "scale-5",
+      "p50": 192.8,
+      "p99": 335.47,
+      "max": 339.46
+    },
+    {
+      "version": 107,
+      "flag": "scale-6",
+      "p50": 202.2,
+      "p99": 342.74,
+      "max": 355.38
+    },
+    {
+      "version": 108,
+      "flag": "scale-7",
+      "p50": 220.68,
+      "p99": 385.92,
+      "max": 413.55
+    },
+    {
+      "version": 109,
+      "flag": "scale-8",
+      "p50": 223.73,
+      "p99": 361.2,
+      "max": 365.24
+    },
+    {
+      "version": 110,
+      "flag": "scale-9",
+      "p50": 194.41,
+      "p99": 370.73,
+      "max": 375.28
+    },
+    {
+      "version": 111,
+      "flag": "scale-10",
+      "p50": 193.46,
+      "p99": 332.57,
+      "max": 337.54
+    },
+    {
+      "version": 112,
+      "flag": "scale-11",
+      "p50": 273.2,
+      "p99": 439.45,
+      "max": 443.66
+    },
+    {
+      "version": 113,
+      "flag": "scale-12",
+      "p50": 181.09,
+      "p99": 322.49,
+      "max": 329.84
+    },
+    {
+      "version": 114,
+      "flag": "scale-13",
+      "p50": 186.02,
+      "p99": 324.81,
+      "max": 329.5
+    },
+    {
+      "version": 115,
+      "flag": "scale-14",
+      "p50": 187.19,
+      "p99": 316.35,
+      "max": 320.4
+    },
+    {
+      "version": 116,
+      "flag": "scale-15",
+      "p50": 180.72,
+      "p99": 328.47,
+      "max": 332.81
+    },
+    {
+      "version": 117,
+      "flag": "scale-16",
+      "p50": 182.96,
+      "p99": 332.64,
+      "max": 340.3
+    },
+    {
+      "version": 118,
+      "flag": "scale-17",
+      "p50": 169.84,
+      "p99": 327.85,
+      "max": 331.47
+    },
+    {
+      "version": 119,
+      "flag": "scale-18",
+      "p50": 181.97,
+      "p99": 321.5,
+      "max": 325.09
+    },
+    {
+      "version": 120,
+      "flag": "scale-19",
+      "p50": 196.47,
+      "p99": 329.6,
+      "max": 334.15
+    }
+  ],
+  "generators": [
+    {
+      "url": "http://127.0.0.1:9101",
+      "workers": 4,
+      "open": 12500,
+      "failures": 0,
+      "reconnects": 0,
+      "gaps": 0,
+      "rssBytes": 420413440
+    },
+    {
+      "url": "http://127.0.0.1:9102",
+      "workers": 4,
+      "open": 12500,
+      "failures": 0,
+      "reconnects": 0,
+      "gaps": 0,
+      "rssBytes": 421740544
+    },
+    {
+      "url": "http://127.0.0.1:9103",
+      "workers": 4,
+      "open": 12500,
+      "failures": 0,
+      "reconnects": 0,
+      "gaps": 0,
+      "rssBytes": 418357248
+    },
+    {
+      "url": "http://127.0.0.1:9104",
+      "workers": 4,
+      "open": 12500,
+      "failures": 0,
+      "reconnects": 0,
+      "gaps": 0,
+      "rssBytes": 416112640
+    }
+  ],
+  "generatorMaxUtilization": 0.284,
+  "ok": true
+}

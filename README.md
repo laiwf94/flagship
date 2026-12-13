@@ -608,7 +608,11 @@ dates: every query's p95 is under 3 ms against a 50 ms budget
 the fault suite with 10 rounds per fault and writes recovery times to
 [`bench/results/faults.json`](bench/results/faults.json); a nightly CI job runs it too and
 keeps the JSON as an artifact. `pnpm bench:scale` runs the server, relays and load generators in
-Docker and times changes reaching every stream through the relays.
+Docker and times changes reaching every stream through the relays; `bench/scale/local.sh` runs
+the same stack as local processes. On one 4-vCPU host, a change reaches 10,000 streams through
+two relays at p50 43 ms / p99 113 ms, and 50,000 streams through four relays at p50 175 ms /
+p99 429 ms ([`bench/results/scale-50k.json`](bench/results/scale-50k.json)), with the server
+holding one stream per relay.
 
 ## Admin screens
 

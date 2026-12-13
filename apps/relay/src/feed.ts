@@ -61,7 +61,11 @@ type Resync = { reason: string; meta?: Record<string, unknown> };
  */
 export class EnvironmentFeed {
   private state: FeedState | undefined;
-  private json: string | undefined;
+  /**
+   * The current version's `put` data, one object per version: the hub encodes
+   * each snapshot object once, so handing every stream the same one shares the bytes.
+   */
+  private snap: StreamSnapshot | undefined;
   private log: Change[] = [];
   /** The version before the oldest change in the log: changes after it are on record. */
   private logBase = -1;
@@ -128,8 +132,8 @@ export class EnvironmentFeed {
   snapshot(): StreamSnapshot {
     const state = this.state;
     if (state === undefined) throw new Error('the relay has no ruleset for this environment yet');
-    this.json ??= JSON.stringify(state.ruleset);
-    return { version: state.version, json: this.json };
+    this.snap ??= { version: state.version, json: JSON.stringify(state.ruleset) };
+    return this.snap;
   }
 
   /**
@@ -310,7 +314,7 @@ export class EnvironmentFeed {
     }
     this.state = { version: ruleset.version, ruleset, checksummed: ruleset.checksum !== undefined };
     this.digest = digest;
-    this.json = raw;
+    this.snap = { version: ruleset.version, json: raw };
     this.log = [];
     this.logBase = ruleset.version;
     this.failures = 0;
@@ -373,7 +377,7 @@ export class EnvironmentFeed {
       ...(state.checksummed ? { checksum: digest.checksum } : {}),
     };
     this.state = { version, ruleset, checksummed: state.checksummed };
-    this.json = undefined;
+    this.snap = undefined;
     this.log.push({ version, kind, key, value: entry, checksum: checksum ?? null });
     if (this.log.length > this.o.historyLimit) {
       const dropped = this.log.length - this.o.historyLimit;

@@ -50,6 +50,10 @@ describe('EnvironmentFeed', () => {
     const state = await feed.ready(2000);
     expect(state.version).toBe(5);
     expect(feed.snapshot().json).toBe(JSON.stringify(base));
+    // One object per version, so the hub encodes the put once for every stream.
+    const first = feed.snapshot();
+    expect(feed.snapshot()).toBe(first);
+    expect(first.version).toBe(5);
     expect(feed.connected).toBe(true);
 
     const a2 = flag('a', { enabled: false, version: 2 });
@@ -68,7 +72,11 @@ describe('EnvironmentFeed', () => {
     expect(feed.changesSince(7)).toEqual([]);
     expect(feed.changesSince(8)).toBeUndefined();
     // The put made after patches has the same form and checksum the server's would.
-    const snap = JSON.parse(feed.snapshot().json);
+    const latest = feed.snapshot();
+    expect(latest).not.toBe(first);
+    expect(latest.version).toBe(7);
+    expect(feed.snapshot()).toBe(latest);
+    const snap = JSON.parse(latest.json);
     expect(snap).toEqual(ruleset(7, a2));
     expect(updates).toHaveBeenCalledTimes(3);
     expect(upstream.connections).toHaveLength(1);

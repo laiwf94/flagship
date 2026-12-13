@@ -2269,6 +2269,46 @@ doesn't reach every stream within `--change-timeout` (60 s) or any stream saw a 
 two relays. Every stream has to time every change, the server has to hold one stream per
 relay, and runs that can't connect or get bad arguments have to fail.
 
+`bench/scale/local.sh` runs the same stack without building images: Postgres in Docker and the
+built server, relays and generators as local processes, relay N on `127.0.1.N:8090` so each
+generator has a full ephemeral port range per relay. `PROF=1` writes CPU profiles of the server
+and relays. Every process holds its streams within the shell's open-file limit, so 50,000
+streams need at least four relays and four generators where that limit is 20,000.
+
+Results on one 4-vCPU Xeon at 2.3 GHz (Node 22, Linux), with the server, relays, generators and
+driver sharing its cores, three runs each, medians of each column (every run in
+`bench/results/scale-runs.json`, the median run by p50 in `scale-10k.json` and
+`scale-50k.json`, and the runs before the change below in `scale-*-before.json`):
+
+| Streams | Relays | Connect | p50                 | p90                 | p99                 | max                 |
+| ------- | ------ | ------- | ------------------- | ------------------- | ------------------- | ------------------- |
+| 10,000  | 2      | 1.1 s   | 43 ms (was 48 ms)   | 68 ms (was 72 ms)   | 113 ms (was 125 ms) | 137 ms (was 140 ms) |
+| 50,000  | 4      | 3.7 s   | 175 ms (was 208 ms) | 297 ms (was 331 ms) | 429 ms (was 472 ms) | 480 ms (was 540 ms) |
+
+The server held one stream per relay throughout, no stream saw a gap or reconnected, and the
+busiest generator thread stayed under 0.6 utilisation, so the relays set the pace. With four
+streams through one relay a change arrives in 10 ms at p50: the write transaction, `NOTIFY`
+and two hops.
+
+Profiling the relays at 50,000 streams showed where a change's time goes. Before the change,
+the hub serialised every patch with `JSON.stringify` and wrote it as a string once per stream,
+so each change cost 12,500 serialisations and UTF-8 encodings per relay, and a `put` (the
+whole ruleset) was concatenated and encoded once per connecting stream. Now the hub encodes
+each event once: a change's `patch` and `version` events and each snapshot's `put` are one
+`Buffer` each, kept in a `WeakMap` keyed by the change or snapshot object and written to every
+stream, and the heartbeat is one constant buffer. For that the relay's feed hands out one
+snapshot object per version (it made a new one per call, which missed the cache on every
+connect and made connecting 10% slower in the first measurement). `counts()`, which `/metrics`
+calls on every scrape, keeps running totals instead of walking every stream, and broadcasts
+iterate the subscriber set instead of copying it per change. Formatting no longer shows in the
+profile. What is left is the write itself: `writev` is 62% of each relay's busy time and the
+garbage collector 12%, and on loopback that syscall includes the receiving socket's TCP
+processing. A microbenchmark of 10,000 loopback sockets measured 13–16 µs per write whether
+through `res.write` with chunked framing, a pre-framed buffer on the socket, or an unframed
+body, so a relay delivers to roughly 70,000 streams per second per core and a change's spread
+grows with streams per relay. More relays (or more cores per relay host) is the lever, which
+is what the relay tier is for.
+
 `pnpm bench:audit [--entries N] [--runs N] [--budget MS] [--out FILE]` seeds one project
 with 1,000,000 audit entries over 400 days in a stock `postgres:17-alpine` (2,000 flags, 200
 segments, 50 actors with a skewed share of changes, a reason on one entry in three and a link

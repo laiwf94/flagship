@@ -15,8 +15,8 @@ class MemorySink implements Sink {
   chunks: string[] = [];
   ended = false;
   writableLength = 0;
-  write(chunk: string): boolean {
-    this.chunks.push(chunk);
+  write(chunk: Uint8Array): boolean {
+    this.chunks.push(Buffer.from(chunk).toString('utf8'));
     return true;
   }
   end(): void {
@@ -125,6 +125,76 @@ describe('Hub', () => {
     );
     expect(sink.events('patch')[1]).toContain(`"checksum":"${'a'.repeat(64)}"`);
     expect(events).toEqual(['put', 'patch', 'patch']);
+  });
+
+  it('encodes each event once and writes the same bytes to every stream', async () => {
+    const source = new MemorySource();
+    // A source that keeps its snapshot object, as the server's cache and the relay do.
+    const snapshot = await source.snapshot('e');
+    const shared: ChangeSource = {
+      snapshot: () => Promise.resolve(snapshot),
+      changesSince: (id, v) => source.changesSince(id, v),
+    };
+    const { hub } = hubWith(shared);
+    const writes: Uint8Array[][] = [];
+    const raw = (): Sink => {
+      const mine: Uint8Array[] = [];
+      writes.push(mine);
+      return { writableLength: 0, write: (c) => mine.push(c) > 0, end: () => {} };
+    };
+    for (let i = 0; i < 3; i++) await hub.subscribe(server(`k${i}`), raw(), undefined);
+    for (let i = 0; i < 2; i++) await hub.subscribe(client(`c${i}`), raw(), undefined);
+    source.push();
+    hub.notify('e');
+    await hub.settled();
+    const [a, b, c, d, e] = writes;
+    // The put and the patch are one buffer each, shared by every server stream.
+    expect(a).toHaveLength(2);
+    expect(b![0]).toBe(a![0]);
+    expect(c![0]).toBe(a![0]);
+    expect(b![1]).toBe(a![1]);
+    expect(c![1]).toBe(a![1]);
+    expect(Buffer.from(a![1]!).toString()).toBe(
+      'id: 4\nevent: patch\ndata: {"kind":"flag","key":"f4","value":null}\n\n',
+    );
+    // Client streams share their own version event for the change.
+    expect(e![1]).toBe(d![1]);
+    expect(Buffer.from(d![1]!).toString()).toBe(formatEvent('version', 4, { version: 4 }));
+    // A heartbeat is one buffer for everyone too.
+    vi.useFakeTimers();
+    try {
+      const ticking = hubWith(shared, { heartbeatMs: 1000 }).hub;
+      const one = raw();
+      const two = raw();
+      await ticking.subscribe(server('h1'), one, undefined);
+      await ticking.subscribe(server('h2'), two, undefined);
+      ticking.startHeartbeat();
+      vi.advanceTimersByTime(1000);
+      const [p1, p2] = writes.slice(-2).map((w) => w.at(-1));
+      expect(Buffer.from(p1!).toString()).toBe(': ping\n\n');
+      expect(p2).toBe(p1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counts open streams by kind as they come and go', async () => {
+    const source = new MemorySource();
+    const { hub } = hubWith(source);
+    const closers = [];
+    for (let i = 0; i < 3; i++)
+      closers.push(await hub.subscribe(server(`k${i}`), new MemorySink(), undefined));
+    closers.push(await hub.subscribe(client('c', 'other'), new MemorySink(), undefined));
+    expect(hub.counts()).toEqual({ server: 3, client: 1 });
+    closers[0]!();
+    closers[0]!(); // closing twice counts once
+    closers[3]!();
+    expect(hub.counts()).toEqual({ server: 2, client: 0 });
+    // The returned counts are a copy, not the hub's own tally.
+    hub.counts().server = 99;
+    expect(hub.counts().server).toBe(2);
+    await hub.close();
+    expect(hub.counts()).toEqual({ server: 0, client: 0 });
   });
 
   it('tells client streams only the version', async () => {

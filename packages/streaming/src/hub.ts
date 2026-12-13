@@ -2,9 +2,12 @@ import type { Flag, Segment } from '@flagship/core';
 
 export type KeyKind = 'server' | 'client';
 
-/** The minimum a subscriber needs from a response stream. */
+/**
+ * The minimum a subscriber needs from a response stream. The hub writes each
+ * event as bytes encoded once and shared by every stream it goes to.
+ */
 export interface Sink {
-  write(chunk: string): boolean;
+  write(chunk: Uint8Array): boolean;
   end(): void;
   readonly writableLength: number;
 }
@@ -81,6 +84,11 @@ interface Subscriber extends Identity {
 
 export class StreamLimitError extends Error {}
 
+/** The event a client key gets for a version. */
+function versionFrame(version: number): Buffer {
+  return Buffer.from(formatEvent('version', version, { version }));
+}
+
 export function formatEvent(event: string, id: number, data: unknown): string {
   return formatRaw(event, id, JSON.stringify(data));
 }
@@ -88,6 +96,15 @@ export function formatEvent(event: string, id: number, data: unknown): string {
 /** An event whose data is JSON already; JSON.stringify never writes a newline. */
 function formatRaw(event: string, id: number, json: string): string {
   return `id: ${id}\nevent: ${event}\ndata: ${json}\n\n`;
+}
+
+/** The heartbeat comment, encoded once for every stream. */
+const PING = Buffer.from(': ping\n\n');
+
+/** One change as each key kind receives it, encoded on first use. */
+interface Frames {
+  patch?: Buffer;
+  version?: Buffer;
 }
 
 /**
@@ -106,6 +123,15 @@ export class Hub {
   private readonly perKey = new Map<string, number>();
   private readonly broadcastVersion = new Map<string, number>();
   private readonly queues = new Map<string, Promise<void>>();
+  /**
+   * Encoded events, keyed by the change or snapshot they came from: a change
+   * reaching ten thousand streams is serialised and encoded once, not ten
+   * thousand times. Weak, so an entry lives as long as its source keeps the
+   * object (the relay's history, the server's snapshot cache) and no longer.
+   */
+  private readonly frames = new WeakMap<Change, Frames>();
+  private readonly puts = new WeakMap<StreamSnapshot, Buffer>();
+  private readonly byKind: Record<KeyKind, number> = { server: 0, client: 0 };
   private total = 0;
   private heartbeat: NodeJS.Timeout | null = null;
   private closed = false;
@@ -125,9 +151,7 @@ export class Hub {
 
   /** Open streams by key kind. */
   counts(): Record<KeyKind, number> {
-    const out = { server: 0, client: 0 };
-    for (const set of this.subscribers.values()) for (const s of set) out[s.kind]++;
-    return out;
+    return { ...this.byKind };
   }
 
   /** Environments with at least one open stream. */
@@ -149,8 +173,7 @@ export class Hub {
   startHeartbeat(): void {
     if (this.heartbeat !== null) return;
     this.heartbeat = setInterval(() => {
-      for (const set of this.subscribers.values())
-        for (const s of [...set]) this.write(s, ': ping\n\n');
+      for (const set of this.subscribers.values()) for (const s of set) this.write(s, PING);
     }, this.options.heartbeatMs);
     this.heartbeat.unref();
   }
@@ -198,12 +221,14 @@ export class Hub {
     if (changes === undefined) {
       // History was pruned past what we last sent: resend everything.
       const snapshot = await this.options.source.snapshot(environmentId);
-      for (const s of [...set]) this.sendSnapshot(s, snapshot);
+      for (const s of set) this.sendSnapshot(s, snapshot);
       this.broadcastVersion.set(environmentId, snapshot.version);
       return;
     }
     for (const change of changes) {
-      for (const s of [...set]) this.deliver(s, change);
+      // Dropping a slow stream deletes it from the set, which a Set's
+      // iterator tolerates: no copy of tens of thousands of entries per change.
+      for (const s of set) this.deliver(s, change);
       this.broadcastVersion.set(environmentId, change.version);
     }
   }
@@ -215,9 +240,13 @@ export class Hub {
     }
     if (change.version <= s.sent) return;
     s.sent = change.version;
+    let frames = this.frames.get(change);
+    if (frames === undefined) {
+      frames = {};
+      this.frames.set(change, frames);
+    }
     if (s.kind === 'server') {
-      this.write(
-        s,
+      frames.patch ??= Buffer.from(
         formatEvent('patch', change.version, {
           kind: change.kind,
           key: change.key,
@@ -225,9 +254,11 @@ export class Hub {
           ...(change.checksum === null ? {} : { checksum: change.checksum }),
         }),
       );
+      this.write(s, frames.patch);
       this.options.onEvent?.('patch');
     } else {
-      this.write(s, formatEvent('version', change.version, { version: change.version }));
+      frames.version ??= versionFrame(change.version);
+      this.write(s, frames.version);
       this.options.onEvent?.('version');
     }
   }
@@ -236,16 +267,22 @@ export class Hub {
     const { version } = snapshot;
     s.sent = version;
     if (s.kind === 'server') {
-      // The snapshot's JSON is made once per version, not once per stream.
-      this.write(s, formatRaw('put', version, snapshot.json));
+      // The snapshot's JSON is made once per version and encoded once per
+      // snapshot, not once per stream: a reconnect storm shares one buffer.
+      let put = this.puts.get(snapshot);
+      if (put === undefined) {
+        put = Buffer.from(formatRaw('put', version, snapshot.json));
+        this.puts.set(snapshot, put);
+      }
+      this.write(s, put);
       this.options.onEvent?.('put');
     } else {
-      this.write(s, formatEvent('version', version, { version }));
+      this.write(s, versionFrame(version));
       this.options.onEvent?.('version');
     }
   }
 
-  private write(s: Subscriber, chunk: string): void {
+  private write(s: Subscriber, chunk: Uint8Array): void {
     if (s.sink.writableLength > this.maxBuffered) {
       // A client this far behind will resume from its last id on reconnect.
       this.end(s, 'slow');
@@ -288,6 +325,7 @@ export class Hub {
     }
     set.add(s);
     this.total++;
+    this.byKind[s.kind]++;
     this.perKey.set(identity.keyId, keyCount + 1);
     if (first) this.options.onEnvironment?.(identity.environmentId, true);
 
@@ -304,7 +342,7 @@ export class Hub {
           s.backlog = backlog;
           resumed = true;
           if (s.kind === 'client' && missed.length === 0) {
-            this.write(s, formatEvent('version', lastEventId, { version: lastEventId }));
+            this.write(s, versionFrame(lastEventId));
           }
         }
       }
@@ -340,6 +378,7 @@ export class Hub {
     const set = this.subscribers.get(s.environmentId);
     if (set?.delete(s) !== true) return;
     this.total--;
+    this.byKind[s.kind]--;
     const n = (this.perKey.get(s.keyId) ?? 1) - 1;
     if (n <= 0) this.perKey.delete(s.keyId);
     else this.perKey.set(s.keyId, n);

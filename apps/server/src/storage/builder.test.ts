@@ -28,8 +28,8 @@ const P = '/api/projects/default';
 class MemorySink implements Sink {
   chunks: string[] = [];
   writableLength = 0;
-  write(chunk: string): boolean {
-    this.chunks.push(chunk);
+  write(chunk: Uint8Array): boolean {
+    this.chunks.push(Buffer.from(chunk).toString('utf8'));
     return true;
   }
   end(): void {}
