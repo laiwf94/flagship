@@ -1,5 +1,6 @@
 import type { Flag, Segment } from '@flagship/core';
 import { Hub as StreamHub, type Change } from '@flagship/streaming';
+import { parseTraceparent, type Tracer } from '@flagship/telemetry';
 import pg from 'pg';
 import type { Logger } from 'pino';
 import type { Db } from '../db/database.js';
@@ -16,6 +17,8 @@ export interface HubOptions {
   cache: SnapshotBuilder;
   metrics: Metrics;
   logger: Logger;
+  /** Traces each fan-out, joined to the trace of the change that caused it. */
+  tracer?: Tracer;
   heartbeatMs: number;
   maxStreams: number;
   maxStreamsPerKey: number;
@@ -74,6 +77,7 @@ export class Hub extends StreamHub {
         changesSince: (environmentId, version) => changesSince(o.db, environmentId, version),
       },
       logger: o.logger,
+      ...(o.tracer === undefined ? {} : { tracer: o.tracer }),
       heartbeatMs: o.heartbeatMs,
       maxStreams: o.maxStreams,
       maxStreamsPerKey: o.maxStreamsPerKey,
@@ -146,11 +150,12 @@ export class Hub extends StreamHub {
     this.reconnect.unref();
   }
 
+  /** `<environment id>:<version>`, then `:<traceparent>` when the change was traced. */
   private onChange(payload: string): void {
-    const [environmentId] = payload.split(':');
+    const [environmentId, , traceparent] = payload.split(':');
     if (environmentId === undefined || environmentId === '') return;
     this.o.cache.invalidate(environmentId);
-    this.notify(environmentId);
+    this.notify(environmentId, parseTraceparent(traceparent));
   }
 
   override async close(): Promise<void> {

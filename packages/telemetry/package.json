@@ -1,0 +1,23 @@
+{
+  "name": "@flagship/telemetry",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tracing without an SDK: spans, W3C traceparent and tracestate, parent-based ratio sampling, and a batching OTLP/HTTP JSON exporter, shared by the flagship server and relay.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "@flagship/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

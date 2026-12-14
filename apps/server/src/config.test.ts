@@ -24,7 +24,43 @@ describe('loadConfig', () => {
       webhookPollMs: 1000,
       webhookRetentionDays: 30,
       webhookAllowedTargets: [],
+      otlpEndpoint: undefined,
+      otlpHeaders: {},
+      traceSampleRatio: 1,
+      serviceName: 'flagship',
     });
+  });
+
+  it('reads the trace exporter settings', () => {
+    const c = loadConfig({
+      FLAGSHIP_DATABASE_URL: url,
+      FLAGSHIP_OTLP_ENDPOINT: 'http://collector:4318',
+      FLAGSHIP_OTLP_HEADERS: ' Authorization=Bearer abc=def , x-scope = team-a ,,',
+      FLAGSHIP_TRACE_SAMPLE_RATIO: '0.1',
+      FLAGSHIP_SERVICE_NAME: 'flagship-eu',
+    });
+    expect(c).toMatchObject({
+      otlpEndpoint: 'http://collector:4318',
+      otlpHeaders: { authorization: 'Bearer abc=def', 'x-scope': 'team-a' },
+      traceSampleRatio: 0.1,
+      serviceName: 'flagship-eu',
+    });
+    expect(
+      loadConfig({ FLAGSHIP_DATABASE_URL: url, FLAGSHIP_OTLP_ENDPOINT: '' }).otlpEndpoint,
+    ).toBe(undefined);
+    for (const [name, value] of [
+      ['FLAGSHIP_OTLP_ENDPOINT', 'ftp://collector'],
+      ['FLAGSHIP_OTLP_ENDPOINT', 'not a url'],
+      ['FLAGSHIP_OTLP_HEADERS', 'no-equals-sign'],
+      ['FLAGSHIP_OTLP_HEADERS', 'bad name=1'],
+      ['FLAGSHIP_TRACE_SAMPLE_RATIO', '1.5'],
+      ['FLAGSHIP_TRACE_SAMPLE_RATIO', '-0.1'],
+    ] as const) {
+      expect(
+        () => loadConfig({ FLAGSHIP_DATABASE_URL: url, [name]: value }),
+        `${name}=${value}`,
+      ).toThrow(ConfigError);
+    }
   });
 
   it('parses the webhook allow-list and rejects entries that are not targets', () => {

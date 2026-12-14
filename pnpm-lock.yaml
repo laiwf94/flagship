@@ -134,6 +134,9 @@ importers:
       '@flagship/streaming':
         specifier: workspace:*
         version: link:../../packages/streaming
+      '@flagship/telemetry':
+        specifier: workspace:*
+        version: link:../../packages/telemetry
       fastify:
         specifier: 5.12.7
         version: 5.12.7
@@ -333,6 +336,11 @@ importers:
       '@flagship/core':
         specifier: workspace:*
         version: link:../core
+      '@flagship/telemetry':
+        specifier: workspace:*
+        version: link:../telemetry
+
+  packages/telemetry: {}
 
 packages:
 

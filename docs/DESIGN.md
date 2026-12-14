@@ -2163,6 +2163,53 @@ script or style) and `frame-ancestors 'none'`. Choices worth knowing:
   by Playwright), and every page passes axe with no serious or critical WCAG 2.1 AA findings,
   in light and dark mode.
 
+## Tracing
+
+`packages/telemetry` is a tracer without an SDK, about 750 lines: spans, the W3C
+`traceparent` and `tracestate` headers, parent-based ratio sampling, and an exporter that
+batches spans to an OpenTelemetry collector over OTLP/HTTP with JSON bodies. Tracing is off
+until `FLAGSHIP_OTLP_ENDPOINT` names a collector (its base URL; `/v1/traces` is added).
+`FLAGSHIP_OTLP_HEADERS` adds headers such as the collector's authorization,
+`FLAGSHIP_TRACE_SAMPLE_RATIO` records that share of new traces (1 by default), and
+`FLAGSHIP_SERVICE_NAME` sets `service.name`. Off, every instrumentation point is a branch on a
+boolean: no IDs, no spans, no timers.
+
+What is recorded:
+
+- **Requests.** Every request except `/healthz`, `/readyz` and `/metrics` gets a server span
+  named after its route (`GET /api/projects/:project`), joined to the caller's trace when it
+  sends a valid `traceparent`. The span holds the method, the path without its query string
+  (client keys can ride there), the route, the status and the request id; a 5xx marks it
+  failed and records the error. The rest of the request runs with the span active in an
+  `AsyncLocalStorage`, so everything below becomes its child. A stream's span lasts as long as
+  the stream and ends when it closes, whoever closes it.
+- **Queries.** Kysely calls a log hook in the caller's async context once a query settles, with
+  its duration; each becomes a client span (`SELECT flags`) with the parameterised SQL.
+  Values are bound separately and never recorded. Queries outside a traced request, such as
+  the scheduler's and the webhook worker's polls, are not recorded: they would be thousands of
+  one-span traces an hour.
+- **Changes.** `recordChange` appends the active span's `traceparent` to the
+  `flagship_changes` NOTIFY payload (`<environment>:<version>:<traceparent>`). Every instance's
+  hub then records its fan-out as a consumer span in that trace, with the streams it wrote to,
+  the versions sent and whether it had to resend a snapshot, and the read of
+  `ruleset_changes` as its child. One trace shows the API call, its writes, and the fan-out on
+  each instance. A catch-up after a reconnect has no change to belong to and starts its own.
+
+Sampling follows the caller: a request whose `traceparent` is unsampled records nothing and
+passes the trace on, so a trace is never recorded in part. New traces are sampled by the low
+56 bits of the trace ID against the ratio, the same answer on every instance.
+
+The exporter never makes a request wait. A span joins a queue of at most 2,048 when it ends;
+the queue is sent as soon as it holds a batch of 512, or 5 seconds after its oldest span
+arrived, one request at a time with a 10-second deadline. A 429, 502, 503, 504, timeout or
+connection error is retried twice, after `Retry-After` when the collector sends one (up to
+30 seconds) and otherwise after 0.5 and 1 seconds. When the collector is slow or down the
+queue fills and later spans are dropped, not held, so tracing cannot cost the server its
+memory. `flagship_trace_spans_total{result}` counts spans `exported`, `rejected` (the
+collector's `partialSuccess`), `dropped` and `failed`, and a failing collector is logged at
+most once a minute. Shutdown sends what is queued, cutting retry waits short. Each span holds
+at most 64 attributes and 32 events, with string values cut at 2,048 characters.
+
 ## When things fail
 
 ### On the server
@@ -2429,7 +2476,8 @@ Not dependencies, on purpose: the MurmurHash, semver parser, regex engine, SSE p
 Prometheus exposition are each under 300 lines here, tested against references, and keep the
 SDKs free of transitive code. The statistics in `packages/stats` (about 750 lines) are the
 same trade: a few special functions and tests, checked against published tables, instead of
-a numerics library many times the size.
+a numerics library many times the size. So is `packages/telemetry`: tracing and its OTLP exporter in
+about 750 lines, where the OpenTelemetry SDK would bring dozens of packages to every install.
 
 ## Larger deployments
 

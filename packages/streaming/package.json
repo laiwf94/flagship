@@ -21,6 +21,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@flagship/core": "workspace:*"
+    "@flagship/core": "workspace:*",
+    "@flagship/telemetry": "workspace:*"
   }
 }

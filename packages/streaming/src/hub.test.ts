@@ -1,3 +1,4 @@
+import { SpanKind, SpanStatus, Tracer, type ReadableSpan } from '@flagship/telemetry';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   formatEvent,
@@ -392,5 +393,71 @@ describe('Hub', () => {
     hub.notify('e');
     await hub.settled();
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+describe('Hub tracing', () => {
+  function traced(source: ChangeSource) {
+    const spans: ReadableSpan[] = [];
+    const tracer = new Tracer({
+      processor: {
+        onEnd: (span) => spans.push(span),
+        forceFlush: () => Promise.resolve(),
+        shutdown: () => Promise.resolve(),
+      },
+    });
+    return { spans, tracer, ...hubWith(source, { tracer }) };
+  }
+
+  const PARENT = {
+    traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+    spanId: '00f067aa0ba902b7',
+    sampled: true,
+  };
+
+  it('records a fan-out span under the change trace, with what was sent', async () => {
+    const source = new MemorySource();
+    const { hub, spans } = traced(source);
+    await hub.subscribe(server('a'), new MemorySink(), undefined);
+    await hub.subscribe(client('b'), new MemorySink(), undefined);
+    source.push();
+    source.push();
+    hub.notify('e', PARENT);
+    await hub.settled();
+    expect(spans).toHaveLength(1);
+    expect(spans[0]).toMatchObject({
+      name: 'stream fan-out',
+      kind: SpanKind.CONSUMER,
+      parentSpanId: PARENT.spanId,
+      context: { traceId: PARENT.traceId },
+      attributes: {
+        'flagship.environment_id': 'e',
+        'flagship.streams': 2,
+        'flagship.changes': 2,
+        'flagship.from_version': 3,
+        'flagship.version': 5,
+      },
+    });
+  });
+
+  it('starts its own trace for a resend after lost history, and records failures', async () => {
+    const source = new MemorySource();
+    const { hub, spans, errors } = traced(source);
+    await hub.subscribe(server(), new MemorySink(), undefined);
+    source.push();
+    source.pruned = 5;
+    hub.notifyAll();
+    await hub.settled();
+    expect(spans[0]?.parentSpanId).toBeUndefined();
+    expect(spans[0]?.attributes).toMatchObject({
+      'flagship.snapshot': true,
+      'flagship.version': 4,
+    });
+
+    vi.spyOn(source, 'changesSince').mockRejectedValueOnce(new Error('database is down'));
+    hub.notify('e', PARENT);
+    await hub.settled();
+    expect(spans[1]?.status).toEqual({ code: SpanStatus.ERROR, message: 'database is down' });
+    expect(errors).toHaveLength(1);
   });
 });

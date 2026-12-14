@@ -4,6 +4,7 @@ import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyBaseLogger, type FastifyInstance } from 'fastify';
 import { sql } from 'kysely';
 import type { Logger } from 'pino';
+import { Tracer } from '@flagship/telemetry';
 import { requireScopeDeclaration, sessionGuard } from './auth/guard.js';
 import { SignInLimiter } from './auth/ratelimit.js';
 import type { Config } from './config.js';
@@ -35,6 +36,7 @@ import { ExposureQueue, exposureWriter } from './services/exposures.js';
 import { lifecycleCheck } from './services/lifecycle.js';
 import { Scheduler } from './services/schedules.js';
 import { Hub } from './streaming/hub.js';
+import { traceRequests } from './tracing.js';
 import { bootstrapProject } from './services/projects.js';
 import { safeEqual } from './util.js';
 import { bootstrapAdmin } from './services/users.js';
@@ -59,6 +61,10 @@ export interface AppDeps {
   config: Config;
   db: Db;
   logger?: Logger;
+  /** Shared with the database's query tracing; off when left out. */
+  tracer?: Tracer;
+  /** Metrics made before the app, so the tracer's exporter can count into them. */
+  metrics?: Metrics;
   /** Injectable clock for expiry tests. */
   now?: () => Date;
 }
@@ -66,6 +72,7 @@ export interface AppDeps {
 export interface App {
   server: FastifyInstance;
   metrics: Metrics;
+  tracer: Tracer;
   ctx: Context;
   hub: Hub;
   /** Committed changes, for in-process handlers and durable consumers. */
@@ -87,7 +94,8 @@ const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
 export async function buildApp(deps: AppDeps): Promise<App> {
   const { config, db } = deps;
-  const metrics = createMetrics();
+  const metrics = deps.metrics ?? createMetrics();
+  const tracer = deps.tracer ?? new Tracer();
   const now = deps.now ?? (() => new Date());
   const ctx: Context = {
     config,
@@ -117,6 +125,8 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     },
   });
 
+  // First, so every later hook runs inside the request's span.
+  traceRequests(server, tracer);
   server.decorateRequest('user', null);
   server.decorateRequest('session', null);
   server.decorateRequest('apiToken', null);
@@ -255,6 +265,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     cache,
     metrics,
     logger,
+    tracer,
     heartbeatMs: config.heartbeatSeconds * 1000,
     maxStreams: config.maxStreams,
     maxStreamsPerKey: config.maxStreamsPerKey,
@@ -343,6 +354,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
   return {
     server,
     metrics,
+    tracer,
     ctx,
     hub,
     events,

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { own, rulesetChecksum, type Flag, type Ruleset, type Segment } from '@flagship/core';
+import { currentTraceparent } from '@flagship/telemetry';
 import { sql } from 'kysely';
 import type { Db } from '../db/database.js';
 import type { ManagedBy } from '../db/schema.js';
@@ -210,6 +211,9 @@ export async function recordChange(
     .where('environment_id', '=', environmentId)
     .where('version', '<=', version - retention)
     .execute();
-  await sql`SELECT pg_notify(${CHANGES_CHANNEL}, ${`${environmentId}:${version}`})`.execute(trx);
+  // The change's trace rides along, so every instance's fan-out joins it.
+  const traceparent = currentTraceparent();
+  const payload = `${environmentId}:${version}${traceparent === undefined ? '' : `:${traceparent}`}`;
+  await sql`SELECT pg_notify(${CHANGES_CHANNEL}, ${payload})`.execute(trx);
   return version;
 }

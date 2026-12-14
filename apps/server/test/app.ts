@@ -1,3 +1,4 @@
+import type { Tracer } from '@flagship/telemetry';
 import type { Logger } from 'pino';
 import { buildApp, type App } from '../src/app.js';
 import { loadConfig, type Config } from '../src/config.js';
@@ -18,10 +19,14 @@ export interface TestApp {
 /** A migrated database of its own and an app on top of it, with captured logs. */
 export async function testApp(
   overrides: Partial<Config> = {},
-  extra: { now?: () => Date } = {},
+  extra: { now?: () => Date; tracer?: Tracer } = {},
 ): Promise<TestApp> {
   const { url, drop } = await createTestDatabase();
-  const { db } = createDatabase({ url, maxConnections: 10 });
+  const { db } = createDatabase({
+    url,
+    maxConnections: 10,
+    ...(extra.tracer ? { tracer: extra.tracer } : {}),
+  });
   await migrate(db);
   const logs: string[] = [];
   const logger = createLogger('info', {
@@ -30,7 +35,13 @@ export async function testApp(
     },
   });
   const config = { ...loadConfig({ FLAGSHIP_DATABASE_URL: url }), ...overrides };
-  const app = await buildApp({ config, db, logger, ...(extra.now ? { now: extra.now } : {}) });
+  const app = await buildApp({
+    config,
+    db,
+    logger,
+    ...(extra.now ? { now: extra.now } : {}),
+    ...(extra.tracer ? { tracer: extra.tracer } : {}),
+  });
   return {
     app,
     db,

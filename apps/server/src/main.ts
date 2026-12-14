@@ -2,6 +2,8 @@ import { buildApp } from './app.js';
 import { ConfigError, loadConfig } from './config.js';
 import { createDatabase, migrate } from './db/database.js';
 import { createLogger } from './log.js';
+import { createMetrics } from './metrics.js';
+import { createTracer } from './tracing.js';
 
 /**
  * flagship server.
@@ -39,6 +41,10 @@ import { createLogger } from './log.js';
  *   FLAGSHIP_WEBHOOK_POLL_MS       fallback poll for due webhook retries (1000)
  *   FLAGSHIP_WEBHOOK_RETENTION_DAYS finished webhook deliveries kept for (30)
  *   FLAGSHIP_WEBHOOK_ALLOWED_TARGETS private receivers allowed anyway: IPs, CIDRs or host names
+ *   FLAGSHIP_OTLP_ENDPOINT         OpenTelemetry collector base URL for traces over OTLP/HTTP JSON (off)
+ *   FLAGSHIP_OTLP_HEADERS          headers for the collector, name=value, comma separated
+ *   FLAGSHIP_TRACE_SAMPLE_RATIO    share of new traces recorded, 0 to 1 (1)
+ *   FLAGSHIP_SERVICE_NAME          service.name on exported traces (flagship)
  */
 async function main(): Promise<void> {
   let config;
@@ -53,7 +59,10 @@ async function main(): Promise<void> {
   }
 
   const logger = createLogger(config.logLevel);
+  const metrics = createMetrics();
+  const tracer = createTracer(config, { metrics, logger });
   const { db } = createDatabase({
+    tracer,
     url: config.databaseUrl,
     maxConnections: config.dbPoolSize,
     onConnectionError: (err) => {
@@ -61,7 +70,7 @@ async function main(): Promise<void> {
     },
   });
   await migrate(db);
-  const app = await buildApp({ config, db, logger });
+  const app = await buildApp({ config, db, logger, metrics, tracer });
   await app.server.listen({ host: config.host, port: config.port });
 
   let stopping = false;
@@ -77,6 +86,7 @@ async function main(): Promise<void> {
     app
       .close()
       .then(() => db.destroy())
+      .then(() => tracer.shutdown())
       .then(() => process.exit(0))
       .catch((err: unknown) => {
         logger.error({ err }, 'error during shutdown');

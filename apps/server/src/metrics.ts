@@ -298,6 +298,13 @@ export function createMetrics() {
         ['kind'],
       ),
     ),
+    traceSpans: registry.register(
+      new Counter(
+        'flagship_trace_spans_total',
+        'Spans sent to the OTLP collector, by outcome: exported, rejected by the collector, dropped when the queue was full, or failed after retries.',
+        ['result'],
+      ),
+    ),
   };
 }
 

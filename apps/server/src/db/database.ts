@@ -1,6 +1,8 @@
 import { Kysely, PostgresDialect } from 'kysely';
 import { Migrator, type MigrationResultSet } from 'kysely/migration';
 import pg from 'pg';
+import type { Tracer } from '@flagship/telemetry';
+import { queryTracer } from '../tracing.js';
 import { migrations } from './migrations.js';
 import type { Database } from './schema.js';
 
@@ -18,6 +20,8 @@ export interface DatabaseOptions {
    * checked out, for example in the middle of a transaction.
    */
   onConnectionError?: (err: Error) => void;
+  /** Records queries made inside traced requests as spans. */
+  tracer?: Tracer;
 }
 
 export function createDatabase(options: DatabaseOptions): { db: Db; pool: pg.Pool } {
@@ -45,7 +49,14 @@ export function createDatabase(options: DatabaseOptions): { db: Db; pool: pg.Poo
   pool.on('release', (_err, client) => {
     client.removeListener('error', report);
   });
-  return { db: new Kysely<Database>({ dialect: new PostgresDialect({ pool }) }), pool };
+  const log = options.tracer === undefined ? undefined : queryTracer(options.tracer);
+  return {
+    db: new Kysely<Database>({
+      dialect: new PostgresDialect({ pool }),
+      ...(log === undefined ? {} : { log }),
+    }),
+    pool,
+  };
 }
 
 /**

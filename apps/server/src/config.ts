@@ -58,6 +58,30 @@ const schema = z
     FLAGSHIP_WEBHOOK_CONCURRENCY: int(1, 100, 8),
     FLAGSHIP_WEBHOOK_POLL_MS: int(100, 60_000, 1000),
     FLAGSHIP_WEBHOOK_RETENTION_DAYS: int(1, 365, 30),
+    FLAGSHIP_OTLP_ENDPOINT: z
+      .url()
+      .regex(/^https?:\/\//, 'must be an http:// or https:// URL')
+      .optional()
+      .or(z.literal('').transform(() => undefined)),
+    FLAGSHIP_OTLP_HEADERS: z
+      .string()
+      .optional()
+      .transform((v, ctx) => {
+        const headers: Record<string, string> = {};
+        for (const pair of (v ?? '').split(',')) {
+          if (pair.trim() === '') continue;
+          const at = pair.indexOf('=');
+          const name = at < 0 ? '' : pair.slice(0, at).trim().toLowerCase();
+          if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name)) {
+            ctx.addIssue({ code: 'custom', message: `"${pair.trim()}" is not name=value` });
+            continue;
+          }
+          headers[name] = pair.slice(at + 1).trim();
+        }
+        return headers;
+      }),
+    FLAGSHIP_TRACE_SAMPLE_RATIO: z.coerce.number().min(0).max(1).default(1),
+    FLAGSHIP_SERVICE_NAME: z.string().min(1).max(128).default('flagship'),
     FLAGSHIP_WEBHOOK_ALLOWED_TARGETS: z
       .string()
       .optional()
@@ -129,6 +153,14 @@ export interface Config {
    * addresses, CIDR ranges or exact host names.
    */
   webhookAllowedTargets: string[];
+  /** OpenTelemetry collector to send traces to over OTLP/HTTP; tracing is off without one. */
+  otlpEndpoint: string | undefined;
+  /** Headers for the collector, such as its authorization. */
+  otlpHeaders: Record<string, string>;
+  /** Share of new traces recorded; traces joined from a caller follow its sampled flag. */
+  traceSampleRatio: number;
+  /** service.name on exported traces. */
+  serviceName: string;
 }
 
 export class ConfigError extends Error {
@@ -180,5 +212,9 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     webhookPollMs: c.FLAGSHIP_WEBHOOK_POLL_MS,
     webhookRetentionDays: c.FLAGSHIP_WEBHOOK_RETENTION_DAYS,
     webhookAllowedTargets: c.FLAGSHIP_WEBHOOK_ALLOWED_TARGETS,
+    otlpEndpoint: c.FLAGSHIP_OTLP_ENDPOINT,
+    otlpHeaders: c.FLAGSHIP_OTLP_HEADERS,
+    traceSampleRatio: c.FLAGSHIP_TRACE_SAMPLE_RATIO,
+    serviceName: c.FLAGSHIP_SERVICE_NAME,
   };
 }

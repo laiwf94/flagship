@@ -1,4 +1,5 @@
 import type { Flag, Segment } from '@flagship/core';
+import { SpanKind, type Span, type SpanContext, type Tracer } from '@flagship/telemetry';
 
 export type KeyKind = 'server' | 'client';
 
@@ -51,6 +52,11 @@ export interface HubLogger {
 export interface HubOptions {
   source: ChangeSource;
   logger: HubLogger;
+  /**
+   * Records a span for each catch-up that reaches subscribers, as a child of
+   * the context passed to notify(), such as the request that made the change.
+   */
+  tracer?: Tracer;
   heartbeatMs: number;
   maxStreams: number;
   maxStreamsPerKey: number;
@@ -178,9 +184,12 @@ export class Hub {
     this.heartbeat.unref();
   }
 
-  /** The source may have changes for this environment: send them. */
-  notify(environmentId: string): void {
-    if (this.subscribers.has(environmentId)) this.enqueue(environmentId);
+  /**
+   * The source may have changes for this environment: send them. `parent` is
+   * the trace the change belongs to, if it came with one.
+   */
+  notify(environmentId: string, parent?: SpanContext): void {
+    if (this.subscribers.has(environmentId)) this.enqueue(environmentId, parent);
   }
 
   /** Anything may have changed (the hub lost touch with its source): catch everyone up. */
@@ -194,10 +203,10 @@ export class Hub {
   }
 
   /** Serialises catch-up per environment so events go out in version order. */
-  private enqueue(environmentId: string): void {
+  private enqueue(environmentId: string, parent?: SpanContext): void {
     const previous = this.queues.get(environmentId) ?? Promise.resolve();
     const next = previous
-      .then(() => this.catchUp(environmentId))
+      .then(() => this.tracedCatchUp(environmentId, parent))
       .catch((err: unknown) => {
         this.options.logger.error({ err, environmentId }, 'stream catch-up failed');
       });
@@ -207,8 +216,28 @@ export class Hub {
     });
   }
 
-  private async catchUp(environmentId: string): Promise<void> {
+  private async tracedCatchUp(environmentId: string, parent?: SpanContext): Promise<void> {
+    const tracer = this.options.tracer;
+    if (tracer === undefined || !tracer.enabled) return this.catchUp(environmentId);
+    // No parent: a catch-up after a reconnect, or an untraced change, starts its own trace.
+    const span = tracer.startSpan('stream fan-out', {
+      kind: SpanKind.CONSUMER,
+      parent: parent ?? null,
+      attributes: { 'flagship.environment_id': environmentId },
+    });
+    try {
+      await tracer.run(span, () => this.catchUp(environmentId, span));
+    } catch (err) {
+      span.recordException(err);
+      throw err;
+    } finally {
+      span.end();
+    }
+  }
+
+  private async catchUp(environmentId: string, span?: Span): Promise<void> {
     const set = this.subscribers.get(environmentId);
+    span?.setAttribute('flagship.streams', set?.size ?? 0);
     if (set === undefined || set.size === 0) return;
     // A loop rather than Math.min(...spread): spreading tens of thousands of
     // subscribers as call arguments can overflow the stack.
@@ -223,7 +252,15 @@ export class Hub {
       const snapshot = await this.options.source.snapshot(environmentId);
       for (const s of set) this.sendSnapshot(s, snapshot);
       this.broadcastVersion.set(environmentId, snapshot.version);
+      span?.setAttributes({ 'flagship.snapshot': true, 'flagship.version': snapshot.version });
       return;
+    }
+    span?.setAttribute('flagship.changes', changes.length);
+    if (changes.length > 0) {
+      span?.setAttributes({
+        'flagship.from_version': from,
+        'flagship.version': changes[changes.length - 1]?.version ?? from,
+      });
     }
     for (const change of changes) {
       // Dropping a slow stream deletes it from the set, which a Set's
