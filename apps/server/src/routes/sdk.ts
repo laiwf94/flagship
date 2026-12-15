@@ -284,6 +284,7 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
             : await changedSince(snapshot, since, base, flags, text, context, include);
         if (delta !== undefined) {
           deps.metrics.evaluationAnswers.inc({ kind: 'delta' });
+          request.deltaAnswer = true;
           return {
             version: snapshot.version,
             from: since,

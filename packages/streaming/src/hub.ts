@@ -44,6 +44,11 @@ export interface ChangeSource {
 
 export type StreamEvent = 'put' | 'patch' | 'version';
 export type DropReason = 'slow' | 'revoked' | 'gone';
+/**
+ * How a catch-up that had subscribers ended: it sent changes, resent the
+ * snapshot because the changes were no longer on record, or failed.
+ */
+export type FanOutResult = 'changes' | 'snapshot' | 'error';
 
 export interface HubLogger {
   error(obj: object, msg: string): void;
@@ -66,6 +71,13 @@ export interface HubOptions {
   onEvent?: (event: StreamEvent) => void;
   /** Called for every stream the hub closes on its own, for metrics. */
   onDrop?: (reason: DropReason) => void;
+  /**
+   * Called after each catch-up that wrote to streams or failed, with the
+   * seconds from notify() to its last write: time queued behind the previous
+   * catch-up for the environment, the read of the changes and every write.
+   * A catch-up with nothing to send is not reported.
+   */
+  onFanOut?: (seconds: number, result: FanOutResult) => void;
   /**
    * Called when an environment gets its first stream (true) or loses its
    * last one (false), so a relay can hold one upstream subscription per
@@ -103,6 +115,9 @@ export function formatEvent(event: string, id: number, data: unknown): string {
 function formatRaw(event: string, id: number, json: string): string {
   return `id: ${id}\nevent: ${event}\ndata: ${json}\n\n`;
 }
+
+/** What one catch-up did; `idle` when it had no subscribers or nothing new. */
+type CatchUp = Exclude<FanOutResult, 'error'> | 'idle';
 
 /** The heartbeat comment, encoded once for every stream. */
 const PING = Buffer.from(': ping\n\n');
@@ -205,18 +220,26 @@ export class Hub {
   /** Serialises catch-up per environment so events go out in version order. */
   private enqueue(environmentId: string, parent?: SpanContext): void {
     const previous = this.queues.get(environmentId) ?? Promise.resolve();
+    const onFanOut = this.options.onFanOut;
+    const start = onFanOut === undefined ? 0 : performance.now();
     const next = previous
       .then(() => this.tracedCatchUp(environmentId, parent))
-      .catch((err: unknown) => {
-        this.options.logger.error({ err, environmentId }, 'stream catch-up failed');
-      });
+      .then(
+        (result) => {
+          if (result !== 'idle') onFanOut?.((performance.now() - start) / 1000, result);
+        },
+        (err: unknown) => {
+          onFanOut?.((performance.now() - start) / 1000, 'error');
+          this.options.logger.error({ err, environmentId }, 'stream catch-up failed');
+        },
+      );
     this.queues.set(environmentId, next);
     void next.finally(() => {
       if (this.queues.get(environmentId) === next) this.queues.delete(environmentId);
     });
   }
 
-  private async tracedCatchUp(environmentId: string, parent?: SpanContext): Promise<void> {
+  private async tracedCatchUp(environmentId: string, parent?: SpanContext): Promise<CatchUp> {
     const tracer = this.options.tracer;
     if (tracer === undefined || !tracer.enabled) return this.catchUp(environmentId);
     // No parent: a catch-up after a reconnect, or an untraced change, starts its own trace.
@@ -226,7 +249,7 @@ export class Hub {
       attributes: { 'flagship.environment_id': environmentId },
     });
     try {
-      await tracer.run(span, () => this.catchUp(environmentId, span));
+      return await tracer.run(span, () => this.catchUp(environmentId, span));
     } catch (err) {
       span.recordException(err);
       throw err;
@@ -235,10 +258,10 @@ export class Hub {
     }
   }
 
-  private async catchUp(environmentId: string, span?: Span): Promise<void> {
+  private async catchUp(environmentId: string, span?: Span): Promise<CatchUp> {
     const set = this.subscribers.get(environmentId);
     span?.setAttribute('flagship.streams', set?.size ?? 0);
-    if (set === undefined || set.size === 0) return;
+    if (set === undefined || set.size === 0) return 'idle';
     // A loop rather than Math.min(...spread): spreading tens of thousands of
     // subscribers as call arguments can overflow the stack.
     let from = this.broadcastVersion.get(environmentId);
@@ -253,7 +276,7 @@ export class Hub {
       for (const s of set) this.sendSnapshot(s, snapshot);
       this.broadcastVersion.set(environmentId, snapshot.version);
       span?.setAttributes({ 'flagship.snapshot': true, 'flagship.version': snapshot.version });
-      return;
+      return 'snapshot';
     }
     span?.setAttribute('flagship.changes', changes.length);
     if (changes.length > 0) {
@@ -268,6 +291,7 @@ export class Hub {
       for (const s of set) this.deliver(s, change);
       this.broadcastVersion.set(environmentId, change.version);
     }
+    return changes.length > 0 ? 'changes' : 'idle';
   }
 
   private deliver(s: Subscriber, change: Change): void {

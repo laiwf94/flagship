@@ -13,7 +13,7 @@ import type { Db } from './db/database.js';
 import { EventBus, EVENTS_CHANNEL } from './events.js';
 import { AppError, errorHandler, sendError } from './errors.js';
 import { createLogger } from './log.js';
-import { createMetrics, type Metrics } from './metrics.js';
+import { createMetrics, observeRequest, type Metrics } from './metrics.js';
 import { API_VERSION, ApiCatalog, operations } from './openapi.js';
 import { sessionRoutes } from './routes/session.js';
 import { changeRequestRoutes } from './routes/changeRequests.js';
@@ -52,8 +52,12 @@ import { FileSnapshotStore, PostgresSnapshotStore } from './storage/store.js';
 
 declare module 'fastify' {
   interface FastifyContextConfig {
-    /** Long-lived streaming route: excluded from the latency histogram. */
+    /** Long-lived streaming route: excluded from the latency histograms. */
     stream?: boolean;
+  }
+  interface FastifyRequest {
+    /** Set by /sdk/v1/evaluate when it answers with a delta, for its latency histogram. */
+    deltaAnswer: boolean;
   }
 }
 
@@ -130,6 +134,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
   server.decorateRequest('user', null);
   server.decorateRequest('session', null);
   server.decorateRequest('apiToken', null);
+  server.decorateRequest('deltaAnswer', false);
   await server.register(cookie);
   server.setErrorHandler(errorHandler);
   const uiDir = config.adminUiDir;
@@ -173,11 +178,14 @@ export async function buildApp(deps: AppDeps): Promise<App> {
   });
 
   server.addHook('onResponse', async (request, reply) => {
-    const route = request.routeOptions.url ?? 'unmatched';
-    metrics.httpRequests.inc({ method: request.method, route, status: String(reply.statusCode) });
-    if (request.routeOptions.config.stream !== true) {
-      metrics.httpDuration.observe(reply.elapsedTime / 1000, { route });
-    }
+    observeRequest(metrics, {
+      method: request.method,
+      route: request.routeOptions.url,
+      status: reply.statusCode,
+      seconds: reply.elapsedTime / 1000,
+      stream: request.routeOptions.config.stream === true,
+      delta: request.deltaAnswer,
+    });
   });
 
   server.get('/healthz', async () => ({ status: 'ok' }));

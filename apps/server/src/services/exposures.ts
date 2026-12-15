@@ -163,9 +163,13 @@ export class ExposureQueue {
     if (this.pending.size === 0) return;
     const batch = [...this.pending.values()];
     this.pending = new Map();
+    const start = performance.now();
+    const seconds = () => (performance.now() - start) / 1000;
     try {
       await this.o.write(batch);
+      this.o.metrics.flushDuration.observe(seconds(), { queue: 'exposures', result: 'ok' });
     } catch (err) {
+      this.o.metrics.flushDuration.observe(seconds(), { queue: 'exposures', result: 'error' });
       this.o.logger.warn({ err, rows: batch.length }, 'exposure flush failed; will retry');
       for (const r of batch) this.add(r);
     }

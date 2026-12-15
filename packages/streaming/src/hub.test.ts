@@ -386,6 +386,49 @@ describe('Hub', () => {
     }
   });
 
+  it('times each fan-out from notify to its last write, including time queued', async () => {
+    const source = new MemorySource();
+    const fanOuts: [number, string][] = [];
+    const { hub } = hubWith(source, { onFanOut: (s, r) => fanOuts.push([s, r]) });
+    // Nobody to send to: nothing is timed.
+    hub.notify('e');
+    await hub.settled();
+    expect(fanOuts).toEqual([]);
+    const sink = new MemorySink();
+    await hub.subscribe(server(), sink, undefined);
+
+    // The second catch-up waits for the first, whose read is held for 30 ms.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const real = source.changesSince.bind(source);
+    source.changesSince = async (id, version) => {
+      await held;
+      return real(id, version);
+    };
+    source.push();
+    hub.notify('e');
+    source.push();
+    hub.notify('e');
+    setTimeout(release, 30);
+    await hub.settled();
+    // The first sent both changes, so the second had nothing left to send.
+    expect(fanOuts.map(([, r]) => r)).toEqual(['changes']);
+    expect(fanOuts[0]?.[0]).toBeGreaterThanOrEqual(0.025);
+    expect(fanOuts[0]?.[0]).toBeLessThan(5);
+    expect(sink.ids()).toEqual([3, 4, 5]);
+
+    source.changesSince = real;
+    source.pruned = 10;
+    source.version = 12;
+    hub.notify('e');
+    await hub.settled();
+    source.changesSince = () => Promise.reject(new Error('read failed'));
+    hub.notify('e');
+    await hub.settled();
+    expect(fanOuts.map(([, r]) => r)).toEqual(['changes', 'snapshot', 'error']);
+    for (const [seconds] of fanOuts) expect(seconds).toBeGreaterThanOrEqual(0);
+  });
+
   it('notifies nobody for an environment without streams', async () => {
     const source = new MemorySource();
     const spy = vi.spyOn(source, 'changesSince');

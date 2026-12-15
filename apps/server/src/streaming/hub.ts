@@ -88,6 +88,9 @@ export class Hub extends StreamHub {
       onDrop: (reason) => {
         o.metrics.streamDrops.inc({ reason });
       },
+      onFanOut: (seconds, result) => {
+        o.metrics.fanOutDuration.observe(seconds, { result });
+      },
     });
     o.metrics.streams.collect(() => {
       const counts = this.counts();

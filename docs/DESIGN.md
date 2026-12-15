@@ -2210,6 +2210,47 @@ collector's `partialSuccess`), `dropped` and `failed`, and a failing collector i
 most once a minute. Shutdown sends what is queued, cutting retry waits short. Each span holds
 at most 64 attributes and 32 events, with string values cut at 2,048 characters.
 
+## Latency histograms
+
+`/metrics` has one latency histogram per path an operator would put an objective on, each
+with its own buckets, because one set of bounds can't resolve both an evaluation in tens of
+microseconds and a fan-out to tens of thousands of streams in hundreds of milliseconds. The
+bounds and objectives live in `LATENCY_BUCKETS` and `LATENCY_OBJECTIVES` in
+`apps/server/src/metrics.ts`:
+
+| Histogram                                                 | Labels            | Buckets (seconds)  | Objective     |
+| --------------------------------------------------------- | ----------------- | ------------------ | ------------- |
+| `flagship_admin_request_duration_seconds`                 | `method`, `route` | 0.0025 to 5, 11    | 99% in 250 ms |
+| `flagship_evaluate_duration_seconds` (`/sdk/v1/evaluate`) | `answer`          | 0.0001 to 0.25, 11 | 99% in 25 ms  |
+| `flagship_ingest_duration_seconds` (`/sdk/v1/events`)     | `result`          | 0.0001 to 0.25, 11 | 99% in 25 ms  |
+| `flagship_ingest_flush_duration_seconds`                  | `queue`, `result` | 0.005 to 25, 12    | 99% in 5 s    |
+| `flagship_sse_fanout_duration_seconds`                    | `result`          | 0.0005 to 2.5, 12  | 99% in 500 ms |
+
+- **Admin API**: every `/api` route except streams, from the request arriving to the response
+  being sent (Fastify's `elapsedTime`), labelled by the route pattern, never the path, so
+  series stay bounded by the routes that exist.
+- **Evaluate**: `answer` is `full`, `delta` (the handler marks the request when it answers with
+  changed flags only) or `error` for any 4xx or 5xx.
+- **Ingestion**: `result` is `accepted`, `refused` (429, a queue was full) or `error`. Each
+  flush of the exposure or experiment queue to Postgres is timed separately, by `queue`
+  (`exposures`, `experiments`) and `result` (`ok`, `error`); an empty queue is not a flush.
+- **Fan-out**: the hub in `@flagship/streaming` reports each catch-up that wrote to streams or
+  failed, timed from `notify()` to its last write. That includes time queued behind the
+  previous catch-up for the same environment, the read of `ruleset_changes` and every write,
+  so it is what a change costs this instance after Postgres delivers the NOTIFY. `result` is
+  `changes`, `snapshot` (history was pruned and everyone got a `put`) or `error`. A catch-up
+  that found nothing new is not counted. The cost is two `performance.now()` calls per
+  catch-up, not per stream.
+
+`flagship_http_request_duration_seconds{route}` still covers every non-stream route with
+general-purpose bounds. A unit test checks every list: positive, strictly increasing, 8 to 12
+bounds (each label set costs one series per bound plus three), no step wider than 2.5 times
+the one before, a bound exactly at the objective with at least four below it, and a range of
+at least 20 times below and 4 times above the objective. It also checks that `/metrics`
+prints every bound in order and that the measurements in [Benchmarks](#benchmarks) fall
+inside the ranges. A test against Postgres drives each path and reads the series back from
+`/metrics`.
+
 ## When things fail
 
 ### On the server

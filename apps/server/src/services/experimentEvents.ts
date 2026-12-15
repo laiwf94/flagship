@@ -196,9 +196,13 @@ export class ExperimentEventQueue {
     const conversions = [...this.conversions.values()];
     this.exposures = new Map();
     this.conversions = new Map();
+    const start = performance.now();
+    const seconds = () => (performance.now() - start) / 1000;
     try {
       await this.o.write({ exposures, conversions, receivedAt: this.o.now() });
+      this.o.metrics.flushDuration.observe(seconds(), { queue: 'experiments', result: 'ok' });
     } catch (err) {
+      this.o.metrics.flushDuration.observe(seconds(), { queue: 'experiments', result: 'error' });
       this.o.logger.warn(
         { err, exposures: exposures.length, conversions: conversions.length },
         'experiment event flush failed; will retry',

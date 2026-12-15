@@ -170,6 +170,38 @@ export class Registry {
   }
 }
 
+/**
+ * Bucket upper bounds, in seconds, for the latency histograms. Each list
+ * spans from well under the path's typical latency to well past its
+ * objective below, and has a bound at the objective itself so an alert can
+ * read the share of requests over it straight from one bucket. A test checks
+ * all of that, so changing a list cannot quietly break a dashboard.
+ */
+export const LATENCY_BUCKETS = {
+  /** Admin API calls: mostly one transaction, a few milliseconds. */
+  admin: [0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5],
+  /** /sdk/v1/evaluate: one in-memory evaluation of every flag, tens of microseconds. */
+  evaluate: [0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25],
+  /** One change from notify to its last stream write, which grows with the streams held. */
+  fanOut: [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5],
+  /** /sdk/v1/events: validating a batch and adding it to the in-memory queues. */
+  ingest: [0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25],
+  /** Writing a queue of exposures or experiment events to Postgres. */
+  flush: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25],
+} as const satisfies Record<string, readonly number[]>;
+
+/**
+ * Latency objectives, in seconds, that the alert rules use: the time under
+ * which the given share of each path should finish.
+ */
+export const LATENCY_OBJECTIVES = {
+  admin: { seconds: 0.25, share: 0.99 },
+  evaluate: { seconds: 0.025, share: 0.99 },
+  fanOut: { seconds: 0.5, share: 0.99 },
+  ingest: { seconds: 0.025, share: 0.99 },
+  flush: { seconds: 5, share: 0.99 },
+} as const satisfies Record<keyof typeof LATENCY_BUCKETS, { seconds: number; share: number }>;
+
 /** The metrics the server records. One instance per app, so tests don't share counters. */
 export function createMetrics() {
   const registry = new Registry();
@@ -188,6 +220,46 @@ export function createMetrics() {
         'HTTP request latency by route, excluding streams.',
         [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5],
         ['route'],
+      ),
+    ),
+    adminDuration: registry.register(
+      new Histogram(
+        'flagship_admin_request_duration_seconds',
+        'Admin API latency (/api), from the request arriving to the response being sent, by method and route.',
+        LATENCY_BUCKETS.admin,
+        ['method', 'route'],
+      ),
+    ),
+    evaluateDuration: registry.register(
+      new Histogram(
+        'flagship_evaluate_duration_seconds',
+        '/sdk/v1/evaluate latency by answer: full, delta, or error for a refused request.',
+        LATENCY_BUCKETS.evaluate,
+        ['answer'],
+      ),
+    ),
+    ingestDuration: registry.register(
+      new Histogram(
+        'flagship_ingest_duration_seconds',
+        '/sdk/v1/events latency by outcome: accepted, refused (a queue was full) or error.',
+        LATENCY_BUCKETS.ingest,
+        ['result'],
+      ),
+    ),
+    flushDuration: registry.register(
+      new Histogram(
+        'flagship_ingest_flush_duration_seconds',
+        'Time to write a queue of SDK events to Postgres, by queue (exposures or experiments) and outcome (ok or error).',
+        LATENCY_BUCKETS.flush,
+        ['queue', 'result'],
+      ),
+    ),
+    fanOutDuration: registry.register(
+      new Histogram(
+        'flagship_sse_fanout_duration_seconds',
+        "Time from a change notification to its last write to this instance's streams, by result: changes, snapshot (resent in full) or error.",
+        LATENCY_BUCKETS.fanOut,
+        ['result'],
       ),
     ),
     streams: registry.register(
@@ -309,3 +381,39 @@ export function createMetrics() {
 }
 
 export type Metrics = ReturnType<typeof createMetrics>;
+
+/** What the onResponse hook knows about one finished request. */
+export interface FinishedRequest {
+  method: string;
+  /** The matched route pattern, such as `/api/projects/:project`, or undefined when none matched. */
+  route: string | undefined;
+  status: number;
+  seconds: number;
+  /** Long-lived stream: its duration is the stream's life, not a latency. */
+  stream: boolean;
+  /** Set by the evaluate handler when it answered with a delta. */
+  delta: boolean;
+}
+
+export const EVALUATE_ROUTE = '/sdk/v1/evaluate';
+export const INGEST_ROUTE = '/sdk/v1/events';
+
+/** Records one finished request in the request counter and the latency histograms it belongs to. */
+export function observeRequest(metrics: Metrics, r: FinishedRequest): void {
+  const route = r.route ?? 'unmatched';
+  metrics.httpRequests.inc({ method: r.method, route, status: String(r.status) });
+  if (r.stream) return;
+  metrics.httpDuration.observe(r.seconds, { route });
+  const ok = r.status < 400;
+  if (route.startsWith('/api/')) {
+    metrics.adminDuration.observe(r.seconds, { method: r.method, route });
+  } else if (route === EVALUATE_ROUTE) {
+    metrics.evaluateDuration.observe(r.seconds, {
+      answer: !ok ? 'error' : r.delta ? 'delta' : 'full',
+    });
+  } else if (route === INGEST_ROUTE) {
+    metrics.ingestDuration.observe(r.seconds, {
+      result: ok ? 'accepted' : r.status === 429 ? 'refused' : 'error',
+    });
+  }
+}
