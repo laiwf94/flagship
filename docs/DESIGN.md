@@ -2511,7 +2511,11 @@ service on crafted patterns, and a `__proto__` key that bypassed the matcher cac
 used by ESLint and Testcontainers), with the new package they need, path-scurry, and
 cross-spawn 7.1.1 (command injection through batch files and through commands that are not a
 plain program name or path, on Windows; dev only, via ESLint). react-router is pinned at 7.18.5, past the
-route-matching denial of service and the prototype pollution in its vendored turbo-stream.
+route-matching denial of service and the prototype pollution in its vendored turbo-stream. Outside
+the window and taken the usual way: Vite 8.3.8 (its dev server, exposed on the network,
+served files outside the project; we only build with it), and semver 6.3.2 / 7.8.6 (regular
+expression denial of service on crafted version ranges; dev only, via Babel and
+typescript-eslint).
 
 Not dependencies, on purpose: the MurmurHash, semver parser, regex engine, SSE parser and
 Prometheus exposition are each under 300 lines here, tested against references, and keep the
