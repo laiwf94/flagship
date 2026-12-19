@@ -190,4 +190,50 @@ describe('Node SDK against the real server', () => {
       await poller.close();
     }
   });
+
+  it('shows each SDK instance on the connected SDKs listing, with the ruleset it uses', async () => {
+    const list = async () => {
+      const res = await admin.request('GET', `${P}/environments/production/sdk-instances`);
+      expect(res.statusCode, res.body).toBe(200);
+      return res.json<{
+        rulesetVersion: number;
+        instances: {
+          id: string;
+          sdk: string;
+          connection: string;
+          rulesetVersion: number | null;
+          state: string;
+          rulesetLagging: boolean;
+        }[];
+      }>();
+    };
+    await until(() => sdk.heartbeats >= 1);
+    const poller = new FlagshipClient({
+      sdkKey,
+      baseUrl,
+      streaming: false,
+      pollIntervalMs: 20,
+      sendExposures: false,
+    });
+    try {
+      expect(await poller.ready()).toBe(true);
+      await until(() => poller.heartbeats >= 1);
+      const view = await list();
+      const byId = new Map(view.instances.map((i) => [i.id, i]));
+      expect(byId.get(sdk.instanceId)).toMatchObject({
+        sdk: 'node',
+        connection: 'stream',
+        state: 'connected',
+        rulesetLagging: false,
+      });
+      expect(byId.get(poller.instanceId)).toMatchObject({
+        sdk: 'node',
+        connection: 'poll',
+        rulesetVersion: poller.version,
+        state: 'connected',
+      });
+    } finally {
+      await poller.close();
+    }
+  });
 });

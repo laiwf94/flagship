@@ -14,6 +14,7 @@
     { "name": "flags" },
     { "name": "meta" },
     { "name": "projects" },
+    { "name": "sdk-instances" },
     { "name": "segments" },
     { "name": "session" },
     { "name": "tokens" },
@@ -897,6 +898,43 @@
         },
         "security": [{ "session": [] }, { "token": ["flags:read"] }],
         "x-flagship-scope": "flags:read",
+        "x-flagship-role": "viewer"
+      }
+    },
+    "/projects/{project}/environments/{environment}/sdk-instances": {
+      "get": {
+        "operationId": "listSdkInstances",
+        "summary": "SDK instances connected to an environment, with the stale, lagging and outdated ones marked",
+        "tags": ["sdk-instances"],
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Key" }
+          },
+          {
+            "name": "environment",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Key" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "default": 1000, "type": "integer", "minimum": 1, "maximum": 5000 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        },
+        "security": [{ "session": [] }, { "token": ["projects:read"] }],
+        "x-flagship-scope": "projects:read",
         "x-flagship-role": "viewer"
       }
     },

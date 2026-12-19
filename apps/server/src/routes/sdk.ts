@@ -30,6 +30,7 @@ import { AppError, parse } from '../errors.js';
 import { nativeSha256 } from '../services/rulesets.js';
 import type { ExperimentEventQueue } from '../services/experimentEvents.js';
 import type { ExposureQueue } from '../services/exposures.js';
+import type { SdkInstanceQueue } from '../services/sdkInstances.js';
 import type { Hub } from '../streaming/hub.js';
 import type { Snapshot, SnapshotBuilder } from '../storage/builder.js';
 
@@ -38,7 +39,10 @@ export interface SdkDeps {
   hub: Hub;
   exposures: ExposureQueue;
   experiments: ExperimentEventQueue;
+  instances: SdkInstanceQueue;
   metrics: Metrics;
+  /** The heartbeat interval SDKs are asked to keep. */
+  heartbeatSeconds: number;
 }
 
 const evaluateBody = z.strictObject({ context: contextSchema });
@@ -120,6 +124,37 @@ const eventsBody = z
     },
     { message: `between 1 and ${MAX_EVENTS} items in all` },
   );
+
+/** Instances in one heartbeat request: one from an SDK, many from a relay. */
+const MAX_HEARTBEATS = 500;
+
+/**
+ * Each instance reports which SDK and version it is, its runtime, how it
+ * receives changes and the ruleset version it evaluates with. A relay may
+ * send the heartbeats of every SDK behind it with the same key at once.
+ */
+const heartbeatBody = z.strictObject({
+  instances: z
+    .array(
+      z.strictObject({
+        id: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/, 'must be 8 to 64 letters, digits, - or _'),
+        sdk: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/, 'must be a lowercase SDK name'),
+        version: z.string().regex(/^[0-9A-Za-z.+-]{1,64}$/, 'must be a version'),
+        runtime: z
+          .string()
+          .regex(/^[\x20-\x7e]{1,64}$/, 'must be 1 to 64 printable ASCII characters')
+          .optional(),
+        connection: z.enum(['stream', 'poll']),
+        rulesetVersion: z.int().min(0).max(Number.MAX_SAFE_INTEGER).nullable(),
+        startedAt: timestamp,
+      }),
+    )
+    .min(1)
+    .max(MAX_HEARTBEATS)
+    .refine((list) => new Set(list.map((i) => i.id)).size === list.length, {
+      message: 'instance ids must be unique',
+    }),
+});
 
 /**
  * SDK routes are called from other origins (browser apps using a client
@@ -334,6 +369,25 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
         accepted: events.length + exposures.length + conversions.length,
         dropped: counts.dropped + experiment.dropped,
       });
+    });
+
+    /**
+     * Records that SDK instances are alive and what they run. Answers with
+     * the interval the SDK should keep, so operators can change it in one
+     * place. Refused with 429 only when this server holds the most instances
+     * it may; the SDK just reports again on its next beat.
+     */
+    sdk.post('/heartbeat', { bodyLimit: 128 * 1024 }, async (request, reply) => {
+      const id = await authenticateSdk(ctx.keys, request, ['client', 'server'], true);
+      const { instances } = parse(heartbeatBody, request.body, 'heartbeat');
+      if (!deps.instances.offer(id.environmentId, id.kind, instances)) {
+        throw new AppError('resource_exhausted', 'too many SDK instances, retry later', undefined, {
+          'retry-after': String(deps.heartbeatSeconds),
+        });
+      }
+      return reply
+        .status(202)
+        .send({ accepted: instances.length, intervalSeconds: deps.heartbeatSeconds });
     });
 
     sdk.get('/stream', { config: { stream: true } }, (request, reply) =>

@@ -602,6 +602,37 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     res.end(text);
   };
 
+  /**
+   * Passes an SDK heartbeat through to the upstream with the SDK's own key.
+   * Heartbeats are not buffered: the next beat says the same, only later.
+   */
+  const heartbeat = async (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => {
+    const { raw } = await authenticate(req, url, ['client', 'server'], true);
+    const body = (await readBody(req, 128 * 1024)).toString('utf8');
+    let upstream: Response;
+    try {
+      upstream = await fetch(new URL('/sdk/v1/heartbeat', config.upstream), {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${raw}`,
+          'content-type': req.headers['content-type'] ?? 'application/json',
+        },
+        body,
+        signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+      });
+    } catch {
+      throw unavailable('the relay cannot reach the upstream to deliver heartbeats');
+    }
+    const text = await upstream.text();
+    const out: Record<string, string> = {
+      'content-type': upstream.headers.get('content-type') ?? 'application/json; charset=utf-8',
+    };
+    const retry = upstream.headers.get('retry-after');
+    if (retry !== null) out['retry-after'] = retry;
+    res.writeHead(upstream.status, out);
+    res.end(text);
+  };
+
   /** Sends one buffered record with its key, if the relay holds that key again. */
   const replay = async (record: BufferedEvents): Promise<Delivery> => {
     const known = keys.peek(record.keyId);
@@ -727,6 +758,8 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
         return evaluate(req, res, url);
       case 'POST /sdk/v1/events':
         return events(req, res, url);
+      case 'POST /sdk/v1/heartbeat':
+        return heartbeat(req, res, url);
       case 'GET /sdk/v1/environment': {
         const { info } = await authenticate(req, url, ['server', 'client'], false);
         json(res, 200, {

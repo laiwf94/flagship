@@ -556,6 +556,7 @@ Scopes: `flags`, `segments`, `change-requests` and `experiments` each `:read` an
 | `GET /api/projects/:p/experiments/:x/results?showMismatched=`               | per-variant rates, intervals and lift; hidden behind a warning on a failed SRM check                       |
 | `GET/POST/PUT/DELETE /api/projects/:p/environments/:e/segments[/:s]`        | segments (with `version`)                                                                                  |
 | `GET /api/projects/:p/environments/:e/ruleset`                              | the environment's ruleset, for tooling and the UI                                                          |
+| `GET /api/projects/:p/environments/:e/sdk-instances?limit=`                 | connected SDK instances from their heartbeats, with stale, lagging and outdated ones marked                |
 | `GET /api/projects/:p/audit?flag=&segment=&actor=&q=&from=&to=&cursor=`     | change history with diffs, searchable, keyset-paged                                                        |
 | `GET /api/projects/:p/audit/:id/restore?to=before\|after`                   | what restoring an entry would change, against what is live                                                 |
 | `POST /api/projects/:p/audit/:id/restore`                                   | restore it, or open a change request in a protected env                                                    |
@@ -571,6 +572,7 @@ Scopes: `flags`, `segments`, `change-requests` and `experiments` each `:read` an
 | `POST /sdk/v1/evaluate`                                                     | values for a context (client keys see client-side flags only); `?since=&base=` for only the changed ones   |
 | `GET /sdk/v1/client-stream?key=`                                            | SSE of version numbers for browsers                                                                        |
 | `POST /sdk/v1/events`                                                       | exposure counts, first exposures and conversions; `429` + `Retry-After` when a queue is full               |
+| `POST /sdk/v1/heartbeat`                                                    | SDK instances report their SDK, version, runtime and ruleset version; answers with the interval to keep    |
 | `GET /healthz`, `GET /readyz`, `GET /metrics`                               | liveness, readiness (checks Postgres), Prometheus                                                          |
 
 Errors look like `{"error":{"code":"version_conflict","message":"...","request_id":"...","details":{...}}}`

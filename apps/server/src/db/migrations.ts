@@ -695,4 +695,25 @@ export const migrations: Record<string, Migration> = {
       PRIMARY KEY (environment_id, version, base)
     )`,
   ]),
+  // Connected SDKs: the latest heartbeat of each SDK instance, written in
+  // batches from each server's in-memory aggregate. An instance is one SDK
+  // client in one process; its id is random per start, so a restarted app
+  // shows up as a new instance and the old one goes stale.
+  '022_sdk_instances': statements([
+    `CREATE TABLE sdk_instances (
+      environment_id uuid NOT NULL REFERENCES environments (id) ON DELETE CASCADE,
+      instance_id text NOT NULL CHECK (instance_id ~ '^[A-Za-z0-9_-]{8,64}$'),
+      key_kind text NOT NULL CHECK (key_kind IN ('server', 'client')),
+      sdk text NOT NULL CHECK (sdk ~ '^[a-z][a-z0-9-]{0,31}$'),
+      sdk_version text NOT NULL CHECK (length(sdk_version) BETWEEN 1 AND 64),
+      runtime text CHECK (length(runtime) BETWEEN 1 AND 64),
+      connection text NOT NULL CHECK (connection IN ('stream', 'poll')),
+      ruleset_version bigint CHECK (ruleset_version >= 0),
+      started_at timestamptz NOT NULL,
+      first_seen_at timestamptz NOT NULL,
+      last_seen_at timestamptz NOT NULL,
+      PRIMARY KEY (environment_id, instance_id)
+    )`,
+    `CREATE INDEX sdk_instances_last_seen_idx ON sdk_instances (last_seen_at)`,
+  ]),
 };

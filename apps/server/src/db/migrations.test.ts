@@ -46,6 +46,7 @@ describe('migrations', () => {
       '019_flags_managed_by',
       '020_code_references',
       '021_ruleset_snapshots',
+      '022_sdk_instances',
     ]);
     await Promise.all(others.map((d) => d.destroy()));
 
@@ -87,6 +88,7 @@ describe('migrations', () => {
       'ruleset_deltas',
       'ruleset_snapshots',
       'scheduled_changes',
+      'sdk_instances',
       'segments',
       'sessions',
       'users',
@@ -99,6 +101,8 @@ describe('migrations', () => {
     expect(indexes.rows.map((r) => r.indexname)).toEqual(
       expect.arrayContaining([
         'audit_log_actor_idx',
+        'sdk_instances_last_seen_idx',
+        'sdk_instances_pkey',
         'audit_log_events_idx',
         'event_consumers_pkey',
         'audit_log_project_idx',

@@ -490,6 +490,21 @@ export interface CodeReferencesTable {
   hunks: Json<CodeHunk[]>;
 }
 
+export interface SdkInstancesTable {
+  environment_id: string;
+  instance_id: string;
+  key_kind: KeyKind;
+  sdk: string;
+  sdk_version: string;
+  runtime: string | null;
+  connection: 'stream' | 'poll';
+  /** The ruleset version the instance evaluates with; NULL before its first. */
+  ruleset_version: number | null;
+  started_at: Date;
+  first_seen_at: Date;
+  last_seen_at: Date;
+}
+
 export interface Database {
   users: UsersTable;
   sessions: SessionsTable;
@@ -524,4 +539,5 @@ export interface Database {
   webhook_attempts: WebhookAttemptsTable;
   code_reference_branches: CodeReferenceBranchesTable;
   code_references: CodeReferencesTable;
+  sdk_instances: SdkInstancesTable;
 }

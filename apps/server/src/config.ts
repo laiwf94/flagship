@@ -32,6 +32,7 @@ const schema = z
     FLAGSHIP_MAX_STREAMS: int(1, 1_000_000, 20_000),
     FLAGSHIP_MAX_STREAMS_PER_KEY: int(1, 1_000_000, 1000),
     FLAGSHIP_HEARTBEAT_SECONDS: int(1, 300, 15),
+    FLAGSHIP_SDK_HEARTBEAT_SECONDS: int(10, 3600, 60),
     FLAGSHIP_SCHEDULER_INTERVAL_MS: int(100, 3_600_000, 5000),
     FLAGSHIP_EVENTS_FLUSH_MS: int(50, 60_000, 2000),
     FLAGSHIP_EVENTS_QUEUE_LIMIT: int(1, 10_000_000, 50_000),
@@ -125,6 +126,11 @@ export interface Config {
   maxStreams: number;
   maxStreamsPerKey: number;
   heartbeatSeconds: number;
+  /**
+   * How often SDKs are asked to report themselves. An instance not heard
+   * from in three intervals is shown as stale.
+   */
+  sdkHeartbeatSeconds: number;
   schedulerIntervalMs: number;
   eventsFlushMs: number;
   eventsQueueLimit: number;
@@ -195,6 +201,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     maxStreams: c.FLAGSHIP_MAX_STREAMS,
     maxStreamsPerKey: c.FLAGSHIP_MAX_STREAMS_PER_KEY,
     heartbeatSeconds: c.FLAGSHIP_HEARTBEAT_SECONDS,
+    sdkHeartbeatSeconds: c.FLAGSHIP_SDK_HEARTBEAT_SECONDS,
     schedulerIntervalMs: c.FLAGSHIP_SCHEDULER_INTERVAL_MS,
     eventsFlushMs: c.FLAGSHIP_EVENTS_FLUSH_MS,
     eventsQueueLimit: c.FLAGSHIP_EVENTS_QUEUE_LIMIT,

@@ -2251,6 +2251,75 @@ prints every bound in order and that the measurements in [Benchmarks](#benchmark
 inside the ranges. A test against Postgres drives each path and reads the series back from
 `/metrics`.
 
+## Connected SDKs
+
+Operators need to know which apps are talking to an environment, which have gone quiet, and
+which are still evaluating an old ruleset or run an old SDK. Each SDK client reports itself
+with `POST /sdk/v1/heartbeat` (server or client key; a client key may come in `?key=` like
+events):
+
+```json
+{
+  "instances": [
+    {
+      "id": "3f0c9a52-6f1e-4c2b-9d1e-1b0f6a1c2d3e",
+      "sdk": "node",
+      "version": "0.1.0",
+      "runtime": "node 22.12.0",
+      "connection": "stream",
+      "rulesetVersion": 42,
+      "startedAt": 1766400000000
+    }
+  ]
+}
+```
+
+- **Instance**: `id` is random per client and start, so a restarted app is a new instance and
+  the old one goes stale rather than being overwritten. It carries no context, user or host
+  name. A request holds 1 to 500 instances with unique ids, so a relay can later report every
+  SDK behind it with one call per key.
+- **Answer**: `202 {"accepted": n, "intervalSeconds": 60}`. The SDK keeps the interval the
+  server answers with (held to 10 s to 1 h), so operators change it in one place,
+  `FLAGSHIP_SDK_HEARTBEAT_SECONDS` (60, 10 to 3600).
+- **Node SDK**: sends its first beat with the first ruleset, then one per interval, with
+  `connection` saying whether the stream is up or it is polling. `sendHeartbeats: false` turns
+  it off and offline mode never sends. A failed beat is not retried early, since the next one
+  says the same, and it warns once per outage. `client.instanceId` is the id it reports.
+- **Relay**: passes heartbeats through under the SDK's own key for now, without buffering.
+
+**In memory, then Postgres.** `SdkInstanceQueue` holds the latest heartbeat per (environment,
+instance), so a newer beat replaces the one held and memory is bounded by distinct instances,
+not beats. It shares `FLAGSHIP_EVENTS_QUEUE_LIMIT` and `FLAGSHIP_EVENTS_FLUSH_MS` with the
+event queues. When it is full, beats from instances it already holds are still taken, and new
+instances get `429` with `Retry-After` set to the interval. Each flush is one multi-row upsert
+per 1,000 instances into `sdk_instances`, in key order. A row only moves forward: the update
+applies only when the incoming `last_seen_at` is not older, so a slow server's late flush
+can't roll an instance back. 10,000 SDKs beating every minute arrive at
+about 167 a second, which with the default 2 s flush is one statement of about 330 rows per
+flush rather than 167 writes a second. A failed flush puts rows back unless a newer
+beat for the same instance arrived meanwhile. Rows not seen for 7 days are deleted hourly by
+the scheduler, 5,000 at a time.
+
+**Reading it.** `GET /api/projects/:p/environments/:e/sdk-instances` (`projects:read`, so
+viewers can see it) lists instances most recently seen first, up to `limit` (1,000, at most
+5,000), with `truncated` when more exist. Beats this server holds but has not written are
+merged in, so an instance shows up as soon as its first beat lands. Each instance is marked:
+
+| Field            | Meaning                                                                                                                                                                                                                                                     |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `state`          | `connected` if heard from within three intervals (`staleAfterSeconds`), else `stale`                                                                                                                                                                        |
+| `rulesetBehind`  | versions between the instance's ruleset and the environment's                                                                                                                                                                                               |
+| `rulesetLagging` | still on an older ruleset at its last beat, more than 60 s after the first newer version was made (from `ruleset_changes`), or with no ruleset 60 s after starting; with the history pruned past its version, it is lagging, because the change is old news |
+| `sdkOutdated`    | an older version of the same SDK (semver order) than the newest any connected instance here runs; versions that aren't semver are never outdated                                                                                                            |
+
+The 60 s grace covers a polling SDK (30 s by default) and a beat already on its way when a
+change landed. A summary counts each, and `latestVersions` names the newest version of each
+SDK among connected instances.
+
+Metrics: `flagship_sdk_heartbeats_total{result}` (`accepted`, `refused`),
+`flagship_sdk_instance_queue_entries`, and flushes in
+`flagship_ingest_flush_duration_seconds{queue="sdk_instances"}`.
+
 ## When things fail
 
 ### On the server
@@ -2296,6 +2365,7 @@ The OpenFeature provider maps these to `PROVIDER_NOT_READY`, `Stale` and `Ready`
 | Context attributes                  | 100 (strings ≤ 1,024, lists ≤ 100)                                             |
 | Request body                        | 1 MB admin, 32 MB project import (configurable), 64 KB evaluate, 256 KB events |
 | Events per batch                    | 1,000                                                                          |
+| Heartbeats per request              | 500 instances, 128 KB                                                          |
 | Streams                             | 20,000 per instance, 1,000 per server key (configurable)                       |
 
 ## Security

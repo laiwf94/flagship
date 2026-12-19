@@ -23,6 +23,11 @@ export class StubServer {
   readonly bodies: { events?: unknown[]; exposures?: unknown[]; conversions?: unknown[] }[] = [];
   readonly lastEventIds: (string | undefined)[] = [];
   eventsStatus = 202;
+  /** Every heartbeat request body, with its user agent. */
+  readonly heartbeats: { body: { instances: Record<string, unknown>[] }; userAgent: string }[] = [];
+  heartbeatStatus = 202;
+  /** The interval the stub asks for in heartbeat answers; undefined leaves it out. */
+  heartbeatInterval: number | undefined = 60;
   streamStatus = 200;
   rulesetRequests = 0;
   /**
@@ -154,6 +159,22 @@ export class StubServer {
       );
       this.streams.add(res);
       req.on('close', () => this.streams.delete(res));
+      return;
+    }
+    if (req.url === '/sdk/v1/heartbeat' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += String(chunk);
+      this.heartbeats.push({
+        body: JSON.parse(body) as StubServer['heartbeats'][number]['body'],
+        userAgent: req.headers['user-agent'] ?? '',
+      });
+      res
+        .writeHead(this.heartbeatStatus, { 'content-type': 'application/json' })
+        .end(
+          JSON.stringify(
+            this.heartbeatInterval === undefined ? {} : { intervalSeconds: this.heartbeatInterval },
+          ),
+        );
       return;
     }
     if (req.url === '/sdk/v1/events' && req.method === 'POST') {

@@ -24,6 +24,12 @@ import { SseParser, type SseMessage } from './sse.js';
 
 type JsonValue = Flag['variants'][number]['value'];
 
+/** This SDK's version, sent in its user agent and heartbeats. */
+export const SDK_VERSION = '0.1.0';
+
+/** Shortest and longest heartbeat interval the client keeps, whatever the server asks. */
+const HEARTBEAT_BOUNDS_MS = { min: 10_000, max: 3_600_000 };
+
 /** Says whether a ruleset response holds the whole ruleset or a delta. */
 const RULESET_HEADER = 'x-flagship-ruleset';
 
@@ -85,6 +91,14 @@ export interface ClientOptions {
   maxEvents?: number;
   /** Context and flag pairs remembered as already reported; the oldest are forgotten first (10,000). */
   maxSeenContexts?: number;
+  /**
+   * Report this instance to the server (its SDK and runtime versions, how it
+   * receives changes, the ruleset version in use) so the admin can show
+   * connected, stale and outdated instances (true). Carries no contexts.
+   */
+  sendHeartbeats?: boolean;
+  /** How often heartbeats are sent until the server says otherwise (60 s). */
+  heartbeatMs?: number;
   logger?: Logger;
   fetch?: typeof fetch;
 }
@@ -189,6 +203,9 @@ export class FlagshipClient extends EventEmitter<Events> {
   private seen = new Set<string>();
   private conversions: Conversion[] = [];
   private flushing: Promise<void> | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private heartbeatFailures = 0;
+  private readonly startedAt = Date.now();
   private readonly o: Required<
     Omit<
       ClientOptions,
@@ -224,6 +241,10 @@ export class FlagshipClient extends EventEmitter<Events> {
   resyncs = 0;
   /** Polls answered with only what changed (a delta) rather than the whole ruleset. */
   deltas = 0;
+  /** Names this client in heartbeats, and so on the admin's connected SDKs page. */
+  readonly instanceId: string = randomUUID();
+  /** Heartbeats the server accepted. */
+  heartbeats = 0;
 
   constructor(options: ClientOptions) {
     super();
@@ -257,6 +278,8 @@ export class FlagshipClient extends EventEmitter<Events> {
       maxSeenContexts: 10_000,
       watchFiles: true,
       watchIntervalMs: 500,
+      sendHeartbeats: true,
+      heartbeatMs: 60_000,
       ...options,
       sdkKey: options.sdkKey ?? '',
       baseUrl: (options.baseUrl ?? '').replace(/\/+$/, ''),
@@ -302,6 +325,13 @@ export class FlagshipClient extends EventEmitter<Events> {
       void this.flush();
     }, this.o.exposureFlushMs);
     this.flushTimer.unref();
+    if (this.o.sendHeartbeats) {
+      // The first beat goes with the first ruleset, so it says which one is in use.
+      this.scheduleHeartbeat(this.o.heartbeatMs);
+      this.once('ready', () => {
+        this.scheduleHeartbeat(0);
+      });
+    }
   }
 
   get status(): Status {
@@ -506,6 +536,7 @@ export class FlagshipClient extends EventEmitter<Events> {
     this.streamAbort?.abort();
     if (this.pollTimer !== null) clearTimeout(this.pollTimer);
     if (this.flushTimer !== null) clearInterval(this.flushTimer);
+    if (this.heartbeatTimer !== null) clearTimeout(this.heartbeatTimer);
     this.exposureRetryAt = 0;
     await this.flush();
   }
@@ -632,7 +663,7 @@ export class FlagshipClient extends EventEmitter<Events> {
   private headers(extra: Record<string, string> = {}): Record<string, string> {
     return {
       authorization: `Bearer ${this.o.sdkKey}`,
-      'user-agent': 'flagship-node/0.1.0',
+      'user-agent': `flagship-node/${SDK_VERSION}`,
       ...extra,
     };
   }
@@ -1014,6 +1045,64 @@ export class FlagshipClient extends EventEmitter<Events> {
         return;
       }
     }
+  }
+
+  private scheduleHeartbeat(delayMs: number): void {
+    if (this.isClosed()) return;
+    if (this.heartbeatTimer !== null) clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = setTimeout(() => {
+      void this.heartbeat();
+    }, delayMs);
+    this.heartbeatTimer.unref();
+  }
+
+  /**
+   * Tells the server this instance is alive and what it runs, then schedules
+   * the next beat at the interval the server answers with. A failed beat is
+   * not retried early: the next one says the same, only later.
+   */
+  private async heartbeat(): Promise<void> {
+    let interval = this.o.heartbeatMs;
+    try {
+      const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/heartbeat`, {
+        method: 'POST',
+        headers: this.headers({ 'content-type': 'application/json' }),
+        body: JSON.stringify({
+          instances: [
+            {
+              id: this.instanceId,
+              sdk: 'node',
+              version: SDK_VERSION,
+              runtime: `node ${process.versions.node}`,
+              connection: this.streamConnected ? 'stream' : 'poll',
+              rulesetVersion: this.ruleset?.version ?? null,
+              startedAt: this.startedAt,
+            },
+          ],
+        }),
+        signal: AbortSignal.any([
+          this.lifetime.signal,
+          AbortSignal.timeout(this.o.requestTimeoutMs),
+        ]),
+      });
+      if (!res.ok) throw new Error(`heartbeat answered ${res.status}`);
+      const body = (await res.json()) as { intervalSeconds?: unknown };
+      if (typeof body.intervalSeconds === 'number' && Number.isFinite(body.intervalSeconds)) {
+        interval = Math.min(
+          HEARTBEAT_BOUNDS_MS.max,
+          Math.max(HEARTBEAT_BOUNDS_MS.min, body.intervalSeconds * 1000),
+        );
+      }
+      this.heartbeats++;
+      this.heartbeatFailures = 0;
+    } catch (err) {
+      if (this.isClosed()) return;
+      // Once per outage: the stream or poll already reports a server that is down.
+      if (this.heartbeatFailures++ === 0) {
+        this.o.logger.warn('could not send heartbeat', { error: String(err) });
+      }
+    }
+    this.scheduleHeartbeat(interval);
   }
 
   /** Returns unsent events to the buffers, within their bounds. */

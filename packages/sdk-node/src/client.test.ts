@@ -1,5 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { rulesetChecksum, type Flag, type Ruleset } from '@flagship/core';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StubServer, until } from '../test/stub.js';
 import {
   ChecksumError,
@@ -8,6 +9,7 @@ import {
   type ChangeEvent,
   type EventBatch,
   type Status,
+  SDK_VERSION,
 } from './client.js';
 
 function flag(key: string, extra: Partial<Flag> = {}): Flag {
@@ -717,5 +719,141 @@ describe('FlagshipClient connections', () => {
     await client.ready();
     await until(() => stub.lastEventIds.length >= 2, 3000);
     expect(stub.lastEventIds[1]).toBe('10');
+  });
+});
+
+describe('FlagshipClient heartbeats', () => {
+  it('reports the instance with its first ruleset, and again with the version in use', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout')), { heartbeatMs: 60_000 });
+    await client.ready();
+    await until(() => stub.heartbeats.length === 1);
+    const first = stub.heartbeats[0];
+    expect(first?.userAgent).toBe(`flagship-node/${SDK_VERSION}`);
+    expect(first?.body).toEqual({
+      instances: [
+        {
+          id: client.instanceId,
+          sdk: 'node',
+          version: SDK_VERSION,
+          runtime: `node ${process.versions.node}`,
+          connection: 'stream',
+          rulesetVersion: 10,
+          startedAt: expect.any(Number),
+        },
+      ],
+    });
+    expect(client.instanceId).toMatch(/^[0-9a-f-]{36}$/);
+    await until(() => client.heartbeats === 1);
+    expect(stub.heartbeats).toHaveLength(1);
+  });
+
+  it('says it polls when streaming is off, and keeps the interval the server asks for', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      const stub = new StubServer(ruleset(flag('checkout')));
+      await stub.start();
+      stub.heartbeatInterval = 20;
+      const client = new FlagshipClient({
+        sdkKey: stub.key,
+        baseUrl: stub.url,
+        streaming: false,
+        pollIntervalMs: 3_600_000,
+        exposureFlushMs: 3_600_000,
+        heartbeatMs: 300_000,
+      });
+      open.push(client, stub);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.waitFor(() => {
+        expect(client.heartbeats).toBe(1);
+      });
+      expect(stub.heartbeats[0]?.body.instances[0]?.connection).toBe('poll');
+      // The server asked for 20 s, not the 300 s configured.
+      await vi.advanceTimersByTimeAsync(19_000);
+      expect(stub.heartbeats).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.waitFor(() => {
+        expect(client.heartbeats).toBe(2);
+      });
+      // An interval outside 10 s to 1 h is held to those bounds.
+      stub.heartbeatInterval = 1;
+      await vi.advanceTimersByTimeAsync(20_000);
+      await vi.waitFor(() => {
+        expect(client.heartbeats).toBe(3);
+      });
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(stub.heartbeats).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.waitFor(() => {
+        expect(client.heartbeats).toBe(4);
+      });
+      // Without an interval in the answer, the configured one applies.
+      stub.heartbeatInterval = undefined;
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.waitFor(() => {
+        expect(client.heartbeats).toBe(5);
+      });
+      await vi.advanceTimersByTimeAsync(299_000);
+      expect(stub.heartbeats).toHaveLength(5);
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.waitFor(() => {
+        expect(client.heartbeats).toBe(6);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('beats without a ruleset when none arrives, and warns once per outage', async () => {
+    const warnings: string[] = [];
+    const stub = new StubServer(ruleset(flag('checkout')));
+    await stub.start();
+    // Every snapshot fails its checksum, so no ruleset is ever taken.
+    stub.snapshotChecksum = '0'.repeat(64);
+    stub.heartbeatStatus = 503;
+    const client = new FlagshipClient({
+      sdkKey: stub.key,
+      baseUrl: stub.url,
+      reconnectMs: { initial: 1000, max: 1000 },
+      pollIntervalMs: 3_600_000,
+      exposureFlushMs: 3_600_000,
+      heartbeatMs: 30,
+      logger: { warn: (m) => warnings.push(m), error: () => undefined },
+    });
+    open.push(client, stub);
+    await until(() => stub.heartbeats.length >= 3);
+    expect(warnings.filter((w) => w === 'could not send heartbeat')).toHaveLength(1);
+    expect(client.heartbeats).toBe(0);
+    stub.heartbeatStatus = 202;
+    await until(() => client.heartbeats >= 1);
+    expect(stub.heartbeats.at(-1)?.body.instances[0]).toMatchObject({
+      id: client.instanceId,
+      rulesetVersion: null,
+    });
+    expect(client.version).toBeUndefined();
+  });
+
+  it('sends none when turned off, offline, or after close', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout')), {
+      sendHeartbeats: false,
+      heartbeatMs: 20,
+    });
+    await client.ready();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(stub.heartbeats).toEqual([]);
+
+    const other = await setup(ruleset(flag('checkout')), { heartbeatMs: 40 });
+    await other.client.ready();
+    await until(() => other.client.heartbeats === 1);
+    await other.client.close();
+    const after = other.stub.heartbeats.length;
+    await new Promise((r) => setTimeout(r, 150));
+    expect(other.stub.heartbeats).toHaveLength(after);
+  });
+
+  it('carries the version in package.json', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      version: string;
+    };
+    expect(SDK_VERSION).toBe(pkg.version);
   });
 });

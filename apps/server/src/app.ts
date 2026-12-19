@@ -22,6 +22,7 @@ import { experimentRoutes } from './routes/experiments.js';
 import { flagRoutes } from './routes/flags.js';
 import { projectRoutes } from './routes/projects.js';
 import { sdkRoutes } from './routes/sdk.js';
+import { sdkInstanceRoutes } from './routes/sdkInstances.js';
 import { tokenRoutes } from './routes/tokens.js';
 import { userRoutes } from './routes/users.js';
 import { webhookRoutes } from './routes/webhooks.js';
@@ -34,6 +35,7 @@ import { experimentRollup } from './services/experimentRollup.js';
 import { rolloutGuards } from './services/guards.js';
 import { ExposureQueue, exposureWriter } from './services/exposures.js';
 import { lifecycleCheck } from './services/lifecycle.js';
+import { pruneSdkInstances, SdkInstanceQueue, sdkInstanceWriter } from './services/sdkInstances.js';
 import { Scheduler } from './services/schedules.js';
 import { Hub } from './streaming/hub.js';
 import { traceRequests } from './tracing.js';
@@ -85,6 +87,8 @@ export interface App {
   scheduler: Scheduler;
   exposures: ExposureQueue;
   experiments: ExperimentEventQueue;
+  /** The latest heartbeat of each SDK instance, until it is written. */
+  instances: SdkInstanceQueue;
   /** Delivers webhook outbox rows. */
   webhooks: WebhookWorker;
   /** Every /api operation, and the OpenAPI document built from them. */
@@ -216,6 +220,14 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     return reply.type('text/plain; version=0.0.4; charset=utf-8').send(metrics.registry.render());
   });
 
+  const instances = new SdkInstanceQueue({
+    write: sdkInstanceWriter(db),
+    limit: config.eventsQueueLimit,
+    flushMs: config.eventsFlushMs,
+    metrics,
+    logger,
+    now,
+  });
   const catalog = new ApiCatalog('/api', API_VERSION);
   await server.register(
     async (api) => {
@@ -242,6 +254,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
       await api.register(experimentRoutes(ctx));
       await api.register(webhookRoutes(ctx));
       await api.register(codeReferenceRoutes(ctx));
+      await api.register(sdkInstanceRoutes(ctx, instances));
     },
     { prefix: '/api' },
   );
@@ -308,9 +321,19 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     now,
   });
   experiments.start();
-  await server.register(sdkRoutes(ctx, { cache, hub, exposures, experiments, metrics }), {
-    prefix: '/sdk/v1',
-  });
+  instances.start();
+  await server.register(
+    sdkRoutes(ctx, {
+      cache,
+      hub,
+      exposures,
+      experiments,
+      instances,
+      metrics,
+      heartbeatSeconds: config.sdkHeartbeatSeconds,
+    }),
+    { prefix: '/sdk/v1' },
+  );
 
   const admin = await bootstrapAdmin(db, config.bootstrapAdmin);
   if (admin !== undefined) await bootstrapProject(db, { id: admin.id, name: admin.name });
@@ -339,6 +362,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
         }),
       },
       { name: 'api_tokens', everyMs: 3_600_000, run: pruneApiTokens(db) },
+      { name: 'sdk_instances', everyMs: 3_600_000, run: pruneSdkInstances(db) },
       {
         name: 'webhook_deliveries',
         everyMs: 3_600_000,
@@ -355,6 +379,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     () => webhooks.close(),
     () => exposures.stop(),
     () => experiments.stop(),
+    () => instances.stop(),
   ];
 
   await server.ready();
@@ -370,6 +395,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     scheduler,
     exposures,
     experiments,
+    instances,
     webhooks,
     api: catalog,
     close: async () => {

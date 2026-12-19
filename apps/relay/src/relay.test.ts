@@ -335,6 +335,54 @@ describe('relay', () => {
     expect(refused.status).toBe(400);
   });
 
+  it('passes SDK heartbeats through to the server under their own key', async () => {
+    const r = await relay();
+    const sdk = new FlagshipClient({ sdkKey: serverKey, baseUrl: r.url, sendExposures: false });
+    try {
+      expect(await sdk.ready()).toBe(true);
+      await vi.waitFor(() => {
+        expect(sdk.heartbeats).toBe(1);
+      });
+      const beacon = await fetch(`${r.url}/sdk/v1/heartbeat?key=${clientKey}`, {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain' },
+        body: JSON.stringify({
+          instances: [
+            {
+              id: 'browser-tab-1',
+              sdk: 'browser',
+              version: '0.1.0',
+              connection: 'stream',
+              rulesetVersion: null,
+              startedAt: Date.now(),
+            },
+          ],
+        }),
+      });
+      expect(beacon.status, await beacon.clone().text()).toBe(202);
+      expect(await beacon.json()).toMatchObject({ accepted: 1 });
+      const list = await admin.request('GET', `${P}/environments/production/sdk-instances`);
+      const kinds = new Map(
+        list
+          .json<{ instances: { id: string; keyKind: string }[] }>()
+          .instances.map((i) => [i.id, i.keyKind]),
+      );
+      expect(kinds.get(sdk.instanceId)).toBe('server');
+      expect(kinds.get('browser-tab-1')).toBe('client');
+      const refused = await fetch(`${r.url}/sdk/v1/heartbeat`, {
+        method: 'POST',
+        headers: { ...bearer(serverKey), 'content-type': 'application/json' },
+        body: JSON.stringify({ instances: [] }),
+      });
+      expect(refused.status).toBe(400);
+      expect(
+        (await fetch(`${r.url}/sdk/v1/heartbeat`, { method: 'POST', body: '{}' })).status,
+      ).toBe(401);
+    } finally {
+      await sdk.close();
+    }
+  });
+
   it('checks each key upstream once, refuses bad ones from its cache, and enforces key kinds', async () => {
     const r = await relay();
     const unknown = `fss_${'z'.repeat(43)}`;
@@ -677,6 +725,12 @@ describe('relay offline', () => {
         body: JSON.stringify({ events: [{ flag: 'checkout', variant: 'nobuffer', count: 1 }] }),
       });
       expect(res.status).toBe(503);
+      const beat = await fetch(`${r.url}/sdk/v1/heartbeat`, {
+        method: 'POST',
+        headers: { ...bearer(clientKey), 'content-type': 'application/json' },
+        body: JSON.stringify({ instances: [] }),
+      });
+      expect(beat.status).toBe(503);
     } finally {
       proxy.cut();
       await proxy.close();

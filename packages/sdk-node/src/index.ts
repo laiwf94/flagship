@@ -4,6 +4,7 @@ export {
   FlagshipClient,
   LocalFileError,
   OverrideRefusedError,
+  SDK_VERSION,
 } from './client.js';
 export type {
   ChangeEvent,

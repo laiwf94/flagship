@@ -647,6 +647,15 @@ export type ListSchedulesPath = {
   environment: Key;
 };
 
+export type ListSdkInstancesPath = {
+  project: Key;
+  environment: Key;
+};
+
+export type ListSdkInstancesQuery = {
+  limit?: number | undefined;
+};
+
 export type ListSdkKeysPath = {
   project: Key;
   environment: Key;
@@ -1043,6 +1052,12 @@ export const OPERATIONS = {
     method: 'GET',
     path: '/projects/{project}/flags/{flag}/environments/{environment}/schedules',
     params: ['project', 'flag', 'environment'],
+    empty: false,
+  },
+  listSdkInstances: {
+    method: 'GET',
+    path: '/projects/{project}/environments/{environment}/sdk-instances',
+    params: ['project', 'environment'],
     empty: false,
   },
   listSdkKeys: {
@@ -1714,6 +1729,20 @@ export abstract class AdminOperations {
    */
   listSchedules(args: { path: ListSchedulesPath }): Promise<unknown> {
     return this.send(OPERATIONS.listSchedules, args);
+  }
+
+  /**
+   * SDK instances connected to an environment, with the stale, lagging and outdated ones marked
+   *
+   * GET /projects/{project}/environments/{environment}/sdk-instances
+   *
+   * Token scope: projects:read.
+   */
+  listSdkInstances(args: {
+    path: ListSdkInstancesPath;
+    query?: ListSdkInstancesQuery;
+  }): Promise<unknown> {
+    return this.send(OPERATIONS.listSdkInstances, args);
   }
 
   /**

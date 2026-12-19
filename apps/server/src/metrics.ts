@@ -277,6 +277,19 @@ export function createMetrics() {
     exposureQueue: registry.register(
       new Gauge('flagship_exposure_queue_entries', 'Distinct exposure rows waiting to be flushed.'),
     ),
+    sdkHeartbeats: registry.register(
+      new Counter(
+        'flagship_sdk_heartbeats_total',
+        'SDK instance heartbeats, by outcome (accepted or refused while the queue is full).',
+        ['result'],
+      ),
+    ),
+    sdkInstanceQueue: registry.register(
+      new Gauge(
+        'flagship_sdk_instance_queue_entries',
+        'SDK instances with a heartbeat waiting to be flushed.',
+      ),
+    ),
     experimentEvents: registry.register(
       new Counter(
         'flagship_experiment_events_total',
