@@ -1,7 +1,17 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Ctx, FakeServer, KEY, flag, ruleset, split, until, urlOf } from '../test/fake.js';
 import { memoryCache, type RulesetCache } from './cache.js';
-import { AuthError, ChecksumError, EdgeClient, type EdgeOptions } from './client.js';
+import {
+  AuthError,
+  ChecksumError,
+  EdgeClient,
+  SDK_VERSION,
+  edgeRuntime,
+  heartbeatInterval,
+  type EdgeOptions,
+} from './client.js';
 
 const BASE = 'https://flags.example.com';
 const alice = { key: 'alice' };
@@ -17,6 +27,11 @@ function client(server: FakeServer, options: Partial<EdgeOptions> = {}): EdgeCli
   const c = new EdgeClient({ sdkKey: KEY, baseUrl: BASE, fetch: server.fetch, ...options });
   clients.push(c);
   return c;
+}
+
+/** The latest ruleset request, leaving out heartbeats and events. */
+function lastRulesetRequest(server: FakeServer) {
+  return server.requests.filter((r) => r.path === '/sdk/v1/ruleset').at(-1);
 }
 
 /** A clock tests move by hand. */
@@ -84,7 +99,7 @@ describe('loading the ruleset', () => {
     expect(ctx.pending.length).toBe(1);
     server.release();
     await ctx.settle();
-    expect(server.requests.at(-1)?.headers.get('if-none-match')).toBe('"1"');
+    expect(lastRulesetRequest(server)?.headers.get('if-none-match')).toBe('"1"');
     expect((await c.scope()).boolVariation('checkout', alice, true)).toBe(false);
   });
 
@@ -229,7 +244,7 @@ describe('deltas', () => {
     // Current now: the next refresh asks from 4 with its ETag and gets a 304.
     expect(await c.refresh()).toBe(true);
     expect(server.rulesetUrls.at(-1)).toBe('/sdk/v1/ruleset?since=4');
-    expect(server.requests.at(-1)?.headers.get('if-none-match')).toBe('"4"');
+    expect(lastRulesetRequest(server)?.headers.get('if-none-match')).toBe('"4"');
     expect(c.deltas).toBe(1);
   });
 
@@ -276,7 +291,7 @@ describe('deltas', () => {
     server.ruleset = ruleset([flag('a', { enabled: false })], 2);
     expect(await c.refresh()).toBe(true);
     expect(server.rulesetUrls.slice(1)).toEqual(['/sdk/v1/ruleset?since=1', '/sdk/v1/ruleset']);
-    expect(server.requests.at(-1)?.headers.get('if-none-match')).toBeNull();
+    expect(lastRulesetRequest(server)?.headers.get('if-none-match')).toBeNull();
     expect(c.resyncs).toBe(1);
     expect(c.deltas).toBe(0);
     expect(errors[0]).toBeInstanceOf(ChecksumError);
@@ -352,7 +367,7 @@ describe('the cache', () => {
     expect((await second.scope(later)).version).toBe(1);
     await later.settle();
     expect(server.count('/sdk/v1/ruleset')).toBe(2);
-    expect(server.requests.at(-1)?.headers.get('if-none-match')).toBe('"1"');
+    expect(lastRulesetRequest(server)?.headers.get('if-none-match')).toBe('"1"');
     // The 304 rewrote the entry as fresh, so a third isolate makes no request.
     const third = client(server, { cache, now: t.now, maxAgeMs: 1000 });
     await third.scope();
@@ -844,5 +859,175 @@ describe('a ruleset with a __proto__ key', () => {
     const flags = await client(server).scope();
     expect(flags.flagKeys()).toEqual(['checkout']);
     expect(flags.boolVariation('checkout', alice, false)).toBe(true);
+  });
+});
+
+describe('heartbeats', () => {
+  it('ride on the first scope, through waitUntil, with the ruleset in use', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')], 4));
+    const c = client(server);
+    const ctx = new Ctx();
+    await c.scope(ctx);
+    await ctx.settle();
+    expect(c.heartbeats).toBe(1);
+    expect(server.heartbeats).toEqual([
+      {
+        id: c.instanceId,
+        sdk: 'edge',
+        version: SDK_VERSION,
+        runtime: edgeRuntime(navigator.userAgent),
+        connection: 'poll',
+        rulesetVersion: 4,
+        startedAt: expect.any(Number) as number,
+      },
+    ]);
+    expect(c.instanceId).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+    const beat = server.requests.find((r) => r.path === '/sdk/v1/heartbeat');
+    expect(beat?.headers.get('authorization')).toBe(`Bearer ${KEY}`);
+    expect(beat?.headers.get('user-agent')).toBe(`flagship-edge/${SDK_VERSION}`);
+  });
+
+  it('send one per interval the server asks for, however many requests there are', async () => {
+    const t = clock();
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    server.heartbeatInterval = 20;
+    const c = client(server, { now: t.now, heartbeatMs: 300_000, maxAgeMs: 3_600_000 });
+    const scope = async () => {
+      const ctx = new Ctx();
+      await c.scope(ctx);
+      await ctx.settle();
+    };
+    await scope();
+    await scope();
+    expect(server.heartbeats).toHaveLength(1);
+    // The server asked for 20 s, not the 300 s configured.
+    t.advance(19_999);
+    await scope();
+    expect(server.heartbeats).toHaveLength(1);
+    t.advance(1);
+    await scope();
+    expect(server.heartbeats).toHaveLength(2);
+    // An interval outside 10 s to 1 h is held to those bounds.
+    server.heartbeatInterval = 1;
+    t.advance(20_000);
+    await scope();
+    expect(server.heartbeats).toHaveLength(3);
+    t.advance(9_999);
+    await scope();
+    expect(server.heartbeats).toHaveLength(3);
+    t.advance(1);
+    await scope();
+    expect(server.heartbeats).toHaveLength(4);
+    // Without an interval in the answer, the configured one applies.
+    server.heartbeatInterval = undefined;
+    t.advance(10_000);
+    await scope();
+    expect(server.heartbeats).toHaveLength(5);
+    t.advance(299_999);
+    await scope();
+    expect(server.heartbeats).toHaveLength(5);
+    t.advance(1);
+    await scope();
+    expect(server.heartbeats).toHaveLength(6);
+    expect(c.heartbeats).toBe(6);
+  });
+
+  it('never send two at once', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server);
+    const ctx = new Ctx();
+    await Promise.all([c.scope(ctx), c.scope(ctx), c.scope(ctx)]);
+    await ctx.settle();
+    expect(server.heartbeats).toHaveLength(1);
+  });
+
+  it('say the stream is up while connect() holds one', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')], 2));
+    const c = client(server);
+    const stop = new AbortController();
+    const connected = c.connect({ signal: stop.signal });
+    await until(() => server.streams.length === 1);
+    server.put();
+    await until(() => c.version === 2);
+    const ctx = new Ctx();
+    await c.scope(ctx);
+    await ctx.settle();
+    expect(server.heartbeats[0]).toMatchObject({ connection: 'stream', rulesetVersion: 2 });
+    stop.abort();
+    await connected;
+  });
+
+  it('report no version before a ruleset, and warn once per outage', async () => {
+    const t = clock();
+    const warnings: string[] = [];
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    server.down = true;
+    server.heartbeatStatus = 503;
+    const c = client(server, {
+      now: t.now,
+      heartbeatMs: 1000,
+      logger: { warn: (m) => warnings.push(m), error: () => undefined },
+    });
+    for (let i = 0; i < 3; i++) {
+      const ctx = new Ctx();
+      await c.scope(ctx);
+      await ctx.settle();
+      t.advance(1000);
+    }
+    expect(server.heartbeats).toHaveLength(3);
+    expect(server.heartbeats[0]).toMatchObject({ rulesetVersion: null });
+    expect(c.heartbeats).toBe(0);
+    expect(warnings.filter((w) => w === 'could not send heartbeat')).toHaveLength(1);
+    server.heartbeatStatus = 202;
+    const ctx = new Ctx();
+    await c.scope(ctx);
+    await ctx.settle();
+    expect(c.heartbeats).toBe(1);
+  });
+
+  it('are not sent when turned off or once closed', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const off = client(server, { sendHeartbeats: false });
+    const ctx = new Ctx();
+    await off.scope(ctx);
+    await ctx.settle();
+    expect(server.heartbeats).toEqual([]);
+
+    const closed = client(server);
+    await closed.close();
+    const later = new Ctx();
+    await closed.scope(later);
+    await later.settle();
+    expect(server.heartbeats).toEqual([]);
+  });
+
+  it('carry the version in package.json', () => {
+    const pkg = JSON.parse(
+      readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'),
+    ) as { version: string };
+    expect(SDK_VERSION).toBe(pkg.version);
+  });
+});
+
+describe('heartbeat helpers', () => {
+  it('hold the answered interval to 10 s to 1 h and fall back without one', () => {
+    expect(heartbeatInterval({ intervalSeconds: 60 }, 5)).toBe(60_000);
+    expect(heartbeatInterval({ intervalSeconds: 1 }, 5)).toBe(10_000);
+    expect(heartbeatInterval({ intervalSeconds: 7200 }, 5)).toBe(3_600_000);
+    expect(heartbeatInterval({ intervalSeconds: Infinity }, 5)).toBe(5);
+    expect(heartbeatInterval({}, 5)).toBe(5);
+    expect(heartbeatInterval(null, 5)).toBe(5);
+    expect(heartbeatInterval([60], 5)).toBe(5);
+  });
+
+  it('name the runtime in at most 64 printable characters', () => {
+    expect(edgeRuntime('Cloudflare-Workers')).toBe('Cloudflare-Workers');
+    expect(edgeRuntime('Deno/2.1.4')).toBe('Deno/2.1.4');
+    expect(edgeRuntime(' Node.js/22\n')).toBe('Node.js/22');
+    expect(edgeRuntime('x'.repeat(100))).toBe('x'.repeat(64));
+    expect(edgeRuntime('Bün/1')).toBe('Bn/1');
+    expect(edgeRuntime('')).toBeUndefined();
+    expect(edgeRuntime(undefined)).toBeUndefined();
+    expect(edgeRuntime(42)).toBeUndefined();
   });
 });

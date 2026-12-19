@@ -21,6 +21,12 @@ import { SseParser, readEvents, type SseMessage } from './sse.js';
 
 export type JsonValue = Flag['variants'][number]['value'];
 
+/** This SDK's version, sent in its user agent and heartbeats. */
+export const SDK_VERSION = '0.1.0';
+
+/** Shortest and longest heartbeat interval the client keeps, whatever the server asks. */
+const HEARTBEAT_BOUNDS_MS = { min: 10_000, max: 3_600_000 };
+
 export interface Logger {
   warn(message: string, meta?: Record<string, unknown>): void;
   error(message: string, meta?: Record<string, unknown>): void;
@@ -61,6 +67,17 @@ export interface EdgeOptions {
   maxEvents?: number;
   /** Context and flag pairs this isolate remembers as already reported (10,000). */
   maxSeenContexts?: number;
+  /**
+   * Report this isolate to the server (SDK version, runtime, whether a
+   * `connect()` stream is up, the ruleset version in use) so the admin can
+   * show connected, stale and outdated instances (true). Carries no
+   * contexts. A beat rides on a request: the first scope once the interval
+   * has passed sends one through `waitUntil`, so an idle isolate sends none
+   * and shows as stale, as it should.
+   */
+  sendHeartbeats?: boolean;
+  /** How often heartbeats are sent until the server says otherwise (60 s). */
+  heartbeatMs?: number;
   logger?: Logger;
   fetch?: typeof fetch;
   /** The clock, for tests. */
@@ -125,6 +142,34 @@ interface CacheEntry {
 }
 
 const silent: Logger = { warn: () => undefined, error: () => undefined };
+
+/**
+ * The interval a heartbeat answer asks for, held to 10 s to 1 h, or
+ * `fallback` when it names none.
+ */
+export function heartbeatInterval(body: unknown, fallback: number): number {
+  const seconds =
+    typeof body === 'object' && body !== null && !Array.isArray(body)
+      ? (body as Record<string, unknown>)['intervalSeconds']
+      : undefined;
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return fallback;
+  return Math.min(HEARTBEAT_BOUNDS_MS.max, Math.max(HEARTBEAT_BOUNDS_MS.min, seconds * 1000));
+}
+
+/**
+ * The runtime as its navigator.userAgent names it ("Cloudflare-Workers",
+ * "Deno/2.1.4", "Node.js/22"), cut to the 64 printable ASCII characters a
+ * heartbeat allows, or undefined when there is none.
+ */
+export function edgeRuntime(userAgent: unknown): string | undefined {
+  if (typeof userAgent !== 'string') return undefined;
+  const text = userAgent
+    .replace(/[^\x20-\x7e]/g, '')
+    .trim()
+    .slice(0, 64)
+    .trim();
+  return text === '' ? undefined : text;
+}
 
 /** An AbortSignal that fires after `ms` or when `parent` does, without AbortSignal.any. */
 function deadline(ms: number, parent: AbortSignal): { signal: AbortSignal; clear: () => void } {
@@ -201,11 +246,20 @@ export class EdgeClient {
   private readonly carry: EventBuffer;
   private retryAt = 0;
   private sendFailures = 0;
+  /** When the next heartbeat is due; 0 sends one with the first scope. */
+  private beatAt = 0;
+  private beating: Promise<void> | null = null;
+  private heartbeatFailures = 0;
+  private readonly startedAt: number;
   private readonly o: ResolvedOptions;
   /** Full refetches forced because a ruleset or patch did not match its checksum. */
   resyncs = 0;
   /** Refreshes answered with only what changed (a delta) rather than the whole ruleset. */
   deltas = 0;
+  /** Names this isolate in heartbeats, and so on the admin's connected SDKs page. */
+  readonly instanceId: string = crypto.randomUUID();
+  /** Heartbeats the server accepted. */
+  heartbeats = 0;
 
   constructor(options: EdgeOptions) {
     if (typeof options.sdkKey !== 'string' || !/^fss_/.test(options.sdkKey)) {
@@ -224,6 +278,8 @@ export class EdgeClient {
       maxExposureKeys: 1000,
       maxEvents: 1000,
       maxSeenContexts: 10_000,
+      sendHeartbeats: true,
+      heartbeatMs: 60_000,
       ...options,
       baseUrl: options.baseUrl.replace(/\/+$/, ''),
       cache: options.cache,
@@ -232,6 +288,7 @@ export class EdgeClient {
       now: options.now ?? Date.now,
     };
     this.carry = new EventBuffer(this.o.maxExposureKeys, this.o.maxEvents, this.o.now());
+    this.startedAt = this.o.now();
   }
 
   get status(): Status {
@@ -287,6 +344,7 @@ export class EdgeClient {
     if (this.state !== 'closed') {
       if (this.ruleset === undefined) await this.load(ctx);
       else if (this.isStale()) this.background(this.refresh(ctx), ctx);
+      this.maybeHeartbeat(ctx);
     }
     return new FlagScope(this, this.ruleset, ctx);
   }
@@ -383,7 +441,7 @@ export class EdgeClient {
   private headers(extra: Record<string, string> = {}): Record<string, string> {
     return {
       authorization: `Bearer ${this.o.sdkKey}`,
-      'user-agent': 'flagship-edge/0.1.0',
+      'user-agent': `flagship-edge/${SDK_VERSION}`,
       ...extra,
     };
   }
@@ -709,6 +767,57 @@ export class EdgeClient {
       const base = Math.min(this.o.reconnectMs.max, this.o.reconnectMs.initial * 2 ** attempt);
       attempt = Math.min(attempt + 1, 20);
       await sleep(base * (0.5 + Math.random() / 2), outer);
+    }
+  }
+
+  /** Sends a heartbeat through `ctx.waitUntil` when one is due and none is on its way. */
+  private maybeHeartbeat(ctx: WaitUntil | undefined): void {
+    if (!this.o.sendHeartbeats || this.beating !== null || this.o.now() < this.beatAt) return;
+    // A failed beat waits the configured interval: the next one says the same, only later.
+    this.beatAt = this.o.now() + this.o.heartbeatMs;
+    this.beating = this.heartbeat().finally(() => {
+      this.beating = null;
+    });
+    this.background(this.beating, ctx);
+  }
+
+  private async heartbeat(): Promise<void> {
+    const instance: Record<string, unknown> = {
+      id: this.instanceId,
+      sdk: 'edge',
+      version: SDK_VERSION,
+      connection: this.live ? 'stream' : 'poll',
+      rulesetVersion: this.ruleset?.version ?? null,
+      startedAt: this.startedAt,
+    };
+    const runtime = edgeRuntime(
+      (globalThis as { navigator?: { userAgent?: unknown } }).navigator?.userAgent,
+    );
+    if (runtime !== undefined) instance['runtime'] = runtime;
+    const d = deadline(this.o.requestTimeoutMs, this.lifetime.signal);
+    try {
+      const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/heartbeat`, {
+        method: 'POST',
+        headers: this.headers({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ instances: [instance] }),
+        signal: d.signal,
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        throw new Error(`heartbeat answered ${res.status}`);
+      }
+      const ms = heartbeatInterval(await res.json(), this.o.heartbeatMs);
+      this.beatAt = this.o.now() + ms;
+      this.heartbeats++;
+      this.heartbeatFailures = 0;
+    } catch (err) {
+      if (this.lifetime.signal.aborted) return;
+      // Once per outage: ruleset requests already report a server that is down.
+      if (this.heartbeatFailures++ === 0) {
+        this.o.logger.warn('could not send heartbeat', { error: String(err) });
+      }
+    } finally {
+      d.clear();
     }
   }
 

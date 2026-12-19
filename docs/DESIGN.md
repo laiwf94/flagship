@@ -2285,6 +2285,22 @@ events):
   `connection` saying whether the stream is up or it is polling. `sendHeartbeats: false` turns
   it off and offline mode never sends. A failed beat is not retried early, since the next one
   says the same, and it warns once per outage. `client.instanceId` is the id it reports.
+- **Browser SDK**: the same schedule with the client key, first beat with the first answer.
+  `connection` is `stream` while the client stream is open. `runtime` is only the browser's
+  name and major version (`chrome 131`, `safari 18`), never the user agent, so a beat adds
+  nothing to fingerprint a user; an unknown browser sends none. Each page load is a new
+  instance that goes stale once the tab closes. `sendHeartbeats: false` turns it off, and
+  offline clients never send.
+- **Edge SDK**: an isolate may be frozen between requests, so it keeps no timer. A beat rides
+  on a request instead: the first `scope()` once the interval has passed sends one through
+  `waitUntil`, never two at once. An isolate that serves nothing sends nothing and shows as
+  stale, which is what it is. `runtime` is the runtime's `navigator.userAgent`
+  (`Cloudflare-Workers`, `Deno/2.1.4`) held to 64 printable characters, and `connection` is
+  `stream` while `connect()` holds one.
+- **Go SDK**: a goroutine sends the first beat with the first ruleset (or after
+  `HeartbeatInterval` without one), then one per interval the server asks for, with
+  `runtime` `go 1.24.1`. `DisableHeartbeats` turns it off, `Close` stops it, and
+  `InstanceID()` and `Heartbeats()` report what it sent.
 - **Relay**: passes heartbeats through under the SDK's own key for now, without buffering.
 
 **In memory, then Postgres.** `SdkInstanceQueue` holds the latest heartbeat per (environment,

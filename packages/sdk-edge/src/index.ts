@@ -1,4 +1,4 @@
-export { AuthError, ChecksumError, EdgeClient, FlagScope } from './client.js';
+export { AuthError, ChecksumError, EdgeClient, FlagScope, SDK_VERSION } from './client.js';
 export type {
   ChangeEvent,
   Context,

@@ -1,7 +1,7 @@
 import { createClient } from '@flagship/browser';
 import { loadCases, mismatch, type Observed } from '@flagship/conformance';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { testApp, type TestApp } from '../test/app.js';
 import { PASSWORD, signIn, type Client } from '../test/session.js';
 import { seedRuleset } from '../test/seed.js';
@@ -80,12 +80,16 @@ describe('browser SDK deltas against the real server', () => {
       streaming: false,
       sendExposures: false,
       fetch: (async (url: string, init?: RequestInit) => {
-        urls.push(url);
+        if (!url.endsWith('/sdk/v1/heartbeat')) urls.push(url);
         return fetch(url, init);
       }) as typeof fetch,
     });
     try {
       expect(await c.ready()).toBe(true);
+      // Its heartbeat reaches the real server with the client key.
+      await vi.waitFor(() => {
+        expect(c.heartbeats).toBe(1);
+      });
       const changes: string[][] = [];
       c.on((keys) => changes.push(keys));
       await serve('delta-a', 'on');

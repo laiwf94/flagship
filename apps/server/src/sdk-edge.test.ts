@@ -190,4 +190,32 @@ describe('the edge SDK against the real server', () => {
     expect(Number(conversions.n)).toBe([...served.values()].filter(Boolean).length);
     await client.close();
   });
+
+  it('reports the isolate on the connected SDKs listing, with the ruleset it uses', async () => {
+    const client = new EdgeClient({ sdkKey: key, baseUrl: base });
+    try {
+      const ctx = new Ctx();
+      const flags = await client.scope(ctx);
+      await ctx.settle();
+      expect(client.heartbeats).toBe(1);
+      const res = await admin.request('GET', `${P}/environments/production/sdk-instances`);
+      expect(res.statusCode, res.body).toBe(200);
+      const view = res.json<{
+        rulesetVersion: number;
+        instances: { id: string; sdk: string; version: string; runtime: string | null }[];
+      }>();
+      const mine = view.instances.find((i) => i.id === client.instanceId);
+      expect(mine).toMatchObject({
+        sdk: 'edge',
+        version: '0.1.0',
+        runtime: `Node.js/${process.versions.node.split('.')[0]}`,
+        connection: 'poll',
+        rulesetVersion: flags.version,
+        state: 'connected',
+        rulesetLagging: false,
+      });
+    } finally {
+      await client.close();
+    }
+  });
 });

@@ -3,7 +3,14 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { canonicalJson, sha256Hex } from './checksum.js';
-import { BrowserClient, createClient, type Context } from './client.js';
+import {
+  BrowserClient,
+  SDK_VERSION,
+  browserRuntime,
+  createClient,
+  heartbeatInterval,
+  type Context,
+} from './client.js';
 
 type Flags = Record<
   string,
@@ -14,6 +21,7 @@ class FakeEventSource {
   static last: FakeEventSource | undefined;
   readonly listeners = new Map<string, ((e: MessageEvent<string>) => void)[]>();
   closed = false;
+  readyState = 1;
   constructor(readonly url: string) {
     FakeEventSource.last = this;
   }
@@ -29,16 +37,35 @@ class FakeEventSource {
   }
 }
 
-/** A fake server: answers /evaluate from `answer(context)` and records /events posts. */
+interface Beat {
+  id: string;
+  sdk: string;
+  version: string;
+  runtime?: string;
+  connection: string;
+  rulesetVersion: number | null;
+  startedAt: number;
+}
+
+/**
+ * A fake server: answers /evaluate from `answer(context)`, records /events
+ * posts, and records heartbeats apart from `fetch`, so tests that count
+ * requests count only evaluations and events.
+ */
 function fakeServer(
   answer: (ctx: Context) => { version: number; flags: Flags; checksum?: string } | 'fail' | number,
 ) {
   const events: unknown[] = [];
   const bodies: Record<string, unknown[]>[] = [];
-  const state = { eventsStatus: 202 };
+  const heartbeats: { authorization: string | undefined; instances: Beat[] }[] = [];
+  const state: {
+    eventsStatus: number;
+    heartbeatStatus: number;
+    heartbeatInterval: number | undefined;
+  } = { eventsStatus: 202, heartbeatStatus: 202, heartbeatInterval: 60 };
   const pending: (() => void)[] = [];
   let hold = false;
-  const fetchFn = vi.fn(async (url: string, init?: RequestInit) => {
+  const calls = vi.fn(async (url: string, init?: RequestInit) => {
     const u = url;
     const body = JSON.parse(init?.body as string) as { context?: Context; events?: unknown[] };
     if (u.endsWith('/sdk/v1/events')) {
@@ -53,10 +80,24 @@ function fakeServer(
     if (typeof a === 'number') return new Response('{}', { status: a });
     return new Response(JSON.stringify(a), { status: 200 });
   });
+  const route = async (url: string, init?: RequestInit) => {
+    if (!url.endsWith('/sdk/v1/heartbeat')) return calls(url, init);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const body = JSON.parse(init?.body as string) as { instances: Beat[] };
+    heartbeats.push({ authorization: headers['authorization'], instances: body.instances });
+    if (state.heartbeatStatus !== 202) return new Response('{}', { status: state.heartbeatStatus });
+    return new Response(
+      JSON.stringify({ accepted: body.instances.length, intervalSeconds: state.heartbeatInterval }),
+      { status: 202 },
+    );
+  };
   return {
-    fetch: fetchFn as unknown as typeof fetch,
+    fetch: route as unknown as typeof fetch,
+    /** Every request but heartbeats. */
+    calls,
     events,
     bodies,
+    heartbeats,
     state,
     hold: () => {
       hold = true;
@@ -135,7 +176,7 @@ describe('BrowserClient', () => {
     c.on((keys) => changes.push(keys));
     FakeEventSource.last?.emit('version', { version: 1 });
     await Promise.resolve();
-    expect(server.fetch).toHaveBeenCalledTimes(1);
+    expect(server.calls).toHaveBeenCalledTimes(1);
     on = true;
     version = 2;
     FakeEventSource.last?.emit('version', { version: 2 });
@@ -472,7 +513,7 @@ describe('answer checksums', () => {
 
   it('stops retrying once closed, and an identify replaces a pending retry', async () => {
     const server = fakeServer(() => ({ version: 1, flags: flags(true), checksum: 'f'.repeat(64) }));
-    const calls = (server.fetch as unknown as { mock: { calls: unknown[] } }).mock.calls;
+    const calls = server.calls.mock.calls;
     const c = make(server, { retryMs: { initial: 200, max: 200 }, streaming: false });
     await vi.waitFor(
       () => {
@@ -517,6 +558,7 @@ describe('answer deltas', () => {
     const state = { version: 1, mode: 'ok' as Mode };
     const urls: string[] = [];
     const fetchFn = vi.fn(async (url: string) => {
+      if (url.endsWith('/sdk/v1/heartbeat')) return Response.json({ accepted: 1 }, { status: 202 });
       urls.push(url);
       const flagsNow = history.get(state.version) as Flags;
       const checksum = checksumOf(flagsNow);
@@ -649,6 +691,7 @@ describe('answer deltas', () => {
     const real = server.fetch;
     let n = 0;
     (c as unknown as { o: { fetch: typeof fetch } }).o.fetch = (async (url: string) => {
+      if (url.endsWith('/sdk/v1/heartbeat')) return real(url);
       if (++n === 2) throw new TypeError('network down');
       return real(url);
     }) as typeof fetch;
@@ -696,5 +739,188 @@ describe('answer deltas', () => {
     await refresh(c);
     expect(server.urls.map(query)).toEqual(['', '']);
     expect(c.boolVariation('checkout', false)).toBe(true);
+  });
+});
+
+describe('heartbeats', () => {
+  it('reports the client with its first answer, and keeps the interval the server asks for', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      const server = fakeServer(() => ({ version: 7, flags: flags(true) }));
+      server.state.heartbeatInterval = 20;
+      const c = make(server, { heartbeatMs: 300_000 });
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.waitFor(() => {
+        expect(c.heartbeats).toBe(1);
+      });
+      expect(server.heartbeats).toEqual([
+        {
+          authorization: 'Bearer fsc_test',
+          instances: [
+            {
+              id: c.instanceId,
+              sdk: 'browser',
+              version: SDK_VERSION,
+              runtime: browserRuntime(navigator.userAgent),
+              connection: 'stream',
+              rulesetVersion: 7,
+              startedAt: expect.any(Number) as number,
+            },
+          ],
+        },
+      ]);
+      // The id passes the server's check: 8 to 64 letters, digits, - or _.
+      expect(c.instanceId).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+      // The server asked for 20 s, not the 300 s configured.
+      await vi.advanceTimersByTimeAsync(19_000);
+      expect(server.heartbeats).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.waitFor(() => {
+        expect(c.heartbeats).toBe(2);
+      });
+      // Without an interval in the answer, the configured one applies.
+      server.state.heartbeatInterval = undefined;
+      await vi.advanceTimersByTimeAsync(20_000);
+      await vi.waitFor(() => {
+        expect(c.heartbeats).toBe(3);
+      });
+      await vi.advanceTimersByTimeAsync(299_000);
+      expect(server.heartbeats).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.waitFor(() => {
+        expect(c.heartbeats).toBe(4);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('says it is not streaming when the stream is down or off', async () => {
+    const server = fakeServer(() => ({ version: 3, flags: flags(true) }));
+    const c = make(server, { streaming: false });
+    await vi.waitFor(() => {
+      expect(c.heartbeats).toBe(1);
+    });
+    expect(server.heartbeats[0]?.instances[0]?.connection).toBe('poll');
+
+    const other = fakeServer(() => ({ version: 3, flags: flags(true) }));
+    const d = make(other);
+    (FakeEventSource.last as FakeEventSource).readyState = 0;
+    await vi.waitFor(() => {
+      expect(d.heartbeats).toBe(1);
+    });
+    expect(other.heartbeats[0]?.instances[0]?.connection).toBe('poll');
+  });
+
+  it('beats without a version when no answer arrives, and keeps beating through failures', async () => {
+    const server = fakeServer(() => 'fail');
+    server.state.heartbeatStatus = 503;
+    const c = make(server, { heartbeatMs: 20, streaming: false });
+    await vi.waitFor(() => {
+      expect(server.heartbeats.length).toBeGreaterThanOrEqual(2);
+    });
+    expect(c.heartbeats).toBe(0);
+    expect(server.heartbeats[0]?.instances[0]?.rulesetVersion).toBeNull();
+    server.state.heartbeatStatus = 202;
+    await vi.waitFor(() => {
+      expect(c.heartbeats).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  it('survives a network error', async () => {
+    const server = fakeServer(() => ({ version: 1, flags: flags(true) }));
+    // Without an interval in the answer, beats keep the configured 20 ms.
+    server.state.heartbeatInterval = undefined;
+    const c = make(server, { heartbeatMs: 20 });
+    await c.ready();
+    const real = server.fetch;
+    let failed = 0;
+    (c as unknown as { o: { fetch: typeof fetch } }).o.fetch = (async (
+      url: string,
+      init?: RequestInit,
+    ) => {
+      if (url.endsWith('/sdk/v1/heartbeat') && failed++ < 2) throw new TypeError('network down');
+      return real(url, init);
+    }) as typeof fetch;
+    await vi.waitFor(() => {
+      expect(failed).toBeGreaterThanOrEqual(3);
+    });
+    await vi.waitFor(() => {
+      expect(c.heartbeats).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it('sends none when turned off, and stops at close', async () => {
+    const server = fakeServer(() => ({ version: 1, flags: flags(true) }));
+    const c = make(server, { sendHeartbeats: false, heartbeatMs: 10 });
+    await c.ready();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(server.heartbeats).toEqual([]);
+
+    const other = fakeServer(() => ({ version: 1, flags: flags(true) }));
+    const d = make(other, { heartbeatMs: 20 });
+    await vi.waitFor(() => {
+      expect(d.heartbeats).toBe(1);
+    });
+    d.close();
+    const after = other.heartbeats.length;
+    await new Promise((r) => setTimeout(r, 80));
+    expect(other.heartbeats).toHaveLength(after);
+  });
+
+  it('carries the version in package.json', () => {
+    const pkg = JSON.parse(
+      readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'),
+    ) as {
+      version: string;
+    };
+    expect(SDK_VERSION).toBe(pkg.version);
+  });
+});
+
+describe('heartbeatInterval', () => {
+  it('holds the answer to 10 s to 1 h and falls back without one', () => {
+    expect(heartbeatInterval({ intervalSeconds: 60 }, 5)).toBe(60_000);
+    expect(heartbeatInterval({ intervalSeconds: 1 }, 5)).toBe(10_000);
+    expect(heartbeatInterval({ intervalSeconds: 7200 }, 5)).toBe(3_600_000);
+    expect(heartbeatInterval({ intervalSeconds: Number.NaN }, 5)).toBe(5);
+    expect(heartbeatInterval({ intervalSeconds: '60' }, 5)).toBe(5);
+    expect(heartbeatInterval(null, 5)).toBe(5);
+    expect(heartbeatInterval([], 5)).toBe(5);
+  });
+});
+
+describe('browserRuntime', () => {
+  it('names the browser and its major version only', () => {
+    const ua = {
+      chrome:
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.86 Safari/537.36',
+      edge: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.2903.70',
+      opera:
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 OPR/115.0.0.0',
+      samsung:
+        'Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/27.0 Chrome/125.0.0.0 Mobile Safari/537.36',
+      firefox:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 14.7; rv:133.0) Gecko/20100101 Firefox/133.0',
+      firefoxIos:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/133.0 Mobile/15E148 Safari/605.1.15',
+      chromeIos:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1',
+      safari:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15',
+      safariIos:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+    };
+    expect(browserRuntime(ua.chrome)).toBe('chrome 131');
+    expect(browserRuntime(ua.edge)).toBe('edge 131');
+    expect(browserRuntime(ua.opera)).toBe('opera 115');
+    expect(browserRuntime(ua.samsung)).toBe('samsung 27');
+    expect(browserRuntime(ua.firefox)).toBe('firefox 133');
+    expect(browserRuntime(ua.firefoxIos)).toBe('firefox 133');
+    expect(browserRuntime(ua.chromeIos)).toBe('chrome 131');
+    expect(browserRuntime(ua.safari)).toBe('safari 18');
+    expect(browserRuntime(ua.safariIos)).toBe('safari 18');
+    expect(browserRuntime('curl/8.5.0')).toBeUndefined();
+    expect(browserRuntime(undefined)).toBeUndefined();
   });
 });

@@ -86,6 +86,12 @@ export class FakeServer {
   down = false;
   readonly requests: { path: string; headers: Headers }[] = [];
   readonly events: Record<string, unknown>[] = [];
+  /** The instances of every heartbeat received. */
+  readonly heartbeats: Record<string, unknown>[] = [];
+  /** Status heartbeats answer with instead of 202. */
+  heartbeatStatus = 202;
+  /** The interval heartbeat answers ask for; undefined leaves it out. */
+  heartbeatInterval: number | undefined = 60;
   readonly streams: Stream[] = [];
   private readonly encoder = new TextEncoder();
   private gate: Promise<void> | null = null;
@@ -161,6 +167,8 @@ export class FakeServer {
         );
       case '/sdk/v1/events':
         return this.answerEvents(init);
+      case '/sdk/v1/heartbeat':
+        return this.answerHeartbeat(init);
       case '/sdk/v1/stream':
         return this.answerStream(headers, init?.signal ?? undefined);
       default:
@@ -218,6 +226,16 @@ export class FakeServer {
       return new Response('{}', { status: next.status, headers: h });
     }
     return new Response('{"accepted":1}', { status: 202 });
+  }
+
+  private answerHeartbeat(init: RequestInit | undefined): Response {
+    const body = JSON.parse(init?.body as string) as { instances: Record<string, unknown>[] };
+    this.heartbeats.push(...body.instances);
+    if (this.heartbeatStatus !== 202) return new Response('{}', { status: this.heartbeatStatus });
+    return Response.json(
+      { accepted: body.instances.length, intervalSeconds: this.heartbeatInterval },
+      { status: 202 },
+    );
   }
 
   private answerStream(headers: Headers, signal: AbortSignal | undefined): Response {

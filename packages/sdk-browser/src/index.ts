@@ -1,4 +1,4 @@
-export { BrowserClient, createClient } from './client.js';
+export { BrowserClient, SDK_VERSION, createClient } from './client.js';
 export type {
   Bootstrap,
   BrowserClientOptions,

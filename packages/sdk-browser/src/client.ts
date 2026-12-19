@@ -1,5 +1,11 @@
 import { canonicalJson, sha256Hex } from './checksum.js';
 
+/** This SDK's version, sent in heartbeats. */
+export const SDK_VERSION = '0.1.0';
+
+/** Shortest and longest heartbeat interval the client keeps, whatever the server asks. */
+const HEARTBEAT_BOUNDS_MS = { min: 10_000, max: 3_600_000 };
+
 /** Attributes of the current user. `key` identifies them. */
 export type Context = { key: string } & Record<
   string,
@@ -85,6 +91,16 @@ export interface BrowserClientOptions {
   maxEvents?: number;
   /** First and largest delay before refetching an answer that failed its checksum (1 s, 30 s). */
   retryMs?: { initial: number; max: number };
+  /**
+   * Report this page's client to the server (SDK version, browser name and
+   * major version, whether the stream is up, the ruleset version of the
+   * values in use) so the admin can show connected, stale and outdated
+   * instances (true). Carries no context and no full user agent. Offline
+   * clients never send it.
+   */
+  sendHeartbeats?: boolean;
+  /** How often heartbeats are sent until the server says otherwise (60 s). */
+  heartbeatMs?: number;
   fetch?: typeof fetch;
   EventSource?: typeof EventSource;
   sendBeacon?: (url: string, data: Blob) => boolean;
@@ -109,6 +125,10 @@ export class BrowserClient {
   private source: EventSource | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Whether the first beat has been scheduled for the first answer. */
+  private beatOnAnswer = false;
+  private readonly startedAt = Date.now();
   private checksumFailures = 0;
   private readonly listeners = new Set<Listener>();
   private readonly readyWaiters: (() => void)[] = [];
@@ -147,6 +167,10 @@ export class BrowserClient {
   droppedEvents = 0;
   /** Refreshes answered with only the flags that changed, applied and verified. */
   deltas = 0;
+  /** Names this client in heartbeats, and so on the admin's connected SDKs page. */
+  readonly instanceId: string = eventId();
+  /** Heartbeats the server accepted. */
+  heartbeats = 0;
   /** The last verified answer and the context it is for: what a delta applies to. */
   private held: Held | undefined;
   private readonly offline: boolean;
@@ -188,6 +212,8 @@ export class BrowserClient {
       maxExposureKeys: 1000,
       maxEvents: 1000,
       retryMs: { initial: 1000, max: 30_000 },
+      sendHeartbeats: true,
+      heartbeatMs: 60_000,
       fetch: globalThis.fetch.bind(globalThis),
       warn: () => undefined,
       ...options,
@@ -230,6 +256,8 @@ export class BrowserClient {
       void this.flush();
     }, this.o.exposureFlushMs);
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onHide);
+    // The first beat goes with the first answer, so it says which version is in use.
+    if (this.o.sendHeartbeats) this.scheduleHeartbeat(this.o.heartbeatMs);
   }
 
   /** Resolves true once values for the current context have loaded. */
@@ -460,6 +488,10 @@ export class BrowserClient {
       }
       if (isDelta) this.deltas++;
       this.checksumFailures = 0;
+      if (this.o.sendHeartbeats && !this.beatOnAnswer) {
+        this.beatOnAnswer = true;
+        this.scheduleHeartbeat(0);
+      }
       // Only a verified answer can be the base of a delta.
       this.held =
         actual === undefined
@@ -615,6 +647,53 @@ export class BrowserClient {
     }
   }
 
+  private scheduleHeartbeat(delayMs: number): void {
+    if (this.closed) return;
+    if (this.heartbeatTimer !== null) clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = setTimeout(() => {
+      this.heartbeatTimer = null;
+      void this.heartbeat();
+    }, delayMs);
+  }
+
+  /**
+   * Tells the server this client is alive and which values it serves, then
+   * schedules the next beat at the interval the server answers with. A
+   * failed beat is not retried early: the next one says the same, only later.
+   */
+  private async heartbeat(): Promise<void> {
+    let interval = this.o.heartbeatMs;
+    const instance: Record<string, unknown> = {
+      id: this.instanceId,
+      sdk: 'browser',
+      version: SDK_VERSION,
+      connection: this.source?.readyState === 1 ? 'stream' : 'poll',
+      rulesetVersion: this.version >= 0 ? this.version : null,
+      startedAt: this.startedAt,
+    };
+    const runtime = browserRuntime(
+      typeof navigator === 'undefined' ? undefined : navigator.userAgent,
+    );
+    if (runtime !== undefined) instance['runtime'] = runtime;
+    try {
+      const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/heartbeat`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${this.o.clientKey}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ instances: [instance] }),
+      });
+      if (res.ok) {
+        interval = heartbeatInterval(await res.json(), interval);
+        this.heartbeats++;
+      }
+    } catch {
+      // Offline or server down: the next beat says the same, only later.
+    }
+    this.scheduleHeartbeat(interval);
+  }
+
   close(): void {
     if (this.closed) return;
     this.beacon();
@@ -622,6 +701,7 @@ export class BrowserClient {
     this.source?.close();
     if (this.timer !== null) clearInterval(this.timer);
     if (this.retryTimer !== null) clearTimeout(this.retryTimer);
+    if (this.heartbeatTimer !== null) clearTimeout(this.heartbeatTimer);
     if (typeof document !== 'undefined')
       document.removeEventListener('visibilitychange', this.onHide);
   }
@@ -826,6 +906,38 @@ function validContextKey(key: unknown): boolean {
 }
 
 /** A random id for a conversion, so a retried request is stored once. */
+/**
+ * The interval a heartbeat answer asks for, held to 10 s to 1 h, or
+ * `fallback` when it names none.
+ */
+export function heartbeatInterval(body: unknown, fallback: number): number {
+  const seconds = isObject(body) ? body['intervalSeconds'] : undefined;
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return fallback;
+  return Math.min(HEARTBEAT_BOUNDS_MS.max, Math.max(HEARTBEAT_BOUNDS_MS.min, seconds * 1000));
+}
+
+/**
+ * The browser's name and major version from its user agent, such as
+ * "chrome 131", or undefined for one it does not recognise. Only the major
+ * version is reported, so the heartbeat adds nothing to fingerprint a user.
+ */
+export function browserRuntime(userAgent: string | undefined): string | undefined {
+  if (userAgent === undefined) return undefined;
+  const patterns: [string, RegExp][] = [
+    ['edge', /\bEdg(?:e|A|iOS)?\/(\d+)/],
+    ['opera', /\bOPR\/(\d+)/],
+    ['samsung', /\bSamsungBrowser\/(\d+)/],
+    ['firefox', /\b(?:Firefox|FxiOS)\/(\d+)/],
+    ['chrome', /\b(?:Chrome|CriOS)\/(\d+)/],
+    ['safari', /\bVersion\/(\d+)[^ ]* (?:Mobile\/\S+ )?Safari\//],
+  ];
+  for (const [name, re] of patterns) {
+    const m = re.exec(userAgent);
+    if (m !== null) return `${name} ${m[1]}`;
+  }
+  return undefined;
+}
+
 function eventId(): string {
   const c = globalThis.crypto as Crypto | undefined;
   if (typeof c?.randomUUID === 'function') return c.randomUUID();

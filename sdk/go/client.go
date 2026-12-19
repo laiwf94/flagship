@@ -12,6 +12,7 @@ import (
 	"math"
 	mrand "math/rand/v2"
 	"net/http"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,7 +29,17 @@ import (
 // batches. The behaviour follows @flagship/node; docs/DESIGN.md has the
 // details.
 
-const userAgent = "flagship-go/0.1.0"
+// SDKVersion is this SDK's version, sent in its user agent and heartbeats.
+const SDKVersion = "0.1.0"
+
+const userAgent = "flagship-go/" + SDKVersion
+
+// The shortest and longest heartbeat interval the client keeps, whatever
+// the server asks.
+const (
+	minHeartbeatInterval = 10 * time.Second
+	maxHeartbeatInterval = time.Hour
+)
 
 // ErrorProviderNotReady and ErrorTypeMismatch are the client's own error
 // codes: no ruleset has loaded yet, or the flag's value is not of the type
@@ -104,6 +115,14 @@ type Config struct {
 	// MaxSeenContexts is how many flag and context pairs are remembered as
 	// already reported; the oldest are forgotten first [10,000].
 	MaxSeenContexts int
+	// DisableHeartbeats stops reporting this instance to the server. A
+	// heartbeat says which SDK and Go version run, whether the stream is up
+	// and the ruleset version in use, so the admin can show connected,
+	// stale and outdated instances. It carries no contexts.
+	DisableHeartbeats bool
+	// HeartbeatInterval is how often heartbeats are sent until the server
+	// answers with an interval of its own [60 s].
+	HeartbeatInterval time.Duration
 	// Logger receives warnings and errors [discarded].
 	Logger Logger
 
@@ -128,6 +147,7 @@ func (c *Config) defaults() {
 	setDuration(&c.ReconnectInitial, time.Second)
 	setDuration(&c.ReconnectMax, 30*time.Second)
 	setDuration(&c.FlushInterval, 10*time.Second)
+	setDuration(&c.HeartbeatInterval, time.Minute)
 	setInt(&c.MaxStreamBatch, 256)
 	setInt(&c.MaxMessageBytes, 64<<20)
 	setInt(&c.MaxExposureKeys, 10_000)
@@ -197,6 +217,12 @@ type Client struct {
 	resyncs   atomic.Int64
 	deltas    atomic.Int64
 
+	instanceID string
+	startedAt  int64
+	heartbeats atomic.Int64
+	// streaming mirrors streamUp for the heartbeat goroutine.
+	streaming atomic.Bool
+
 	mu        sync.Mutex // guards status and the listeners
 	status    Status
 	listeners struct {
@@ -248,6 +274,9 @@ func NewClient(cfg Config) (*Client, error) {
 		seen:    newSeenSet(cfg.MaxSeenContexts),
 		ctx:     ctx,
 		cancel:  cancel,
+
+		instanceID: newInstanceID(),
+		startedAt:  cfg.now().UnixMilli(),
 	}
 	c.listeners.change = map[int]func(ChangeEvent){}
 	c.listeners.status = map[int]func(Status){}
@@ -265,6 +294,13 @@ func NewClient(cfg Config) (*Client, error) {
 		defer c.wg.Done()
 		c.flushLoop()
 	}()
+	if !cfg.DisableHeartbeats {
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			c.heartbeatLoop()
+		}()
+	}
 	return c, nil
 }
 
@@ -805,7 +841,7 @@ func (c *Client) streamLoop() {
 	for c.ctx.Err() == nil {
 		received, wait, err := c.streamOnce()
 		if errors.Is(err, errStreamAuth) || c.ctx.Err() != nil {
-			c.streamUp = false
+			c.setStreamUp(false)
 			c.refreshStatus()
 			return
 		}
@@ -815,7 +851,7 @@ func (c *Client) streamLoop() {
 		if c.streamUp {
 			downSince, lastPoll = time.Time{}, time.Time{}
 		}
-		c.streamUp = false
+		c.setStreamUp(false)
 		c.refreshStatus()
 		now := c.cfg.now()
 		if downSince.IsZero() {
@@ -857,6 +893,12 @@ func (c *Client) streamLoop() {
 	}
 }
 
+// setStreamUp records whether the stream is up, for the status and heartbeats.
+func (c *Client) setStreamUp(up bool) {
+	c.streamUp = up
+	c.streaming.Store(up)
+}
+
 func maxTime(a, b time.Time) time.Time {
 	if a.After(b) {
 		return a
@@ -891,7 +933,7 @@ func (c *Client) streamOnce() (received bool, wait time.Duration, err error) {
 	if res.StatusCode != http.StatusOK {
 		return false, retryAfter(res.Header), fmt.Errorf("stream answered %d", res.StatusCode)
 	}
-	c.streamUp = true
+	c.setStreamUp(true)
 	c.refreshStatus()
 	parser := newSSEParser(c.cfg.MaxMessageBytes)
 	buf := make([]byte, 32<<10)
@@ -1245,6 +1287,137 @@ func (c *Client) sendEvents(ctx context.Context, r eventBatch) (time.Duration, e
 		c.cfg.Logger.Warn("server refused events", "status", res.StatusCode)
 	}
 	return 0, nil
+}
+
+// --- Heartbeats ---
+
+// InstanceID names this client in heartbeats, and so on the admin's
+// connected SDKs page. It is random per client.
+func (c *Client) InstanceID() string { return c.instanceID }
+
+// Heartbeats counts the heartbeats the server accepted.
+func (c *Client) Heartbeats() int64 { return c.heartbeats.Load() }
+
+// newInstanceID returns a random version 4 UUID.
+func newInstanceID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+
+type heartbeatInstance struct {
+	ID             string `json:"id"`
+	SDK            string `json:"sdk"`
+	Version        string `json:"version"`
+	Runtime        string `json:"runtime"`
+	Connection     string `json:"connection"`
+	RulesetVersion *int64 `json:"rulesetVersion"`
+	StartedAt      int64  `json:"startedAt"`
+}
+
+type heartbeatRequest struct {
+	Instances []heartbeatInstance `json:"instances"`
+}
+
+// heartbeatInterval is the interval a heartbeat answer asks for, held to
+// 10 s to 1 h, or fallback when it names none.
+func heartbeatInterval(seconds *float64, fallback time.Duration) time.Duration {
+	if seconds == nil || math.IsNaN(*seconds) || math.IsInf(*seconds, 0) {
+		return fallback
+	}
+	// Compared as floats, so a huge answer can't overflow a Duration.
+	ns := *seconds * float64(time.Second)
+	switch {
+	case ns >= float64(maxHeartbeatInterval):
+		return maxHeartbeatInterval
+	case ns <= float64(minHeartbeatInterval):
+		return minHeartbeatInterval
+	}
+	return time.Duration(ns)
+}
+
+// heartbeatLoop sends the first beat with the first ruleset, so it says
+// which one is in use, and then one per interval the server asks for. A
+// failed beat is not retried early: the next one says the same, only later.
+func (c *Client) heartbeatLoop() {
+	first := time.NewTimer(c.cfg.HeartbeatInterval)
+	select {
+	case <-c.readyCh:
+	case <-first.C:
+	case <-c.ctx.Done():
+	}
+	first.Stop()
+	failures := 0
+	for c.ctx.Err() == nil {
+		interval, err := c.heartbeat()
+		if err != nil {
+			if c.ctx.Err() != nil {
+				return
+			}
+			// Once per outage: the stream or poll already reports a server that is down.
+			if failures == 0 {
+				c.cfg.Logger.Warn("could not send heartbeat", "error", err.Error())
+			}
+			failures++
+		} else {
+			failures = 0
+			c.heartbeats.Add(1)
+		}
+		if !c.sleep(interval) {
+			return
+		}
+	}
+}
+
+// heartbeat posts one beat and returns the interval until the next.
+func (c *Client) heartbeat() (time.Duration, error) {
+	interval := c.cfg.HeartbeatInterval
+	instance := heartbeatInstance{
+		ID:         c.instanceID,
+		SDK:        "go",
+		Version:    SDKVersion,
+		Runtime:    "go " + strings.TrimPrefix(runtime.Version(), "go"),
+		Connection: "poll",
+		StartedAt:  c.startedAt,
+	}
+	if c.streaming.Load() {
+		instance.Connection = "stream"
+	}
+	if s := c.snap.Load(); s != nil {
+		v := s.rs.Version
+		instance.RulesetVersion = &v
+	}
+	body, err := json.Marshal(heartbeatRequest{Instances: []heartbeatInstance{instance}})
+	if err != nil {
+		return interval, err
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.RequestTimeout)
+	defer cancel()
+	req, err := c.newRequest(ctx, http.MethodPost, "/sdk/v1/heartbeat", body)
+	if err != nil {
+		return interval, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return interval, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+		return interval, fmt.Errorf("heartbeat answered %d", res.StatusCode)
+	}
+	var answer struct {
+		IntervalSeconds *float64 `json:"intervalSeconds"`
+	}
+	// An answer without a readable interval keeps the configured one.
+	if json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&answer) != nil {
+		answer.IntervalSeconds = nil
+	}
+	return heartbeatInterval(answer.IntervalSeconds, interval), nil
 }
 
 // Close stops syncing, sends pending events (bounded by ctx) and marks the

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -156,6 +157,17 @@ type fakeServer struct {
 	eventBodies      []int
 	conns            []*streamConn
 	streamRetryAfter string
+	// heartbeats are the requests received; heartbeatStatus, when set,
+	// answers instead of 202, and heartbeatAnswer is the 202 body.
+	heartbeats      []heartbeatSeen
+	heartbeatStatus int
+	heartbeatAnswer string
+}
+
+type heartbeatSeen struct {
+	header   http.Header
+	instance heartbeatInstance
+	raw      map[string]any
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
@@ -164,6 +176,7 @@ func newFakeServer(t *testing.T) *fakeServer {
 	mux.HandleFunc("GET /sdk/v1/stream", s.stream)
 	mux.HandleFunc("GET /sdk/v1/ruleset", s.rulesetHandler)
 	mux.HandleFunc("POST /sdk/v1/events", s.eventsHandler)
+	mux.HandleFunc("POST /sdk/v1/heartbeat", s.heartbeatHandler)
 	s.Server = httptest.NewServer(mux)
 	t.Cleanup(func() {
 		s.mu.Lock()
@@ -268,6 +281,42 @@ func (s *fakeServer) eventsHandler(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", s.eventRetryAfter)
 	}
 	w.WriteHeader(status)
+}
+
+func (s *fakeServer) heartbeatHandler(w http.ResponseWriter, r *http.Request) {
+	var raw struct {
+		Instances []map[string]any `json:"instances"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil || len(raw.Instances) != 1 {
+		s.t.Errorf("heartbeat body: %v %v", err, raw)
+		return
+	}
+	text, _ := json.Marshal(raw.Instances[0])
+	var instance heartbeatInstance
+	dec := json.NewDecoder(strings.NewReader(string(text)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&instance); err != nil {
+		s.t.Errorf("heartbeat instance: %v", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.heartbeats = append(s.heartbeats, heartbeatSeen{header: r.Header.Clone(), instance: instance, raw: raw.Instances[0]})
+	if s.heartbeatStatus != 0 {
+		w.WriteHeader(s.heartbeatStatus)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+	answer := s.heartbeatAnswer
+	if answer == "" {
+		answer = `{"accepted":1,"intervalSeconds":60}`
+	}
+	_, _ = w.Write([]byte(answer))
+}
+
+func (s *fakeServer) beats() []heartbeatSeen {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]heartbeatSeen(nil), s.heartbeats...)
 }
 
 func (s *fakeServer) serve(f *fixture, etag string) {
@@ -1196,3 +1245,215 @@ type writerFunc func([]byte) (int, error)
 func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
 
 func math9() int64 { return 1<<63 - 1 - 5 }
+
+// --- Heartbeats ---
+
+// logLines collects warnings for tests that count them.
+type logLines struct {
+	mu    sync.Mutex
+	warns []string
+}
+
+func (l *logLines) Warn(msg string, _ ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warns = append(l.warns, msg)
+}
+
+func (l *logLines) Error(string, ...any) {}
+
+func (l *logLines) count(msg string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, w := range l.warns {
+		if w == msg {
+			n++
+		}
+	}
+	return n
+}
+
+var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func TestHeartbeatWithFirstRuleset(t *testing.T) {
+	s := newFakeServer(t)
+	f := newFixture(10, map[string]string{"checkout": boolFlag("checkout", true)})
+	cfg := testConfig(s)
+	cfg.HeartbeatInterval = time.Hour
+	before := time.Now().UnixMilli()
+	c := start(t, cfg)
+	conn := s.nextStream(t)
+	conn.send(f.put())
+	ready(t, c)
+	waitFor(t, "the first heartbeat", func() bool { return c.Heartbeats() == 1 })
+	beats := s.beats()
+	if len(beats) != 1 {
+		t.Fatalf("beats %d", len(beats))
+	}
+	b := beats[0]
+	if b.header.Get("Authorization") != "Bearer fss_test" || b.header.Get("User-Agent") != "flagship-go/"+SDKVersion {
+		t.Fatalf("headers %v", b.header)
+	}
+	if b.header.Get("Content-Type") != "application/json" {
+		t.Fatalf("content type %q", b.header.Get("Content-Type"))
+	}
+	in := b.instance
+	if in.ID != c.InstanceID() || !uuidPattern.MatchString(in.ID) {
+		t.Fatalf("id %q, client %q", in.ID, c.InstanceID())
+	}
+	if in.SDK != "go" || in.Version != SDKVersion || in.Connection != "stream" {
+		t.Fatalf("instance %+v", in)
+	}
+	if !regexp.MustCompile(`^go [0-9][\x20-\x7e]{0,60}$`).MatchString(in.Runtime) {
+		t.Fatalf("runtime %q", in.Runtime)
+	}
+	if in.RulesetVersion == nil || *in.RulesetVersion != 10 {
+		t.Fatalf("ruleset version %v", in.RulesetVersion)
+	}
+	if in.StartedAt < before || in.StartedAt > time.Now().UnixMilli() {
+		t.Fatalf("startedAt %d", in.StartedAt)
+	}
+	// Exactly the fields the server takes.
+	if len(b.raw) != 7 {
+		t.Fatalf("fields %v", b.raw)
+	}
+	other := start(t, testConfig(s))
+	if other.InstanceID() == c.InstanceID() {
+		t.Fatal("two clients share an instance id")
+	}
+}
+
+func TestHeartbeatSaysItPolls(t *testing.T) {
+	s := newFakeServer(t)
+	s.serve(newFixture(3, nil), `"3"`)
+	cfg := testConfig(s)
+	cfg.DisableStreaming = true
+	c := start(t, cfg)
+	ready(t, c)
+	waitFor(t, "a heartbeat", func() bool { return c.Heartbeats() == 1 })
+	in := s.beats()[0].instance
+	if in.Connection != "poll" || in.RulesetVersion == nil || *in.RulesetVersion != 3 {
+		t.Fatalf("instance %+v", in)
+	}
+}
+
+func TestHeartbeatKeepsTheServersInterval(t *testing.T) {
+	s := newFakeServer(t)
+	s.serve(newFixture(1, nil), `"1"`)
+	s.set(func(s *fakeServer) { s.heartbeatAnswer = `{"accepted":1}` })
+	cfg := testConfig(s)
+	cfg.DisableStreaming = true
+	cfg.HeartbeatInterval = 20 * time.Millisecond
+	c := start(t, cfg)
+	// Without an interval in the answer, the configured one applies.
+	waitFor(t, "beats at the configured interval", func() bool { return c.Heartbeats() >= 3 })
+	// The server asks for 10 s, the shortest kept, so no beat follows soon.
+	s.set(func(s *fakeServer) { s.heartbeatAnswer = `{"accepted":1,"intervalSeconds":10}` })
+	waitFor(t, "a beat with the new answer", func() bool { return len(s.beats()) >= 4 })
+	n := len(s.beats())
+	time.Sleep(200 * time.Millisecond)
+	if got := len(s.beats()); got != n {
+		t.Fatalf("beats went from %d to %d inside the server's interval", n, got)
+	}
+}
+
+func TestHeartbeatWithoutRulesetWarnsOncePerOutage(t *testing.T) {
+	s := newFakeServer(t)
+	s.set(func(s *fakeServer) {
+		s.streamStatus = http.StatusServiceUnavailable
+		s.rulesetStatus = http.StatusServiceUnavailable
+		s.heartbeatStatus = http.StatusServiceUnavailable
+	})
+	logs := &logLines{}
+	cfg := testConfig(s)
+	cfg.Logger = logs
+	cfg.HeartbeatInterval = 20 * time.Millisecond
+	c := start(t, cfg)
+	waitFor(t, "failed beats", func() bool { return len(s.beats()) >= 3 })
+	if c.Heartbeats() != 0 {
+		t.Fatalf("accepted %d", c.Heartbeats())
+	}
+	if got := logs.count("could not send heartbeat"); got != 1 {
+		t.Fatalf("warned %d times", got)
+	}
+	if in := s.beats()[0].instance; in.RulesetVersion != nil {
+		t.Fatalf("ruleset version %v before any ruleset", *in.RulesetVersion)
+	}
+	if v, ok := s.beats()[0].raw["rulesetVersion"]; !ok || v != nil {
+		t.Fatalf("rulesetVersion sent as %v", v)
+	}
+	s.set(func(s *fakeServer) { s.heartbeatStatus = 0; s.heartbeatAnswer = `{"accepted":1}` })
+	waitFor(t, "a beat once the server is back", func() bool { return c.Heartbeats() >= 1 })
+	s.set(func(s *fakeServer) { s.heartbeatStatus = http.StatusServiceUnavailable })
+	n := len(s.beats())
+	waitFor(t, "the next outage", func() bool { return len(s.beats()) >= n+2 })
+	if got := logs.count("could not send heartbeat"); got != 2 {
+		t.Fatalf("warned %d times over two outages", got)
+	}
+}
+
+func TestHeartbeatUnreachableServer(t *testing.T) {
+	logs := &logLines{}
+	c, err := NewClient(Config{
+		SDKKey: "fss_x", BaseURL: "http://127.0.0.1:1", ReconnectInitial: time.Millisecond,
+		HeartbeatInterval: 10 * time.Millisecond, Logger: logs, RequestTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a failed beat", func() bool { return logs.count("could not send heartbeat") == 1 })
+	c.Close(context.Background())
+	if c.Heartbeats() != 0 {
+		t.Fatal("a beat to nowhere was accepted")
+	}
+}
+
+func TestHeartbeatOffAndAfterClose(t *testing.T) {
+	s := newFakeServer(t)
+	s.serve(newFixture(1, nil), `"1"`)
+	s.set(func(s *fakeServer) { s.heartbeatAnswer = `{"accepted":1}` })
+	cfg := testConfig(s)
+	cfg.DisableStreaming = true
+	cfg.DisableHeartbeats = true
+	cfg.HeartbeatInterval = 10 * time.Millisecond
+	off := start(t, cfg)
+	ready(t, off)
+	time.Sleep(80 * time.Millisecond)
+	if n := len(s.beats()); n != 0 {
+		t.Fatalf("%d beats with heartbeats off", n)
+	}
+
+	cfg.DisableHeartbeats = false
+	on := start(t, cfg)
+	waitFor(t, "a beat", func() bool { return on.Heartbeats() >= 1 })
+	on.Close(context.Background())
+	n := len(s.beats())
+	time.Sleep(80 * time.Millisecond)
+	if got := len(s.beats()); got != n {
+		t.Fatalf("beats went from %d to %d after Close", n, got)
+	}
+}
+
+func TestHeartbeatInterval(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	cases := []struct {
+		in   *float64
+		want time.Duration
+	}{
+		{nil, 5 * time.Second},
+		{f(60), time.Minute},
+		{f(1), 10 * time.Second},
+		{f(-5), 10 * time.Second},
+		{f(7200), time.Hour},
+		{f(1e300), time.Hour},
+		{f(math.NaN()), 5 * time.Second},
+		{f(math.Inf(1)), 5 * time.Second},
+		{f(12.5), 12500 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		if got := heartbeatInterval(tc.in, 5*time.Second); got != tc.want {
+			t.Errorf("heartbeatInterval(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}

@@ -7,10 +7,14 @@ interface Answer {
   flags: Record<string, { value?: Value; variant?: string; reason: string }>;
 }
 
-/** Answers /evaluate with whatever `state.answer` holds, and counts every request. */
+/** Answers /evaluate with whatever `state.answer` holds, and counts every request but heartbeats. */
 function server(answer: Answer) {
-  const state = { answer, requests: 0, events: 0 };
+  const state = { answer, requests: 0, events: 0, heartbeats: 0 };
   const fetchFn = vi.fn((url: string) => {
+    if (url.endsWith('/sdk/v1/heartbeat')) {
+      state.heartbeats++;
+      return Promise.resolve(new Response('{"accepted":1}', { status: 202 }));
+    }
     state.requests++;
     if (url.endsWith('/sdk/v1/events')) {
       state.events++;
@@ -173,6 +177,7 @@ describe('offline', () => {
     document.dispatchEvent(new Event('visibilitychange'));
     c.close();
     expect(s.state.requests).toBe(0);
+    expect(s.state.heartbeats).toBe(0);
     expect(beacon).not.toHaveBeenCalled();
   });
 
