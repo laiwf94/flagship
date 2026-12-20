@@ -66,6 +66,36 @@ export interface StaleFlag {
   targetingChangedAt: string;
 }
 
+/** One SDK client that has sent heartbeats to an environment. */
+export interface SdkInstance {
+  id: string;
+  sdk: string;
+  version: string;
+  runtime: string | null;
+  keyKind: 'server' | 'client';
+  connection: 'stream' | 'poll';
+  rulesetVersion: number | null;
+  startedAt: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  state: 'connected' | 'stale';
+  /** Versions between its ruleset and the environment's. */
+  rulesetBehind: number;
+  /** Still on an older ruleset well after a newer one was made. */
+  rulesetLagging: boolean;
+  /** Runs an older version of its SDK than the newest connected one here. */
+  sdkOutdated: boolean;
+}
+
+export interface SdkInstanceList {
+  rulesetVersion: number;
+  staleAfterSeconds: number;
+  latestVersions: Record<string, string>;
+  summary: { connected: number; stale: number; rulesetLagging: number; sdkOutdated: number };
+  instances: SdkInstance[];
+  truncated: boolean;
+}
+
 export interface EnvConfig {
   enabled: boolean;
   offVariant: string;
@@ -647,6 +677,12 @@ export const api = {
     request<{ staleAfterDays: number; flags: StaleFlag[] }>(
       'GET',
       `/api/projects/${enc(project)}/environments/${enc(env)}/stale-flags`,
+    ),
+
+  sdkInstances: (project: string, env: string) =>
+    request<SdkInstanceList>(
+      'GET',
+      `/api/projects/${enc(project)}/environments/${enc(env)}/sdk-instances`,
     ),
 
   segments: (project: string, env: string) =>

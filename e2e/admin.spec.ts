@@ -316,6 +316,11 @@ const PAGES: { name: string; path: string; ready: (page: Page) => Promise<void> 
     ready: async (p) => expect(p.getByRole('list', { name: 'Change history' })).toBeVisible(),
   },
   {
+    name: 'sdks',
+    path: `${P}/sdks`,
+    ready: async (p) => expect(p.getByRole('list', { name: 'SDK instances' })).toBeVisible(),
+  },
+  {
     name: 'change-requests',
     path: '/p/default/staging/change-requests',
     ready: async (p) => expect(p.getByRole('list', { name: 'Change requests' })).toBeVisible(),

@@ -16,6 +16,7 @@ import { HistoryPage } from './pages/HistoryPage';
 import { Home } from './pages/Home';
 import { Layout } from './pages/Layout';
 import { NotFound } from './pages/NotFound';
+import { SdkInstances } from './pages/SdkInstances';
 import { Segments } from './pages/Segments';
 import { Settings } from './pages/Settings';
 import { SignIn } from './pages/SignIn';
@@ -66,6 +67,7 @@ export const routes: RouteObject[] = [
               { path: 'change-requests', element: <ChangeRequests /> },
               { path: 'change-requests/:id', element: <ChangeRequest /> },
               { path: 'history', element: <HistoryPage /> },
+              { path: 'sdks', element: <SdkInstances /> },
               { path: 'settings', element: <Settings /> },
               { path: '*', element: <NotFound /> },
             ],

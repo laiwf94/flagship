@@ -5,6 +5,7 @@ import {
   contextSchema,
   evaluateAnswer,
   evaluationChecksum,
+  heartbeatRequestSchema,
   keySchema,
   own,
   type AnsweredFlag,
@@ -124,37 +125,6 @@ const eventsBody = z
     },
     { message: `between 1 and ${MAX_EVENTS} items in all` },
   );
-
-/** Instances in one heartbeat request: one from an SDK, many from a relay. */
-const MAX_HEARTBEATS = 500;
-
-/**
- * Each instance reports which SDK and version it is, its runtime, how it
- * receives changes and the ruleset version it evaluates with. A relay may
- * send the heartbeats of every SDK behind it with the same key at once.
- */
-const heartbeatBody = z.strictObject({
-  instances: z
-    .array(
-      z.strictObject({
-        id: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/, 'must be 8 to 64 letters, digits, - or _'),
-        sdk: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/, 'must be a lowercase SDK name'),
-        version: z.string().regex(/^[0-9A-Za-z.+-]{1,64}$/, 'must be a version'),
-        runtime: z
-          .string()
-          .regex(/^[\x20-\x7e]{1,64}$/, 'must be 1 to 64 printable ASCII characters')
-          .optional(),
-        connection: z.enum(['stream', 'poll']),
-        rulesetVersion: z.int().min(0).max(Number.MAX_SAFE_INTEGER).nullable(),
-        startedAt: timestamp,
-      }),
-    )
-    .min(1)
-    .max(MAX_HEARTBEATS)
-    .refine((list) => new Set(list.map((i) => i.id)).size === list.length, {
-      message: 'instance ids must be unique',
-    }),
-});
 
 /**
  * SDK routes are called from other origins (browser apps using a client
@@ -379,7 +349,7 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
      */
     sdk.post('/heartbeat', { bodyLimit: 256 * 1024 }, async (request, reply) => {
       const id = await authenticateSdk(ctx.keys, request, ['client', 'server'], true);
-      const { instances } = parse(heartbeatBody, request.body, 'heartbeat');
+      const { instances } = parse(heartbeatRequestSchema, request.body, 'heartbeat');
       if (!deps.instances.offer(id.environmentId, id.kind, instances)) {
         throw new AppError('resource_exhausted', 'too many SDK instances, retry later', undefined, {
           'retry-after': String(deps.heartbeatSeconds),

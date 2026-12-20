@@ -2301,7 +2301,34 @@ events):
   `HeartbeatInterval` without one), then one per interval the server asks for, with
   `runtime` `go 1.24.1`. `DisableHeartbeats` turns it off, `Close` stops it, and
   `InstanceID()` and `Heartbeats()` report what it sent.
-- **Relay**: passes heartbeats through under the SDK's own key for now, without buffering.
+- **Relay**: answers beats itself and sends them on in batches; see below.
+
+**Through a relay.** A relay in front of 1,000 apps would otherwise pass on 1,000 requests a
+minute. `HeartbeatCollector` in `apps/relay/src/heartbeats.ts` answers each beat with `202` and
+the interval at once, after checking it against the same schema the server uses (shared from
+`@flagship/core`, so a bad beat gets its `400` from the relay rather than spoiling a batch a
+round later). It keeps the latest beat of each instance per key and sends each key's batch
+upstream under that key once per interval, so the server records the same key kind it would
+have seen directly and a revoked key's batch is refused like its other requests. More than 500
+instances behind one key go out as several requests in the same round. A key the relay has not
+sent for lately goes out after 1 s, so a new app shows up at once rather than a minute later.
+The interval is the server's: the relay starts at 60 s, takes whatever the upstream answers
+(another relay passes on its own) and answers SDKs with it.
+
+- **Outages**: a batch the upstream can't take (unreachable, `5xx`, `429`) is kept for the next
+  round unless a newer beat from the same instance came meanwhile, but only while it is at most
+  two intervals old. The server stamps an instance as seen when the batch lands, so delivering
+  an older beat would make a stopped app look alive. A refused batch (`4xx`) is dropped, as is
+  everything held for a key the upstream revokes.
+- **Bound**: at most `FLAGSHIP_RELAY_HEARTBEAT_INSTANCES` (100,000) instances are held. Past it,
+  beats from instances the relay holds are still taken and new ones get `429` with `Retry-After`
+  set to the interval, as from the server. A held beat is about 300 bytes, so the bound is about
+  30 MB. Keys quiet for three intervals are forgotten.
+- **Metrics**: `flagship_relay_heartbeats_total{result}` counts instances accepted, refused,
+  forwarded and dropped, `flagship_relay_heartbeat_requests_total{result}` batches delivered,
+  retried and refused, and `flagship_relay_heartbeat_instances` what waits for the next round.
+- **Not on close**: a relay that stops drops what it holds. The SDKs beat again within an
+  interval and an instance turns stale only after three, so nothing is marked wrongly.
 
 **In memory, then Postgres.** `SdkInstanceQueue` holds the latest heartbeat per (environment,
 instance), so a newer beat replaces the one held and memory is bounded by distinct instances,
@@ -2331,6 +2358,14 @@ merged in, so an instance shows up as soon as its first beat lands. Each instanc
 The 60 s grace covers a polling SDK (30 s by default) and a beat already on its way when a
 change landed. A summary counts each, and `latestVersions` names the newest version of each
 SDK among connected instances.
+
+**In the admin.** The SDKs page (`/p/:project/:env/sdks`) shows this list for the environment:
+counts of connected, stale, lagging and outdated instances and the current ruleset version,
+then a row per instance with its SDK and version, runtime, stream or poll, key kind, ruleset
+version and how far behind it is, when it was last seen, and badges for stale, lagging and
+outdated (naming the newest version). A switch narrows it to instances that need attention
+(stale, lagging or outdated) or only stale ones. It reloads every 30 s while open, and viewers
+can see it.
 
 Metrics: `flagship_sdk_heartbeats_total{result}` (`accepted`, `refused`),
 `flagship_sdk_instance_queue_entries`, and flushes in
@@ -2382,6 +2417,7 @@ The OpenFeature provider maps these to `PROVIDER_NOT_READY`, `Stale` and `Ready`
 | Request body                        | 1 MB admin, 32 MB project import (configurable), 64 KB evaluate, 256 KB events |
 | Events per batch                    | 1,000                                                                          |
 | Heartbeats per request              | 500 instances, 256 KB                                                          |
+| SDK instances held by a relay       | 100,000 (`FLAGSHIP_RELAY_HEARTBEAT_INSTANCES`)                                 |
 | Streams                             | 20,000 per instance, 1,000 per server key (configurable)                       |
 
 ## Security

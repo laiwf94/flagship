@@ -89,6 +89,7 @@ describe('flag list', () => {
       ['Segments', '/p/default/production/segments'],
       ['Changes', '/p/default/production/change-requests'],
       ['History', '/p/default/production/history'],
+      ['SDKs', '/p/default/production/sdks'],
       ['Settings', '/p/default/production/settings'],
     ]);
   });

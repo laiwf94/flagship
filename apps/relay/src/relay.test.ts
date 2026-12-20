@@ -335,52 +335,192 @@ describe('relay', () => {
     expect(refused.status).toBe(400);
   });
 
-  it('passes SDK heartbeats through to the server under their own key', async () => {
-    const r = await relay();
-    const sdk = new FlagshipClient({ sdkKey: serverKey, baseUrl: r.url, sendExposures: false });
+  it('collects SDK heartbeats and sends them on with one request per key per interval', async () => {
+    // A long first delay keeps the collector's own timer out of the way; the test flushes.
+    const r = await relay({
+      sdkHeartbeats: { limit: 1000, firstDelayMs: 60_000, intervalSeconds: 60 },
+    });
+    const sdks = [1, 2, 3].map(
+      () => new FlagshipClient({ sdkKey: serverKey, baseUrl: r.url, sendExposures: false }),
+    );
     try {
-      expect(await sdk.ready()).toBe(true);
+      for (const sdk of sdks) expect(await sdk.ready()).toBe(true);
       await vi.waitFor(() => {
-        expect(sdk.heartbeats).toBe(1);
+        for (const sdk of sdks) expect(sdk.heartbeats).toBe(1);
       });
-      const beacon = await fetch(`${r.url}/sdk/v1/heartbeat?key=${clientKey}`, {
-        method: 'POST',
-        headers: { 'content-type': 'text/plain' },
-        body: JSON.stringify({
-          instances: [
-            {
-              id: 'browser-tab-1',
-              sdk: 'browser',
-              version: '0.1.0',
-              connection: 'stream',
-              rulesetVersion: null,
-              startedAt: Date.now(),
-            },
-          ],
+      const tabs = ['browser-tab-1', 'browser-tab-2'].map((id) =>
+        fetch(`${r.url}/sdk/v1/heartbeat?key=${clientKey}`, {
+          method: 'POST',
+          headers: { 'content-type': 'text/plain' },
+          body: JSON.stringify({
+            instances: [
+              {
+                id,
+                sdk: 'browser',
+                version: '0.1.0',
+                connection: 'stream',
+                rulesetVersion: null,
+                startedAt: Date.now(),
+              },
+            ],
+          }),
         }),
-      });
-      expect(beacon.status, await beacon.clone().text()).toBe(202);
-      expect(await beacon.json()).toMatchObject({ accepted: 1 });
+      );
+      for (const beacon of await Promise.all(tabs)) {
+        expect(beacon.status, await beacon.clone().text()).toBe(202);
+        expect(await beacon.json()).toEqual({ accepted: 1, intervalSeconds: 60 });
+      }
+      expect(r.heartbeats.size).toBe(5);
+      expect(r.heartbeats.stats.requests.delivered).toBe(0);
+
+      await r.heartbeats.flush(true);
+      // Five SDKs behind two keys: two requests upstream.
+      expect(r.heartbeats.stats.requests).toEqual({ delivered: 2, retry: 0, refused: 0 });
+      expect(r.heartbeats.stats.forwarded).toBe(5);
+      // The server's interval replaces the relay's default.
+      expect(r.heartbeats.intervalSeconds).toBe(t.config.sdkHeartbeatSeconds);
       const list = await admin.request('GET', `${P}/environments/production/sdk-instances`);
       const kinds = new Map(
         list
           .json<{ instances: { id: string; keyKind: string }[] }>()
           .instances.map((i) => [i.id, i.keyKind]),
       );
-      expect(kinds.get(sdk.instanceId)).toBe('server');
+      for (const sdk of sdks) expect(kinds.get(sdk.instanceId)).toBe('server');
       expect(kinds.get('browser-tab-1')).toBe('client');
+      expect(kinds.get('browser-tab-2')).toBe('client');
+
+      const metrics = await (await fetch(`${r.url}/metrics`)).text();
+      expect(metrics).toContain('flagship_relay_heartbeats_total{result="accepted"} 5');
+      expect(metrics).toContain('flagship_relay_heartbeats_total{result="forwarded"} 5');
+      expect(metrics).toContain('flagship_relay_heartbeat_requests_total{result="delivered"} 2');
+      expect(metrics).toContain('flagship_relay_heartbeat_instances 0');
+
+      // The relay checks requests itself rather than learn of a bad one a round later.
       const refused = await fetch(`${r.url}/sdk/v1/heartbeat`, {
         method: 'POST',
         headers: { ...bearer(serverKey), 'content-type': 'application/json' },
         body: JSON.stringify({ instances: [] }),
       });
       expect(refused.status).toBe(400);
+      expect(await refused.text()).toMatch(/heartbeat request is not valid/);
+      const notJson = await fetch(`${r.url}/sdk/v1/heartbeat`, {
+        method: 'POST',
+        headers: bearer(serverKey),
+        body: '{',
+      });
+      expect(notJson.status).toBe(400);
       expect(
         (await fetch(`${r.url}/sdk/v1/heartbeat`, { method: 'POST', body: '{}' })).status,
       ).toBe(401);
     } finally {
-      await sdk.close();
+      for (const sdk of sdks) await sdk.close();
     }
+  });
+
+  it('refuses heartbeats from new instances with 429 once it holds as many as it may', async () => {
+    const r = await relay({
+      sdkHeartbeats: { limit: 1, firstDelayMs: 60_000, intervalSeconds: 60 },
+    });
+    const send = (id: string) =>
+      fetch(`${r.url}/sdk/v1/heartbeat`, {
+        method: 'POST',
+        headers: { ...bearer(serverKey), 'content-type': 'application/json' },
+        body: JSON.stringify({
+          instances: [
+            {
+              id,
+              sdk: 'go',
+              version: '0.1.0',
+              connection: 'poll',
+              rulesetVersion: 1,
+              startedAt: 1,
+            },
+          ],
+        }),
+      });
+    expect((await send('held-instance')).status).toBe(202);
+    const full = await send('new-instance');
+    expect(full.status).toBe(429);
+    expect(full.headers.get('retry-after')).toBe('60');
+    // The instance it holds can still report.
+    expect((await send('held-instance')).status).toBe(202);
+    expect(r.heartbeats.stats.refused).toBe(1);
+  });
+
+  it('keeps heartbeats through an upstream outage and delivers them once it is back', async () => {
+    const proxy = await cuttableProxy(serverUrl);
+    try {
+      const r = await relay(
+        { sdkHeartbeats: { limit: 1000, firstDelayMs: 60_000, intervalSeconds: 60 } },
+        proxy.url,
+      );
+      expect(
+        (await fetch(`${r.url}/sdk/v1/environment`, { headers: bearer(clientKey) })).status,
+      ).toBe(200);
+      proxy.cut();
+      const beat = await fetch(`${r.url}/sdk/v1/heartbeat`, {
+        method: 'POST',
+        headers: { ...bearer(clientKey), 'content-type': 'application/json' },
+        body: JSON.stringify({
+          instances: [
+            {
+              id: 'through-outage',
+              sdk: 'browser',
+              version: '0.1.0',
+              connection: 'poll',
+              rulesetVersion: null,
+              startedAt: Date.now(),
+            },
+          ],
+        }),
+      });
+      expect(beat.status).toBe(202);
+      await r.heartbeats.flush(true);
+      expect(r.heartbeats.stats.requests.retry).toBe(1);
+      expect(r.heartbeats.size).toBe(1);
+
+      proxy.restore();
+      await r.heartbeats.flush(true);
+      expect(r.heartbeats.stats.requests.delivered).toBe(1);
+      const list = await admin.request('GET', `${P}/environments/production/sdk-instances`);
+      expect(list.json<{ instances: { id: string }[] }>().instances.map((i) => i.id)).toContain(
+        'through-outage',
+      );
+    } finally {
+      proxy.cut();
+      await proxy.close();
+    }
+  });
+
+  it('drops heartbeats held for a key the upstream revokes', async () => {
+    const key = await newKey('client');
+    const r = await relay({
+      sdkHeartbeats: { limit: 1000, firstDelayMs: 60_000, intervalSeconds: 60 },
+    });
+    const beat = await fetch(`${r.url}/sdk/v1/heartbeat`, {
+      method: 'POST',
+      headers: { ...bearer(key.secret), 'content-type': 'application/json' },
+      body: JSON.stringify({
+        instances: [
+          {
+            id: 'revoked-key-tab',
+            sdk: 'browser',
+            version: '0.1.0',
+            connection: 'poll',
+            rulesetVersion: null,
+            startedAt: Date.now(),
+          },
+        ],
+      }),
+    });
+    expect(beat.status).toBe(202);
+    expect(r.heartbeats.size).toBe(1);
+    const revoked = await admin.request('DELETE', `${KEYS}/${key.id}`);
+    expect(revoked.statusCode, revoked.body).toBeLessThan(300);
+    // The upstream refuses the batch, and the collector drops it rather than retry.
+    await r.heartbeats.flush(true);
+    expect(r.heartbeats.stats.requests.refused).toBe(1);
+    expect(r.heartbeats.size).toBe(0);
   });
 
   it('checks each key upstream once, refuses bad ones from its cache, and enforces key kinds', async () => {
@@ -725,12 +865,6 @@ describe('relay offline', () => {
         body: JSON.stringify({ events: [{ flag: 'checkout', variant: 'nobuffer', count: 1 }] }),
       });
       expect(res.status).toBe(503);
-      const beat = await fetch(`${r.url}/sdk/v1/heartbeat`, {
-        method: 'POST',
-        headers: { ...bearer(clientKey), 'content-type': 'application/json' },
-        body: JSON.stringify({ instances: [] }),
-      });
-      expect(beat.status).toBe(503);
     } finally {
       proxy.cut();
       await proxy.close();

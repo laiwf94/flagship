@@ -36,6 +36,7 @@ const schema = z
     FLAGSHIP_RELAY_EVENT_BUFFER_DIR: z.string().min(1).optional(),
     FLAGSHIP_RELAY_EVENT_BUFFER_MAX_MB: int(1, 1_000_000, 64),
     FLAGSHIP_RELAY_EVENT_BUFFER_MAX_AGE_HOURS: int(1, 720, 24),
+    FLAGSHIP_RELAY_HEARTBEAT_INSTANCES: int(1, 10_000_000, 100_000),
   })
   .refine(
     (c) =>
@@ -76,6 +77,12 @@ export interface RelayConfig {
   eventBuffer?: { dir: string; maxBytes: number; maxAgeMs: number };
   /** How often buffered events are offered to the upstream again. */
   eventRetryMs: number;
+  /**
+   * SDK heartbeats, collected and sent upstream once per key per interval:
+   * the most instances held, how soon a key not sent lately goes out, and
+   * the interval kept until the upstream names its own.
+   */
+  sdkHeartbeats: { limit: number; firstDelayMs: number; intervalSeconds: number };
 }
 
 export class ConfigError extends Error {}
@@ -118,5 +125,11 @@ export function loadConfig(env: Record<string, string | undefined>): RelayConfig
         }
       : {}),
     eventRetryMs: 5000,
+    // The server's default; replaced by what the upstream answers to the first batch.
+    sdkHeartbeats: {
+      limit: c.FLAGSHIP_RELAY_HEARTBEAT_INSTANCES,
+      firstDelayMs: 1000,
+      intervalSeconds: 60,
+    },
   };
 }

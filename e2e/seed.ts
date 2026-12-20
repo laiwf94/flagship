@@ -317,6 +317,62 @@ export async function seed(base: string): Promise<void> {
       ],
     }),
   });
+  // A few SDK instances, so the connected SDKs page is judged with real rows:
+  // most on the current ruleset, one a version behind and one on an older SDK.
+  const current = (
+    (await (
+      await fetch(`${base}/sdk/v1/ruleset`, {
+        headers: { authorization: `Bearer ${server.secret}` },
+      })
+    ).json()) as { version: number }
+  ).version;
+  const started = Date.now() - 3_600_000;
+  const beat = (key: string, instances: object[]) =>
+    fetch(`${base}/sdk/v1/heartbeat`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ instances }),
+    });
+  await beat(server.secret, [
+    {
+      id: 'checkout-api-7f3a',
+      sdk: 'node',
+      version: '0.1.0',
+      runtime: 'node 22.12.0',
+      connection: 'stream',
+      rulesetVersion: current,
+      startedAt: started,
+    },
+    {
+      id: 'billing-worker-91c2',
+      sdk: 'go',
+      version: '0.1.0',
+      runtime: 'go 1.24.1',
+      connection: 'poll',
+      rulesetVersion: current - 1,
+      startedAt: started,
+    },
+  ]);
+  await beat(client.secret, [
+    {
+      id: 'storefront-tab-2b8e',
+      sdk: 'browser',
+      version: '0.1.0',
+      runtime: 'chrome 131',
+      connection: 'stream',
+      rulesetVersion: current,
+      startedAt: started,
+    },
+    {
+      id: 'storefront-tab-0d41',
+      sdk: 'browser',
+      version: '0.0.9',
+      runtime: 'safari 18',
+      connection: 'stream',
+      rulesetVersion: null,
+      startedAt: started,
+    },
+  ]);
   await new Promise((r) => setTimeout(r, 500));
 
   // Staging is protected: targeting there goes through change requests, and

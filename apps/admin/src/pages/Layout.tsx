@@ -29,6 +29,7 @@ const NAV: { to: string; label: string; icon: IconName }[] = [
   { to: 'segments', label: 'Segments', icon: 'segment' },
   { to: 'change-requests', label: 'Changes', icon: 'diff' },
   { to: 'history', label: 'History', icon: 'history' },
+  { to: 'sdks', label: 'SDKs', icon: 'plug' },
   { to: 'settings', label: 'Settings', icon: 'settings' },
 ];
 

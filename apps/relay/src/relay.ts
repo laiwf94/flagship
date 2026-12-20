@@ -5,6 +5,7 @@ import {
   contextSchema,
   evaluateAnswer,
   evaluationChecksum,
+  heartbeatRequestSchema,
   type Flag,
   type Segment,
 } from '@flagship/core';
@@ -27,6 +28,7 @@ import { readBundle, verifyingKey, type Bundle } from './bundle.js';
 import { EventBuffer, type BufferedEvents, type Delivery } from './buffer.js';
 import type { RelayConfig } from './config.js';
 import { EnvironmentFeed } from './feed.js';
+import { HeartbeatCollector, type HeartbeatDelivery } from './heartbeats.js';
 import {
   KeyCache,
   keyId,
@@ -84,6 +86,8 @@ export interface Relay {
   eventBuffer: EventBuffer | undefined;
   /** Offers buffered events to the upstream now, as the timer does. */
   drainEvents: () => Promise<void>;
+  /** SDK heartbeats waiting to go upstream, one batch per key per interval. */
+  heartbeats: HeartbeatCollector;
   close: () => Promise<void>;
 }
 
@@ -179,6 +183,7 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
         'upstream no longer accepts a key; closing its streams',
       );
       hub.revoke(info.keyId);
+      heartbeats.forget(info.keyId);
       feedKeyIds.delete(info.keyId);
       tracked.get(info.environmentId)?.feed.removeKey(raw);
     },
@@ -602,35 +607,76 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     res.end(text);
   };
 
-  /**
-   * Passes an SDK heartbeat through to the upstream with the SDK's own key.
-   * Heartbeats are not buffered: the next beat says the same, only later.
-   */
-  const heartbeat = async (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => {
-    const { raw } = await authenticate(req, url, ['client', 'server'], true);
-    const body = (await readBody(req, 128 * 1024)).toString('utf8');
+  /** Sends one key's batch of heartbeats upstream under that key. */
+  const sendHeartbeats = async (
+    raw: string,
+    instances: readonly unknown[],
+  ): Promise<HeartbeatDelivery> => {
     let upstream: Response;
     try {
       upstream = await fetch(new URL('/sdk/v1/heartbeat', config.upstream), {
         method: 'POST',
-        headers: {
-          authorization: `Bearer ${raw}`,
-          'content-type': req.headers['content-type'] ?? 'application/json',
-        },
-        body,
+        headers: { authorization: `Bearer ${raw}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ instances }),
         signal: AbortSignal.timeout(config.upstreamTimeoutMs),
       });
     } catch {
-      throw unavailable('the relay cannot reach the upstream to deliver heartbeats');
+      return { result: 'retry' };
     }
-    const text = await upstream.text();
-    const out: Record<string, string> = {
-      'content-type': upstream.headers.get('content-type') ?? 'application/json; charset=utf-8',
-    };
-    const retry = upstream.headers.get('retry-after');
-    if (retry !== null) out['retry-after'] = retry;
-    res.writeHead(upstream.status, out);
-    res.end(text);
+    if (upstream.status >= 500 || upstream.status === 429) {
+      await upstream.body?.cancel();
+      return { result: 'retry' };
+    }
+    if (!upstream.ok) {
+      await upstream.body?.cancel();
+      return { result: 'refused', status: upstream.status };
+    }
+    let intervalSeconds: number | undefined;
+    try {
+      const answer = (await upstream.json()) as { intervalSeconds?: unknown };
+      const n = answer.intervalSeconds;
+      if (typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 3600) intervalSeconds = n;
+    } catch {
+      // Delivered all the same; the interval stays as it was.
+    }
+    return intervalSeconds === undefined
+      ? { result: 'delivered' }
+      : { result: 'delivered', intervalSeconds };
+  };
+
+  const heartbeats = new HeartbeatCollector({
+    send: sendHeartbeats,
+    logger,
+    limit: config.sdkHeartbeats.limit,
+    firstDelayMs: config.sdkHeartbeats.firstDelayMs,
+    intervalSeconds: config.sdkHeartbeats.intervalSeconds,
+    now,
+  });
+
+  /**
+   * Takes an SDK heartbeat and answers at once; the collector sends the
+   * beats of every SDK using the same key upstream together, once per
+   * interval, so the upstream sees one request per key rather than per SDK.
+   */
+  const heartbeat = async (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => {
+    const { raw, info } = await authenticate(req, url, ['client', 'server'], true);
+    // JSON, or JSON sent as text/plain by sendBeacon.
+    const parsed = heartbeatRequestSchema.safeParse(parseJson(await readBody(req, 256 * 1024)));
+    if (!parsed.success) {
+      throw new HttpError(
+        400,
+        'invalid_argument',
+        `heartbeat request is not valid: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+      );
+    }
+    const { instances } = parsed.data;
+    const interval = String(heartbeats.intervalSeconds);
+    if (!heartbeats.offer(info.keyId, raw, instances)) {
+      throw new HttpError(429, 'resource_exhausted', 'too many SDK instances, retry later', {
+        'retry-after': interval,
+      });
+    }
+    json(res, 202, { accepted: instances.length, intervalSeconds: heartbeats.intervalSeconds });
   };
 
   /** Sends one buffered record with its key, if the relay holds that key again. */
@@ -712,6 +758,20 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
       ...Object.entries(eventStats).map(
         ([result, n]) => `flagship_relay_events_total{result="${result}"} ${n}`,
       ),
+      '# HELP flagship_relay_heartbeats_total SDK instance heartbeats by what the relay did with them.',
+      '# TYPE flagship_relay_heartbeats_total counter',
+      ...(['accepted', 'refused', 'forwarded', 'dropped'] as const).map(
+        (result) =>
+          `flagship_relay_heartbeats_total{result="${result}"} ${heartbeats.stats[result]}`,
+      ),
+      '# HELP flagship_relay_heartbeat_requests_total Heartbeat batches sent upstream by outcome.',
+      '# TYPE flagship_relay_heartbeat_requests_total counter',
+      ...Object.entries(heartbeats.stats.requests).map(
+        ([result, n]) => `flagship_relay_heartbeat_requests_total{result="${result}"} ${n}`,
+      ),
+      "# HELP flagship_relay_heartbeat_instances SDK instances whose latest heartbeat waits for its key's next batch.",
+      '# TYPE flagship_relay_heartbeat_instances gauge',
+      `flagship_relay_heartbeat_instances ${heartbeats.size}`,
       '# HELP flagship_relay_events_buffered Events requests waiting on disk for the upstream.',
       '# TYPE flagship_relay_events_buffered gauge',
       `flagship_relay_events_buffered ${eventBuffer?.pending ?? 0}`,
@@ -852,8 +912,10 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     bundle,
     eventBuffer,
     drainEvents,
+    heartbeats,
     close: async () => {
       clearInterval(sweeper);
+      heartbeats.close();
       closing = true;
       if (drainTimer !== null) clearTimeout(drainTimer);
       await eventBuffer?.close();
