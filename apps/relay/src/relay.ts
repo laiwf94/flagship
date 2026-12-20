@@ -38,6 +38,7 @@ import {
   type KeyLookup,
 } from './keys.js';
 import type { Logger } from './log.js';
+import { renderRelayMetrics, type RelayEventStats } from './metrics.js';
 
 const sha256 = (text: string): Uint8Array => createHash('sha256').update(text, 'utf8').digest();
 
@@ -521,7 +522,13 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     );
   };
 
-  const eventStats = { forwarded: 0, buffered: 0, replayed: 0, dropped: 0, full: 0 };
+  const eventStats: RelayEventStats = {
+    forwarded: 0,
+    buffered: 0,
+    replayed: 0,
+    dropped: 0,
+    full: 0,
+  };
 
   /** Items in an events body, or undefined when it can't be one the server takes. */
   const countEvents = (body: string): number | undefined => {
@@ -735,50 +742,26 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     const counts = hub.counts();
     let connected = 0;
     for (const t of tracked.values()) if (t.feed.connected) connected++;
-    const lines = [
-      '# HELP flagship_sse_connections Open Server-Sent Events connections.',
-      '# TYPE flagship_sse_connections gauge',
-      `flagship_sse_connections{kind="server"} ${counts.server}`,
-      `flagship_sse_connections{kind="client"} ${counts.client}`,
-      '# HELP flagship_relay_environments Environments the relay follows upstream.',
-      '# TYPE flagship_relay_environments gauge',
-      `flagship_relay_environments ${tracked.size}`,
-      '# HELP flagship_relay_upstream_connected Upstream streams currently connected.',
-      '# TYPE flagship_relay_upstream_connected gauge',
-      `flagship_relay_upstream_connected ${connected}`,
-      '# HELP flagship_relay_key_checks_total Key checks by outcome.',
-      '# TYPE flagship_relay_key_checks_total counter',
-      `flagship_relay_key_checks_total{result="cached"} ${keys.stats.hits}`,
-      `flagship_relay_key_checks_total{result="upstream"} ${keys.stats.lookups}`,
-      `flagship_relay_key_checks_total{result="refused"} ${keys.stats.rejected}`,
-      `flagship_relay_key_checks_total{result="failed"} ${keys.stats.failures}`,
-      `flagship_relay_key_checks_total{result="bundle"} ${bundleKeyUses}`,
-      '# HELP flagship_relay_events_total Events requests by what the relay did with them.',
-      '# TYPE flagship_relay_events_total counter',
-      ...Object.entries(eventStats).map(
-        ([result, n]) => `flagship_relay_events_total{result="${result}"} ${n}`,
-      ),
-      '# HELP flagship_relay_heartbeats_total SDK instance heartbeats by what the relay did with them.',
-      '# TYPE flagship_relay_heartbeats_total counter',
-      ...(['accepted', 'refused', 'forwarded', 'dropped'] as const).map(
-        (result) =>
-          `flagship_relay_heartbeats_total{result="${result}"} ${heartbeats.stats[result]}`,
-      ),
-      '# HELP flagship_relay_heartbeat_requests_total Heartbeat batches sent upstream by outcome.',
-      '# TYPE flagship_relay_heartbeat_requests_total counter',
-      ...Object.entries(heartbeats.stats.requests).map(
-        ([result, n]) => `flagship_relay_heartbeat_requests_total{result="${result}"} ${n}`,
-      ),
-      "# HELP flagship_relay_heartbeat_instances SDK instances whose latest heartbeat waits for its key's next batch.",
-      '# TYPE flagship_relay_heartbeat_instances gauge',
-      `flagship_relay_heartbeat_instances ${heartbeats.size}`,
-      '# HELP flagship_relay_events_buffered Events requests waiting on disk for the upstream.',
-      '# TYPE flagship_relay_events_buffered gauge',
-      `flagship_relay_events_buffered ${eventBuffer?.pending ?? 0}`,
-      '',
-    ];
+    const { accepted, refused, forwarded, dropped, requests } = heartbeats.stats;
+    const body = renderRelayMetrics({
+      streams: { server: counts.server, client: counts.client },
+      environments: tracked.size,
+      upstreamConnected: connected,
+      keyChecks: {
+        cached: keys.stats.hits,
+        upstream: keys.stats.lookups,
+        refused: keys.stats.rejected,
+        failed: keys.stats.failures,
+        bundle: bundleKeyUses,
+      },
+      events: eventStats,
+      heartbeats: { accepted, refused, forwarded, dropped },
+      heartbeatRequests: requests,
+      heartbeatInstances: heartbeats.size,
+      eventsBuffered: eventBuffer?.pending ?? 0,
+    });
     res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });
-    res.end(lines.join('\n'));
+    res.end(body);
   };
 
   const route = async (

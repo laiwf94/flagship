@@ -1,0 +1,284 @@
+# Alert rules for flagship servers and relays. Load with rule_files in
+# Prometheus. The latency objectives below are LATENCY_OBJECTIVES in
+# apps/server/src/metrics.ts, and a test in apps/relay/src/observability.test.ts
+# checks that every metric, label and bucket bound used here exists.
+#
+# Severity: critical pages someone, warning goes to a channel, info is a
+# notice that something the system did on its own (a rollback) happened.
+groups:
+  - name: flagship-latency
+    rules:
+      - alert: FlagshipAdminLatencyHigh
+        expr: |
+          (
+            sum by (job, instance) (rate(flagship_admin_request_duration_seconds_count{job="flagship"}[10m]))
+            - sum by (job, instance) (rate(flagship_admin_request_duration_seconds_bucket{job="flagship", le="0.25"}[10m]))
+          )
+          / sum by (job, instance) (rate(flagship_admin_request_duration_seconds_count{job="flagship"}[10m]))
+          > 0.01
+          and sum by (job, instance) (increase(flagship_admin_request_duration_seconds_count{job="flagship"}[10m])) >= 20
+        for: 10m
+        labels:
+          severity: warning
+          objective: admin
+        annotations:
+          summary: 'Admin API slower than its objective on {{ $labels.instance }}'
+          description: '{{ $value | humanizePercentage }} of admin API requests took over 250 ms in the last 10 minutes; the objective is 99% under 250 ms. Look for slow routes on the server dashboard and for long Postgres transactions.'
+
+      - alert: FlagshipEvaluateLatencyHigh
+        expr: |
+          (
+            sum by (job, instance) (rate(flagship_evaluate_duration_seconds_count{job="flagship"}[10m]))
+            - sum by (job, instance) (rate(flagship_evaluate_duration_seconds_bucket{job="flagship", le="0.025"}[10m]))
+          )
+          / sum by (job, instance) (rate(flagship_evaluate_duration_seconds_count{job="flagship"}[10m]))
+          > 0.01
+          and sum by (job, instance) (increase(flagship_evaluate_duration_seconds_count{job="flagship"}[10m])) >= 20
+        for: 10m
+        labels:
+          severity: critical
+          objective: evaluate
+        annotations:
+          summary: 'Browser evaluations slower than their objective on {{ $labels.instance }}'
+          description: '{{ $value | humanizePercentage }} of /sdk/v1/evaluate requests took over 25 ms in the last 10 minutes; the objective is 99% under 25 ms. Evaluation is in memory, so this usually means CPU saturation or event loop stalls.'
+
+      - alert: FlagshipIngestLatencyHigh
+        expr: |
+          (
+            sum by (job, instance) (rate(flagship_ingest_duration_seconds_count{job="flagship"}[10m]))
+            - sum by (job, instance) (rate(flagship_ingest_duration_seconds_bucket{job="flagship", le="0.025"}[10m]))
+          )
+          / sum by (job, instance) (rate(flagship_ingest_duration_seconds_count{job="flagship"}[10m]))
+          > 0.01
+          and sum by (job, instance) (increase(flagship_ingest_duration_seconds_count{job="flagship"}[10m])) >= 20
+        for: 10m
+        labels:
+          severity: warning
+          objective: ingest
+        annotations:
+          summary: 'Event ingestion slower than its objective on {{ $labels.instance }}'
+          description: '{{ $value | humanizePercentage }} of /sdk/v1/events requests took over 25 ms in the last 10 minutes; the objective is 99% under 25 ms.'
+
+      - alert: FlagshipEventFlushLatencyHigh
+        expr: |
+          (
+            sum by (job, instance) (rate(flagship_ingest_flush_duration_seconds_count{job="flagship"}[10m]))
+            - sum by (job, instance) (rate(flagship_ingest_flush_duration_seconds_bucket{job="flagship", le="5"}[10m]))
+          )
+          / sum by (job, instance) (rate(flagship_ingest_flush_duration_seconds_count{job="flagship"}[10m]))
+          > 0.01
+          and sum by (job, instance) (increase(flagship_ingest_flush_duration_seconds_count{job="flagship"}[10m])) >= 5
+        for: 10m
+        labels:
+          severity: warning
+          objective: flush
+        annotations:
+          summary: 'Writing SDK events to Postgres is slow on {{ $labels.instance }}'
+          description: '{{ $value | humanizePercentage }} of event queue flushes took over 5 s in the last 10 minutes; the objective is 99% under 5 s. Queues fill while flushes are slow, and full queues refuse events.'
+
+      - alert: FlagshipFanOutLatencyHigh
+        expr: |
+          (
+            sum by (job, instance) (rate(flagship_sse_fanout_duration_seconds_count{job="flagship"}[10m]))
+            - sum by (job, instance) (rate(flagship_sse_fanout_duration_seconds_bucket{job="flagship", le="0.5"}[10m]))
+          )
+          / sum by (job, instance) (rate(flagship_sse_fanout_duration_seconds_count{job="flagship"}[10m]))
+          > 0.01
+          and sum by (job, instance) (increase(flagship_sse_fanout_duration_seconds_count{job="flagship"}[10m])) >= 5
+        for: 10m
+        labels:
+          severity: warning
+          objective: fanOut
+        annotations:
+          summary: 'Flag changes reach streams slowly from {{ $labels.instance }}'
+          description: '{{ $value | humanizePercentage }} of changes took over 500 ms from notification to the last stream write in the last 10 minutes; the objective is 99% under 500 ms. Compare open streams across instances, or put a relay in front of the SDKs.'
+
+  - name: flagship-server
+    rules:
+      - alert: FlagshipServerDown
+        expr: up{job="flagship"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'flagship server {{ $labels.instance }} is not answering scrapes'
+          description: 'Prometheus could not scrape {{ $labels.instance }} for 2 minutes. SDKs keep serving their last ruleset, but changes and events stop for this instance.'
+
+      - alert: FlagshipServerErrors
+        expr: |
+          sum by (job, instance) (rate(flagship_http_requests_total{job="flagship", status=~"5.."}[10m]))
+          / sum by (job, instance) (rate(flagship_http_requests_total{job="flagship"}[10m]))
+          > 0.01
+          and sum by (job, instance) (increase(flagship_http_requests_total{job="flagship"}[10m])) >= 20
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'More than 1% of requests to {{ $labels.instance }} fail'
+          description: '{{ $value | humanizePercentage }} of requests answered 5xx in the last 10 minutes. The server log has the errors, with request ids.'
+
+      - alert: FlagshipStreamsDroppedSlow
+        expr: sum by (job, instance) (increase(flagship_sse_dropped_total{job="flagship", reason="slow"}[10m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'SDK streams on {{ $labels.instance }} are closed for reading too slowly'
+          description: '{{ $value }} streams were closed in 10 minutes because their clients fell behind. They reconnect and catch up, but a steady rate points at a congested network or overloaded clients.'
+
+      - alert: FlagshipFanOutErrors
+        expr: sum by (job, instance) (increase(flagship_sse_fanout_duration_seconds_count{job="flagship", result="error"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Changes fail to reach streams on {{ $labels.instance }}'
+          description: 'Catch-ups that send changes to streams failed in the last 10 minutes, usually because Postgres could not be read. Streams get the change on the next one.'
+
+      - alert: FlagshipEventsRefused
+        expr: |
+          sum by (job, instance) (increase(flagship_ingest_duration_seconds_count{job="flagship", result="refused"}[10m])) > 0
+          or sum by (job, instance) (increase(flagship_sdk_heartbeats_total{job="flagship", result="refused"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Event queues on {{ $labels.instance }} are full'
+          description: 'SDK events or heartbeats were answered 429 in the last 10 minutes because an in-memory queue was full. SDKs retry, but data is lost if this lasts. Check flush latency and errors.'
+
+      - alert: FlagshipExposuresDropped
+        expr: sum by (job, instance) (increase(flagship_exposure_counts_total{job="flagship", result=~"dropped|rejected"}[30m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Exposure counts were dropped on {{ $labels.instance }}'
+          description: '{{ $value }} exposure counts were dropped or rejected in the last 30 minutes, so flag usage and stale flag detection undercount.'
+
+      - alert: FlagshipEventFlushFailing
+        expr: sum by (job, instance, queue) (increase(flagship_ingest_flush_duration_seconds_count{job="flagship", result="error"}[15m])) > 2
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The {{ $labels.queue }} queue on {{ $labels.instance }} cannot be written to Postgres'
+          description: '{{ $value }} flushes of the {{ $labels.queue }} queue failed in the last 15 minutes. The queue keeps its rows and refuses new ones when full.'
+
+      - alert: FlagshipBusConsumerErrors
+        expr: sum by (job, instance, consumer) (increase(flagship_bus_events_total{job="flagship", result="error"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Change consumer {{ $labels.consumer }} fails on {{ $labels.instance }}'
+          description: 'The {{ $labels.consumer }} consumer failed on change events in the last 15 minutes. It retries from its cursor, so webhooks, audit or live updates fall behind until it succeeds.'
+
+      - alert: FlagshipWebhookDeliveriesFailing
+        expr: sum by (job) (increase(flagship_webhook_attempts_total{job="flagship", result="failed"}[30m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Webhook deliveries gave up'
+          description: '{{ $value }} webhook deliveries failed after every retry in the last 30 minutes. The delivery log on each webhook shows the responses.'
+
+      - alert: FlagshipScheduledChangesFailing
+        expr: sum by (job) (increase(flagship_scheduled_changes_total{job="flagship", result="failed"}[1h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Scheduled flag changes failed'
+          description: '{{ $value }} scheduled changes could not be applied in the last hour. Each one records its error on the flag.'
+
+      - alert: FlagshipRolloutGuardErrors
+        expr: sum by (job) (increase(flagship_rollout_guard_checks_total{job="flagship", result="error"}[30m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Guarded rollouts could not be checked'
+          description: 'Guard metric checks on rollout plans failed in the last 30 minutes, so a bad rollout would not be stopped. The server log has the errors.'
+
+      - alert: FlagshipRolloutRolledBack
+        expr: sum by (job) (increase(flagship_rollout_guard_checks_total{job="flagship", result=~"paused|rolled_back"}[15m])) > 0
+        for: 0m
+        labels:
+          severity: info
+        annotations:
+          summary: 'A guarded rollout was paused or rolled back'
+          description: 'A rollout guard metric crossed its threshold in the last 15 minutes and flagship paused or rolled back the plan. The flag history says which one and why.'
+
+      - alert: FlagshipTraceExportFailing
+        expr: sum by (job, instance) (increase(flagship_trace_spans_total{job="flagship", result=~"dropped|rejected|failed"}[15m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Spans from {{ $labels.instance }} do not reach the OTLP collector'
+          description: 'Spans were dropped, rejected or failed to export for 15 minutes. Check FLAGSHIP_OTLP_ENDPOINT and the collector.'
+
+  - name: flagship-relay
+    rules:
+      - alert: FlagshipRelayDown
+        expr: up{job="flagship-relay"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'flagship relay {{ $labels.instance }} is not answering scrapes'
+          description: 'Prometheus could not scrape {{ $labels.instance }} for 2 minutes. SDKs behind it keep their last ruleset until it is back.'
+
+      - alert: FlagshipRelayUpstreamDisconnected
+        expr: flagship_relay_upstream_connected{job="flagship-relay"} < flagship_relay_environments{job="flagship-relay"}
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Relay {{ $labels.instance }} lost its stream to the server'
+          description: 'Some environments the relay follows have had no upstream stream for 5 minutes. The relay keeps serving the rulesets it holds, so changes made meanwhile do not reach SDKs behind it.'
+
+      - alert: FlagshipRelayKeyChecksFailing
+        expr: sum by (job, instance) (increase(flagship_relay_key_checks_total{job="flagship-relay", result="failed"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Relay {{ $labels.instance }} cannot check new SDK keys'
+          description: 'Key checks against the server failed in the last 10 minutes. Known keys keep working; SDKs with a key the relay has not seen are refused.'
+
+      - alert: FlagshipRelayEventsBuffered
+        expr: flagship_relay_events_buffered{job="flagship-relay"} > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Relay {{ $labels.instance }} holds events the server will not take'
+          description: '{{ $value }} events requests have waited on disk for 15 minutes. They are replayed once the server takes them again.'
+
+      - alert: FlagshipRelayEventsLost
+        expr: sum by (job, instance) (increase(flagship_relay_events_total{job="flagship-relay", result=~"dropped|full"}[15m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Relay {{ $labels.instance }} dropped SDK events'
+          description: '{{ $value }} events requests were dropped in the last 15 minutes: refused by the server, too old, or the buffer on disk was full.'
+
+      - alert: FlagshipRelayHeartbeatsRefused
+        expr: sum by (job, instance) (increase(flagship_relay_heartbeats_total{job="flagship-relay", result="refused"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Relay {{ $labels.instance }} refuses SDK heartbeats'
+          description: 'The relay holds as many SDK instances as FLAGSHIP_RELAY_HEARTBEAT_INSTANCES allows, so new instances are not reported and the connected SDKs page undercounts.'
+
+      - alert: FlagshipRelayHeartbeatsUndelivered
+        expr: sum by (job, instance) (increase(flagship_relay_heartbeat_requests_total{job="flagship-relay", result=~"retry|refused"}[15m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Relay {{ $labels.instance }} cannot send heartbeats upstream'
+          description: 'Heartbeat batches have failed or been refused for 15 minutes, so SDKs behind this relay will show as stale in the admin.'

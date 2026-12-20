@@ -180,6 +180,10 @@ Go 1.22 or later.
 Like any p < 0.001 check, the fair split's sample ratio check fails about one run in a
 thousand by chance. Stop the stack with `docker compose --profile multi --profile relay down -v`.
 
+To watch a deployment, [deploy/observability](deploy/observability) has Prometheus alert rules
+(latency objectives, errors, full queues, relays losing the server) and Grafana dashboards for
+the server and the relay, with an example scrape configuration.
+
 Working on flagship itself needs Node 22, pnpm and Docker.
 
 ```console
@@ -694,4 +698,5 @@ apps/admin             React admin UI
 e2e                    Playwright and axe tests
 bench                  evaluation, fan-out, fault, audit search and scale benchmarks
 examples               demo script, small Node apps and a webhook receiver
+deploy/observability   Prometheus alert rules and Grafana dashboards, checked against /metrics by a test
 ```

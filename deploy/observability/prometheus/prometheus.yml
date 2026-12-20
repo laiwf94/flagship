@@ -1,0 +1,23 @@
+# Example Prometheus configuration for flagship. The alert rules and the
+# dashboards select on these job names: keep them, or change every
+# job="..." in flagship-alerts.yml as well.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - flagship-alerts.yml
+
+scrape_configs:
+  # Every server instance. /metrics answers loopback only unless
+  # FLAGSHIP_METRICS_TOKEN is set; put the same token in this file.
+  - job_name: flagship
+    authorization:
+      credentials_file: /etc/prometheus/flagship-metrics-token
+    static_configs:
+      - targets: ['flagship:8080']
+
+  # Every relay. The relay's /metrics needs no token: keep its port inside the network.
+  - job_name: flagship-relay
+    static_configs:
+      - targets: ['relay:8090']

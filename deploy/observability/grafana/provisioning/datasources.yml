@@ -1,0 +1,11 @@
+# Grafana provisioning: the Prometheus that loads prometheus/prometheus.yml.
+# The dashboards pick a data source with their own variable, so the name and
+# uid here are only defaults.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true

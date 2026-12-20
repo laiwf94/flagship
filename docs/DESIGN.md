@@ -2371,6 +2371,53 @@ Metrics: `flagship_sdk_heartbeats_total{result}` (`accepted`, `refused`),
 `flagship_sdk_instance_queue_entries`, and flushes in
 `flagship_ingest_flush_duration_seconds{queue="sdk_instances"}`.
 
+## Dashboards and alert rules
+
+`deploy/observability` ships what an operator would otherwise build from `/metrics` by hand:
+an example Prometheus configuration, 25 alert rules in three groups, two Grafana dashboards
+(server and relay) and Grafana provisioning files. Its README says how to load them.
+
+- **Latency alerts** read the objectives in `LATENCY_OBJECTIVES`. Each one is the share of
+  observations above the bucket at the objective, over 10 minutes, compared with
+  `1 - share` (1%), for 10 minutes. Reading a bucket rather than a `histogram_quantile`
+  estimate is why every histogram has a bound exactly at its objective. Each alert also
+  needs a minimum count in the window (20 requests, 5 flushes or fan-outs), so one slow
+  request at night does not page anyone.
+- **Other server alerts** watch for symptoms that cost data or correctness: 5xx above 1%,
+  streams closed because clients fell behind, failed fan-outs, `429`s from full event or
+  heartbeat queues, dropped exposure counts, failed flushes by queue, change consumer
+  errors, webhooks that gave up, failed scheduled changes, guard check errors, and spans
+  that never reached the collector. A guarded rollout that paused or rolled back raises an
+  `info` alert.
+- **Relay alerts**: a relay that is down, environments without an upstream stream, failing
+  key checks, events held on disk for 15 minutes or dropped, and heartbeats refused or not
+  delivered (SDKs behind that relay would show as stale).
+- **Dashboards** have data source, job and instance pickers. The server dashboard has an
+  overview row, the five latency objectives (share under the objective over the time range,
+  then p50 and p99 with the objective as a line), streaming and rulesets, ingestion and
+  connected SDKs, and automation. The relay dashboard has streams, upstream health, key
+  checks, events and heartbeats.
+
+Every metric each exporter has is on its dashboard. A test
+(`apps/relay/src/observability.test.ts`) keeps the files and the code in step. It scans
+every PromQL expression in the rules and dashboards, and the template variable queries,
+for selectors, matchers, functions and grouping labels, refusing anything it can't place.
+It checks each against the families the server registers in `createMetrics()` and the relay
+prints from `renderRelayMetrics()`:
+
+- the metric exists, and a histogram is only read through `_bucket`, `_sum` or `_count`
+- every label matched or grouped on belongs to the metric, `job` and `instance` aside
+- every `le` is a bucket bound
+- relay label values are among those the relay prints (it prints every value, even at zero)
+- alert templates only name labels the result keeps
+- each rule selects the job its group is about
+- each latency alert uses its objective's bound and share
+- each dashboard query follows the job and instance pickers
+- panels don't overlap
+- no exporter has a metric missing from its dashboard
+
+`promtool check config` accepts the configuration and the rules.
+
 ## When things fail
 
 ### On the server
@@ -2614,15 +2661,15 @@ Each is mainstream, maintained, and pinned exactly. pnpm refuses any version (di
 transitive) published less than 14 days ago (`minimumReleaseAge`). The exceptions are
 security fixes taken on purpose and named in `pnpm-workspace.yaml`:
 
-| Package                                                                                                              | Why                                                                       |
-| -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| zod                                                                                                                  | one schema language for server validation, SDK checks and UI field errors |
-| fastify, @fastify/cookie, @fastify/static                                                                            | HTTP server; static serving handles path traversal so we don't            |
-| pino                                                                                                                 | JSON logging with redaction (Fastify's logger)                            |
-| kysely, pg                                                                                                           | typed SQL without an ORM; the queries stay visible                        |
-| react, react-dom, react-router                                                                                       | admin UI                                                                  |
-| @openfeature/server-sdk (optional peer)                                                                              | the vendor-neutral flag API the provider implements                       |
-| dev: vitest, fast-check, Testcontainers, Playwright, axe, Testing Library, jsdom, Vite, ESLint, Prettier, TypeScript | the gate                                                                  |
+| Package                                                                                                                    | Why                                                                       |
+| -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| zod                                                                                                                        | one schema language for server validation, SDK checks and UI field errors |
+| fastify, @fastify/cookie, @fastify/static                                                                                  | HTTP server; static serving handles path traversal so we don't            |
+| pino                                                                                                                       | JSON logging with redaction (Fastify's logger)                            |
+| kysely, pg                                                                                                                 | typed SQL without an ORM; the queries stay visible                        |
+| react, react-dom, react-router                                                                                             | admin UI                                                                  |
+| @openfeature/server-sdk (optional peer)                                                                                    | the vendor-neutral flag API the provider implements                       |
+| dev: vitest, fast-check, Testcontainers, Playwright, axe, Testing Library, jsdom, Vite, ESLint, Prettier, TypeScript, yaml | the gate; yaml reads the alert rules in a test                            |
 
 Security exceptions to the 14-day rule: zod 4.6.6 (memory exhaustion validating oversized
 collections), fastify 5.12.7 (header validation bypass), fast-uri 3.1.9 / 4.2.3 (URI parsing,
