@@ -415,3 +415,55 @@ describe('sdkInstanceWriter and pruneSdkInstances', () => {
     expect(await t.db.selectFrom('sdk_instances').selectAll().execute()).toEqual([]);
   });
 });
+
+describe('POST /sdk/v1/heartbeat at the documented size', () => {
+  let big: TestApp;
+  let key: string;
+
+  beforeAll(async () => {
+    big = await testApp({
+      bootstrapAdmin: { email: 'root@example.com', password: PASSWORD },
+      eventsFlushMs: 3_600_000,
+    });
+    const client = await signIn(big.app.server, 'root@example.com');
+    key = (
+      await client.request('POST', `${P}/environments/production/api-keys`, {
+        kind: 'server',
+        name: 'svc',
+      })
+    ).json().secret;
+  });
+  afterAll(() => big.close());
+
+  const post = (payload: string) =>
+    big.app.server.inject({
+      method: 'POST',
+      url: '/sdk/v1/heartbeat',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      payload,
+    });
+
+  it('takes 500 instances with every field at its longest', async () => {
+    const full = Array.from({ length: 500 }, (_, i) =>
+      beat({
+        id: `${'i'.repeat(60)}${String(i).padStart(4, '0')}`,
+        sdk: 's'.repeat(32),
+        version: '9'.repeat(64),
+        runtime: 'r'.repeat(64),
+        rulesetVersion: Number.MAX_SAFE_INTEGER,
+        startedAt: Number.MAX_SAFE_INTEGER,
+      }),
+    );
+    const body = JSON.stringify({ instances: full });
+    expect(Buffer.byteLength(body)).toBeGreaterThan(128 * 1024);
+    const res = await post(body);
+    expect(res.statusCode, res.body).toBe(202);
+    expect(res.json().accepted).toBe(500);
+  });
+
+  it('refuses a body over 256 KiB before parsing it', async () => {
+    const res = await post(JSON.stringify({ instances: [], padding: 'x'.repeat(256 * 1024) }));
+    expect(res.statusCode).toBe(413);
+    expect(res.json().error.code).toBe('payload_too_large');
+  });
+});

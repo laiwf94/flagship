@@ -377,7 +377,7 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
      * place. Refused with 429 only when this server holds the most instances
      * it may; the SDK just reports again on its next beat.
      */
-    sdk.post('/heartbeat', { bodyLimit: 128 * 1024 }, async (request, reply) => {
+    sdk.post('/heartbeat', { bodyLimit: 256 * 1024 }, async (request, reply) => {
       const id = await authenticateSdk(ctx.keys, request, ['client', 'server'], true);
       const { instances } = parse(heartbeatBody, request.body, 'heartbeat');
       if (!deps.instances.offer(id.environmentId, id.kind, instances)) {

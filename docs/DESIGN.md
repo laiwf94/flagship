@@ -2381,7 +2381,7 @@ The OpenFeature provider maps these to `PROVIDER_NOT_READY`, `Stale` and `Ready`
 | Context attributes                  | 100 (strings ≤ 1,024, lists ≤ 100)                                             |
 | Request body                        | 1 MB admin, 32 MB project import (configurable), 64 KB evaluate, 256 KB events |
 | Events per batch                    | 1,000                                                                          |
-| Heartbeats per request              | 500 instances, 128 KB                                                          |
+| Heartbeats per request              | 500 instances, 256 KB                                                          |
 | Streams                             | 20,000 per instance, 1,000 per server key (configurable)                       |
 
 ## Security
