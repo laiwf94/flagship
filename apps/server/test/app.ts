@@ -34,7 +34,14 @@ export async function testApp(
       logs.push(line);
     },
   });
-  const config = { ...loadConfig({ FLAGSHIP_DATABASE_URL: url }), ...overrides };
+  const config = {
+    ...loadConfig({ FLAGSHIP_DATABASE_URL: url }),
+    // A test clock runs years ahead of the database's, which stamps audit and
+    // event rows: the hourly retention turn would drop the very months a test
+    // just wrote to. Tests of retention pass their own policies.
+    ...(extra.now ? { retentionDays: { exposures: 0, events: 0, audit: 0 } } : {}),
+    ...overrides,
+  };
   const app = await buildApp({
     config,
     db,
