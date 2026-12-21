@@ -271,6 +271,53 @@ describe('applying retention', () => {
     expect(rows).toEqual([{ count: 8 }]);
   });
 
+  it.each(['created', 'moved', 'dropped'] as const)(
+    'never deadlocks with a flag change that writes the audit log (%s partition)',
+    async (how) => {
+      // A flag change updates its environment, then inserts its audit entry,
+      // in one transaction. The partition change starts in between.
+      let now: Date;
+      let days = 0;
+      if (how === 'created') {
+        now = new Date(monthStart(real, 2).getTime() + 10 * DAY);
+      } else if (how === 'moved') {
+        now = real;
+        await sql`DROP TABLE ${sql.id(partitionName('audit_log', monthStart(real, 3)))}`.execute(
+          db,
+        );
+        await audit('stray', new Date(monthStart(real, 3).getTime() + DAY));
+      } else {
+        const oldest = (await listPartitions(db, 'audit_log'))[0];
+        if (oldest === undefined) throw new Error('no partitions');
+        now = new Date(oldest.to.getTime() + 31 * DAY);
+        days = 31;
+      }
+      const result = await db.connection().execute(async (conn) => {
+        await sql`BEGIN`.execute(conn);
+        await sql`UPDATE environments SET name = name WHERE id = ${env}`.execute(conn);
+        const retention = runRetention(db, [{ ...policy('audit_log', days) }], now, {
+          lockTimeoutMs: 10_000,
+        });
+        // Let it reach the lock it needs and wait there.
+        await new Promise((r) => setTimeout(r, 400));
+        await sql`INSERT INTO audit_log (actor_name, action, target_type, target_key, environment_id)
+          VALUES ('Dana', 'flag.update', 'flag', 'f', ${env})`.execute(conn);
+        await sql`COMMIT`.execute(conn);
+        return retention;
+      });
+      expect(result?.errors).toEqual([]);
+      // Two months past the ones the migration made; one moved; one expired.
+      expect(result?.reports[0]?.[how]).toHaveLength(how === 'created' ? 2 : 1);
+      expect(
+        await db
+          .selectFrom('audit_log')
+          .select('target_key')
+          .where('target_key', '=', 'f')
+          .execute(),
+      ).toHaveLength(1);
+    },
+  );
+
   it('gives up on a partition it cannot lock, leaving the others to run', async () => {
     const victim = (await listPartitions(db, 'exposure_counts'))[0];
     if (victim === undefined) throw new Error('no partitions');

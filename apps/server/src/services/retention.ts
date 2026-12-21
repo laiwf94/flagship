@@ -139,9 +139,19 @@ export interface RetentionOptions {
 
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 
+/**
+ * A transaction that changes `table`'s partitions. Making, attaching or
+ * dropping a partition also changes the foreign keys it shares with its
+ * parent, which locks the tables they reference (projects, environments,
+ * users) after the partition itself. Writers take those locks the other way
+ * round: a flag change updates its environment, then inserts its audit
+ * entry. So the referenced tables are locked first, in the order writers use,
+ * and a writer that holds one is waited for instead of deadlocked with.
+ */
 async function inTransaction<T>(
   conn: Kysely<Database>,
   lockTimeoutMs: number,
+  table: string,
   fn: () => Promise<T>,
 ): Promise<T> {
   await sql`BEGIN`.execute(conn);
@@ -149,6 +159,14 @@ async function inTransaction<T>(
     await sql
       .raw(`SET LOCAL lock_timeout = ${Math.max(1, Math.floor(lockTimeoutMs))}`)
       .execute(conn);
+    const referenced = await sql<{ name: string }>`
+      SELECT DISTINCT confrelid::regclass::text AS name FROM pg_constraint
+      WHERE conrelid = to_regclass(${table}) AND contype = 'f' AND confrelid <> conrelid
+      ORDER BY name`.execute(conn);
+    if (referenced.rows.length > 0) {
+      await sql`LOCK TABLE ${sql.join(referenced.rows.map((r) => sql.table(r.name)))}
+        IN SHARE ROW EXCLUSIVE MODE`.execute(conn);
+    }
     const result = await fn();
     await sql`COMMIT`.execute(conn);
     return result;
@@ -191,7 +209,7 @@ async function createMonth(
       SELECT 1 FROM ${id(fallback)} WHERE ${col} >= ${from} AND ${col} < ${to}
     ) AS found`.execute(conn);
   if (waiting.rows[0]?.found !== true) {
-    await inTransaction(conn, lockTimeoutMs, () =>
+    await inTransaction(conn, lockTimeoutMs, t.table, () =>
       sql`CREATE TABLE ${id(name)} PARTITION OF ${id(t.table)}
         FOR VALUES FROM (${sql.lit(from.toISOString())}) TO (${sql.lit(to.toISOString())})`.execute(
         conn,
@@ -200,7 +218,7 @@ async function createMonth(
     return 'created';
   }
   const columns = await copyColumns(conn, t.table);
-  await inTransaction(conn, lockTimeoutMs, async () => {
+  await inTransaction(conn, lockTimeoutMs, t.table, async () => {
     // Detaching takes the parent's lock for the whole move; the default
     // partition only holds strays, so this is short.
     await sql`ALTER TABLE ${id(t.table)} DETACH PARTITION ${id(fallback)}`.execute(conn);
@@ -269,7 +287,9 @@ export async function applyRetention(
   const partitions = await listPartitions(conn, policy.table);
   for (const p of partitions) {
     if (!expired(p.to)) continue;
-    await inTransaction(conn, lockTimeoutMs, () => sql`DROP TABLE ${id(p.name)}`.execute(conn));
+    await inTransaction(conn, lockTimeoutMs, policy.table, () =>
+      sql`DROP TABLE ${id(p.name)}`.execute(conn),
+    );
     report.dropped.push(p.name);
   }
   if (cutoff !== null) {

@@ -2454,7 +2454,12 @@ session advisory lock lets one through and the others count a `busy` turn. For e
 
 Rows are therefore kept at least the policy and at most a month longer. Each partition
 change waits at most 5 s for its lock (`lock_timeout`) and otherwise gives up until the next
-turn, so a long audit search never queues writers behind a waiting `DROP`. A table that fails
+turn, so a long audit search never queues writers behind a waiting `DROP`. Making, moving or
+dropping a partition also changes the foreign keys it shares with its parent, which locks the
+tables they reference (projects, environments, users). Writers lock those first: a flag change
+updates its environment, then writes its audit entry. So each partition transaction locks the
+referenced tables before the partition, and waits for such a writer instead of deadlocking
+with it ([#102](https://github.com/laiwf94/flagship/issues/102)). A table that fails
 doesn't stop the others; the turn counts as an `error` and the log says which table and why.
 `flagship_retention_partitions{table}`, `flagship_retention_covered_until_timestamp_seconds`,
 `flagship_retention_partitions_dropped_total` and `flagship_retention_runs_total{result}`
