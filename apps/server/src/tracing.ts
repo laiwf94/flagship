@@ -1,11 +1,13 @@
 import { hostname } from 'node:os';
 import {
+  activeSpan,
   nowMs,
   OtlpHttpExporter,
   parseTraceparent,
   SpanKind,
   SpanStatus,
   Tracer,
+  type Attributes,
   type Span,
 } from '@flagship/telemetry';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -114,36 +116,63 @@ export function traceRequests(server: FastifyInstance, tracer: Tracer): void {
 const OPERATION = /^\s*([a-z]+)/i;
 const TABLE = /\b(?:from|into|update|join)\s+"?([a-z_][a-z0-9_]*)"?/i;
 
+/** The span name and operation for a query: the same few hundred statements run over and over. */
+interface QueryName {
+  name: string;
+  operation: string;
+  table: string | undefined;
+}
+
+/** Statements whose names are kept; past this the cache starts again, so it stays small. */
+export const QUERY_NAME_CACHE_SIZE = 512;
+
+export function queryName(text: string, cache?: Map<string, QueryName>): QueryName {
+  const cached = cache?.get(text);
+  if (cached !== undefined) return cached;
+  const operation = (OPERATION.exec(text)?.[1] ?? 'query').toUpperCase();
+  const table = TABLE.exec(text)?.[1];
+  const named = {
+    name: table === undefined ? operation : `${operation} ${table}`,
+    operation,
+    table,
+  };
+  if (cache !== undefined) {
+    if (cache.size >= QUERY_NAME_CACHE_SIZE) cache.clear();
+    cache.set(text, named);
+  }
+  return named;
+}
+
 /**
  * A Kysely log hook that records each query as a client span under the active
  * span. Queries outside a traced request, such as background polls, are not
  * recorded: they would be thousands of one-span traces an hour.
  *
  * Kysely calls the hook in the caller's async context once the query settles,
- * with its duration, so the span is recorded after the fact.
+ * with its duration, so the span is recorded after the fact. The hook runs on
+ * every query of a traced request, before the code that awaits it resumes, so
+ * it returns before any work when the request is not sampled, and names each
+ * distinct statement once.
  */
 export function queryTracer(tracer: Tracer): ((event: LogEvent) => void) | undefined {
   if (!tracer.enabled) return undefined;
+  const names = new Map<string, QueryName>();
   return (event) => {
+    if (activeSpan()?.recording !== true) return;
     const end = nowMs();
     const text = event.query.sql;
-    const operation = (OPERATION.exec(text)?.[1] ?? 'query').toUpperCase();
-    const table = TABLE.exec(text)?.[1];
-    tracer.record(
-      table === undefined ? operation : `${operation} ${table}`,
-      end - event.queryDurationMillis,
-      end,
-      {
-        kind: SpanKind.CLIENT,
-        attributes: {
-          'db.system.name': 'postgresql',
-          'db.operation.name': operation,
-          ...(table === undefined ? {} : { 'db.collection.name': table }),
-          // Parameterised: values travel separately and are never recorded.
-          'db.query.text': text,
-        },
-        ...(event.level === 'error' ? { error: event.error } : {}),
-      },
-    );
+    const { name, operation, table } = queryName(text, names);
+    const attributes: Attributes = {
+      'db.system.name': 'postgresql',
+      'db.operation.name': operation,
+    };
+    if (table !== undefined) attributes['db.collection.name'] = table;
+    // Parameterised: values travel separately and are never recorded.
+    attributes['db.query.text'] = text;
+    tracer.record(name, end - event.queryDurationMillis, end, {
+      kind: SpanKind.CLIENT,
+      attributes,
+      ...(event.level === 'error' ? { error: event.error } : {}),
+    });
   };
 }

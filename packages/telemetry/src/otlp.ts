@@ -90,3 +90,29 @@ export function encodeTraces(
     ],
   };
 }
+
+/** Spans encoded between turns of the event loop: about 0.25 ms of work on a typical server. */
+export const ENCODE_SLICE = 64;
+
+/**
+ * The JSON text of `encodeTraces(spans, resource, scope)`, built a slice of
+ * spans at a time with a turn of the event loop between slices, so encoding a
+ * full batch never holds up the requests the process is serving. The text is
+ * the same as JSON.stringify of `encodeTraces`.
+ */
+export async function encodeTracesJson(
+  spans: readonly ReadableSpan[],
+  resource: Readonly<Attributes>,
+  scope: Scope,
+  sliceSize = ENCODE_SLICE,
+): Promise<string> {
+  const parts: string[] = [];
+  for (let i = 0; i < spans.length; i += sliceSize) {
+    // Yield first as well: the caller may be the request that ended the span.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const end = Math.min(spans.length, i + sliceSize);
+    for (let j = i; j < end; j++) parts.push(JSON.stringify(encodeSpan(spans[j] as ReadableSpan)));
+  }
+  const head = JSON.stringify({ attributes: encodeAttributes(resource) });
+  return `{"resourceSpans":[{"resource":${head},"scopeSpans":[{"scope":${JSON.stringify(scope)},"spans":[${parts.join(',')}]}]}]}`;
+}

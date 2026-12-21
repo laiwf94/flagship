@@ -2186,7 +2186,9 @@ What is recorded:
   the stream and ends when it closes, whoever closes it.
 - **Queries.** Kysely calls a log hook in the caller's async context once a query settles, with
   its duration; each becomes a client span (`SELECT flags`) with the parameterised SQL.
-  Values are bound separately and never recorded. Queries outside a traced request, such as
+  Values are bound separately and never recorded. The hook returns before any work when no recorded span is
+  active, and each distinct statement is named once (a cache of up to 512, started afresh when
+  full). Queries outside a traced request, such as
   the scheduler's and the webhook worker's polls, are not recorded: they would be thousands of
   one-span traces an hour.
 - **Changes.** `recordChange` appends the active span's `traceparent` to the
@@ -2206,7 +2208,9 @@ arrived, one request at a time with a 10-second deadline. A 429, 502, 503, 504, 
 connection error is retried twice, after `Retry-After` when the collector sends one (up to
 30 seconds) and otherwise after 0.5 and 1 seconds. When the collector is slow or down the
 queue fills and later spans are dropped, not held, so tracing cannot cost the server its
-memory. `flagship_trace_spans_total{result}` counts spans `exported`, `rejected` (the
+memory. A batch is encoded 64 spans at a time with a turn of the event loop
+between slices, starting on a later turn than the one that ended the span. A full batch of 512
+(about 400 KB of JSON, 2 ms to encode) never holds up the requests the process is serving. `flagship_trace_spans_total{result}` counts spans `exported`, `rejected` (the
 collector's `partialSuccess`), `dropped` and `failed`, and a failing collector is logged at
 most once a minute. Shutdown sends what is queued, cutting retry waits short. Each span holds
 at most 64 attributes and 32 events, with string values cut at 2,048 characters.
@@ -2596,6 +2600,37 @@ transaction is included) to each stream receiving the patch:
 | 10,000  | 53.8 ms | 78.0 ms | 81.3 ms |
 
 Client and server share one machine, so these numbers include the client threads' own parsing.
+
+`pnpm bench:fanout --trace` measures what exporting traces adds to that. It runs two servers
+on one database for the whole run: one with tracing off, and one sampling every request and
+exporting every span over OTLP/HTTP to a collector on a thread of the benchmark
+(`bench/otlp-sink.mjs`). Each server holds N streams, opened from a pool process of its own
+(`bench/stream-pool.mjs`, since one process's open-file limit can't hold two pools of 10,000).
+Changes alternate between the servers (off, on, on, off, ...), 5 unmeasured and then 100
+measured per side. Each change is timed on the streams of the server that made it, while the
+other server fans it out too, so both sides see the same load. Every stream's latency for a
+change moves together, so the budget is checked on the typical change: the median over
+changes of each change's p50 and p99. The run exits 1 when exporting adds 5% or more to either
+at any size. It also exits 1 when a traced change's trace at the collector doesn't hold both the
+API call and a fan-out span that counted every stream. The report
+([`bench/results/fanout-tracing.json`](bench/results/fanout-tracing.json)) also has the
+pooled percentiles, the server's own API call and fan-out times from `/metrics`, its CPU per
+change and the spans exported. On the 4-vCPU host:
+
+| Streams | Tracing | p50     | p99      | API call (server) | Fan-out (server) | Server CPU per change |
+| ------- | ------- | ------- | -------- | ----------------- | ---------------- | --------------------- |
+| 1,000   | off     | 23.1 ms | 29.2 ms  | 26.8 ms           | 1.9 ms           | 18.1 ms               |
+| 1,000   | on      | 25.4 ms | 31.4 ms  | 28.1 ms           | 2.3 ms           | 21.1 ms               |
+| 10,000  | off     | 88.1 ms | 152.7 ms | 141.2 ms          | 10.6 ms          | 129.6 ms              |
+| 10,000  | on      | 86.2 ms | 153.3 ms | 145.2 ms          | 13.8 ms          | 131.3 ms              |
+
+At 10,000 streams exporting is within the budget (p50 −2.1%, p99 +0.4%). At 1,000 it is not
+yet: p50 +10.3% and p99 +7.6%, about 2.3 ms on a change. Profiles put that cost on the traced
+server's request path, not on the fan-out (1.9 to 2.3 ms with 1,000 streams), spread thinly
+over async context bookkeeping, about 60 spans per change with their garbage, and encoding; no
+one function stands out. Starting Node with
+`--experimental-async-context-frame` made no difference. All 100 traced changes at each size
+reached the collector with the API call and the fan-out in one trace.
 
 `pnpm bench:scale` (`bench/scale/run.sh`) measures the same thing through relays, at a scale
 one process can't hold. `bench/scale/docker-compose.yml` runs Postgres, the server, `RELAYS`

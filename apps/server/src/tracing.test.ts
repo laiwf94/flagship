@@ -16,7 +16,7 @@ import { loadConfig } from './config.js';
 import { createLogger } from './log.js';
 import { createMetrics } from './metrics.js';
 import { CHANGES_CHANNEL } from './services/rulesets.js';
-import { createTracer, queryTracer } from './tracing.js';
+import { createTracer, QUERY_NAME_CACHE_SIZE, queryName, queryTracer } from './tracing.js';
 
 function memory(): SpanProcessor & { spans: ReadableSpan[] } {
   const spans: ReadableSpan[] = [];
@@ -249,6 +249,52 @@ describe('query spans', () => {
     expect(first.endMs - first.startMs).toBeCloseTo(2, 5);
     expect(p.spans[3]?.status).toEqual({ code: SpanStatus.ERROR, message: 'deadlock detected' });
     expect(queryTracer(new Tracer())).toBeUndefined();
+  });
+
+  it('record nothing outside a recorded span, without reading the statement', () => {
+    const p = memory();
+    const tracer = new Tracer({ processor: p, sampleRatio: 0 });
+    const log = queryTracer(tracer);
+    let reads = 0;
+    const event = {
+      level: 'query',
+      query: {
+        get sql() {
+          reads++;
+          return 'select "id" from "flags"';
+        },
+        parameters: [],
+        query: { kind: 'RawNode' },
+      },
+      queryDurationMillis: 1,
+    } as never;
+    log?.(event);
+    tracer.run(tracer.startSpan('unsampled'), () => log?.(event));
+    expect(reads).toBe(0);
+    expect(p.spans).toEqual([]);
+
+    const sampled = new Tracer({ processor: p });
+    const sampledLog = queryTracer(sampled);
+    sampled.run(sampled.startSpan('parent'), () => {
+      for (let i = 0; i < 3; i++) sampledLog?.(event);
+    });
+    expect(reads).toBe(3);
+    expect(p.spans.map((s) => s.name)).toEqual(Array(3).fill('SELECT flags'));
+  });
+
+  it('name each statement once, in a bounded cache', () => {
+    const cache = new Map<string, ReturnType<typeof queryName>>();
+    const first = queryName('select "id" from "flags"', cache);
+    expect(queryName('select "id" from "flags"', cache)).toBe(first);
+    for (let i = 1; i < QUERY_NAME_CACHE_SIZE; i++) queryName(`select ${i} from "t${i}"`, cache);
+    expect(cache.size).toBe(QUERY_NAME_CACHE_SIZE);
+    expect(queryName('delete from "flags"', cache)).toEqual({
+      name: 'DELETE flags',
+      operation: 'DELETE',
+      table: 'flags',
+    });
+    expect(cache.size).toBe(1);
+    expect(queryName('vacuum')).toEqual({ name: 'VACUUM', operation: 'VACUUM', table: undefined });
   });
 });
 

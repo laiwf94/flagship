@@ -1,4 +1,4 @@
-import { encodeTraces, type Scope } from './otlp.js';
+import { encodeTracesJson, type Scope } from './otlp.js';
 import type { Attributes, ReadableSpan, SpanProcessor } from './tracer.js';
 
 export type ExportResult = 'exported' | 'dropped' | 'rejected' | 'failed';
@@ -165,7 +165,7 @@ export class OtlpHttpExporter implements SpanProcessor {
   }
 
   private async send(batch: ReadableSpan[]): Promise<void> {
-    const body = JSON.stringify(encodeTraces(batch, this.resource, this.scope));
+    const body = await encodeTracesJson(batch, this.resource, this.scope);
     let lastError: Error | undefined;
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       let wait = this.retryBaseMs * 2 ** attempt;

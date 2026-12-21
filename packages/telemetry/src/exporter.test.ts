@@ -2,7 +2,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OtlpHttpExporter, retryAfterMs, tracesUrl, type ExportResult } from './exporter.js';
-import { encodeSpan, encodeTraces, toUnixNano } from './otlp.js';
+import { ENCODE_SLICE, encodeSpan, encodeTraces, encodeTracesJson, toUnixNano } from './otlp.js';
 import { SpanKind, SpanStatus, Tracer, type ReadableSpan } from './tracer.js';
 
 interface Received {
@@ -146,6 +146,44 @@ describe('OTLP/JSON encoding', () => {
       ],
     });
   });
+
+  it('writes the same JSON a slice of spans at a time, yielding between slices', async () => {
+    const spans = Array.from({ length: 150 }, (_, i) =>
+      span(`s${i}`, {
+        attributes: { i, text: `select ${i}`, ok: i % 2 === 0, ratio: i / 7 },
+        ...(i % 50 === 0
+          ? {
+              events: [{ name: 'exception', timeMs: 1_700_000_000_001, attributes: { m: 'x' } }],
+              status: { code: SpanStatus.ERROR, message: 'boom' },
+              parentSpanId: 'a1b2c3d4e5f60718',
+            }
+          : {}),
+      }),
+    );
+    const resource = { 'service.name': 'flagship', 'service.instance.id': 'h:1' };
+    for (const scope of [{ name: 'flagship', version: '1' }, { name: 'flagship' }]) {
+      const expected = JSON.stringify(encodeTraces(spans, resource, scope));
+      expect(await encodeTracesJson(spans, resource, scope)).toBe(expected);
+      expect(await encodeTracesJson(spans, resource, scope, 7)).toBe(expected);
+    }
+    expect(await encodeTracesJson([], {}, { name: 'x' })).toBe(
+      JSON.stringify(encodeTraces([], {}, { name: 'x' })),
+    );
+
+    // Other work gets a turn between slices: 150 spans in slices of 64 is three turns.
+    let turns = 0;
+    let done = false;
+    const tick = () => {
+      if (done) return;
+      turns++;
+      setImmediate(tick);
+    };
+    setImmediate(tick);
+    const encoding = encodeTracesJson(spans, resource, { name: 'flagship' }, ENCODE_SLICE);
+    await encoding;
+    done = true;
+    expect(turns).toBeGreaterThanOrEqual(Math.ceil(spans.length / ENCODE_SLICE) - 1);
+  });
 });
 
 describe('the exporter', () => {
@@ -234,6 +272,36 @@ describe('the exporter', () => {
     await exporter.shutdown();
   });
 
+  it('never encodes a batch inside the onEnd call that fills it', async () => {
+    let posted = false;
+    let ranBeforePost = false;
+    let marker = false;
+    const exporter = new OtlpHttpExporter({
+      endpoint: 'http://collector.invalid',
+      maxBatchSize: 200,
+      delayMs: 60_000,
+      fetch: async (_url, init) => {
+        posted = true;
+        ranBeforePost = marker;
+        expect(JSON.parse(init?.body as string).resourceSpans[0].scopeSpans[0].spans).toHaveLength(
+          200,
+        );
+        return new Response('{}', { status: 200 });
+      },
+    });
+    const stringify = vi.spyOn(JSON, 'stringify');
+    for (let i = 0; i < 200; i++) exporter.onEnd(span(`s${i}`));
+    // The 200th span started a send, but nothing was encoded on the caller's turn.
+    expect(stringify).not.toHaveBeenCalled();
+    stringify.mockRestore();
+    setImmediate(() => (marker = true));
+    await vi.waitFor(() => {
+      expect(posted).toBe(true);
+    });
+    expect(ranBeforePost).toBe(true);
+    await exporter.shutdown();
+  });
+
   it('drops and counts spans past the queue bound instead of holding them', async () => {
     const t = tally();
     let release: () => void = () => undefined;
@@ -256,6 +324,10 @@ describe('the exporter', () => {
     for (let i = 0; i < 10; i++) exporter.onEnd(span(`s${i}`));
     expect(exporter.queued).toBe(4);
     expect(t.counts.dropped).toBe(4);
+    // The first batch is encoded on a later turn, then posted.
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
     const flushed = exporter.forceFlush();
     for (let i = 0; i < 3; i++) {
       release();
@@ -385,7 +457,10 @@ describe('the exporter', () => {
     await vi.advanceTimersByTimeAsync(4999);
     expect(fetch).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    expect(fetch).toHaveBeenCalledTimes(1);
+    // Due now: the batch is encoded over the next turns of the event loop, then posted.
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
     const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe('http://collector:4318/v1/traces');
     expect(JSON.parse(init.body as string).resourceSpans[0].scopeSpans[0].scope).toEqual({

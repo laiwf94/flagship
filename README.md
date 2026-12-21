@@ -660,7 +660,9 @@ reconnect.
 dates: every query's p95 is under 3 ms against a 50 ms budget
 ([`bench/results/audit.json`](bench/results/audit.json)).
 
-`pnpm bench`, `pnpm bench:go` and `pnpm bench:fanout` reproduce the first three tables. `pnpm bench:faults` runs
+`pnpm bench`, `pnpm bench:go` and `pnpm bench:fanout` reproduce the first three tables;
+`pnpm bench:fanout --trace` measures what exporting traces adds to the fan-out
+([`bench/results/fanout-tracing.json`](bench/results/fanout-tracing.json)). `pnpm bench:faults` runs
 the fault suite with 10 rounds per fault and writes recovery times to
 [`bench/results/faults.json`](bench/results/faults.json); a nightly CI job runs it too and
 keeps the JSON as an artifact. `pnpm bench:scale` runs the server, relays and load generators in

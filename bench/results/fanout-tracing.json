@@ -1,0 +1,121 @@
+{
+  "schema": 1,
+  "suite": "fanout-tracing",
+  "generatedAt": "2026-12-21T06:23:14.644Z",
+  "commit": "6469af5149054fe35ad01ee6a3f9effeb96db68c",
+  "environment": {
+    "node": "v22.23.5",
+    "platform": "linux",
+    "arch": "x64",
+    "cpus": 4,
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "memoryMiB": 16087,
+    "postgres": "17.12",
+    "ci": false
+  },
+  "config": {
+    "changesPerSide": 100,
+    "warmupPerSide": 5,
+    "workers": 4,
+    "sampleRatio": 1,
+    "budget": 0.05
+  },
+  "collector": {
+    "requests": 82,
+    "spans": 34534
+  },
+  "sizes": [
+    {
+      "streams": 1000,
+      "changesPerSide": 100,
+      "off": {
+        "typical": {
+          "p50": 23.052978515625,
+          "p99": 29.1517333984375
+        },
+        "all": {
+          "count": 100000,
+          "p50": 22.624755859375,
+          "p99": 38.72216796875,
+          "max": 47.693359375
+        },
+        "apiMs": 26.82443386999991,
+        "fanOutMs": 1.8872327649999892,
+        "cpuMsPerChange": 18.1
+      },
+      "on": {
+        "typical": {
+          "p50": 25.430908203125,
+          "p99": 31.355712890625
+        },
+        "all": {
+          "count": 100000,
+          "p50": 24.78173828125,
+          "p99": 41.06494140625,
+          "max": 48.522216796875
+        },
+        "apiMs": 28.11985348999964,
+        "fanOutMs": 2.322348794999838,
+        "cpuMsPerChange": 21.15
+      },
+      "overhead": {
+        "p50": 0.10315064866296009,
+        "p99": 0.07560372009664551,
+        "cpu": 0.16850828729281742
+      },
+      "export": {
+        "spans": 6039,
+        "tracedChanges": 100,
+        "tracesWithCallAndFanOut": 100,
+        "fanOutSpansWithEveryStream": 100
+      }
+    },
+    {
+      "streams": 10000,
+      "changesPerSide": 100,
+      "off": {
+        "typical": {
+          "p50": 88.073974609375,
+          "p99": 152.6988525390625
+        },
+        "all": {
+          "count": 1000000,
+          "p50": 88.190185546875,
+          "p99": 181.94384765625,
+          "max": 213.444091796875
+        },
+        "apiMs": 141.22107508999997,
+        "fanOutMs": 10.575856385000149,
+        "cpuMsPerChange": 129.55
+      },
+      "on": {
+        "typical": {
+          "p50": 86.2344970703125,
+          "p99": 153.25439453125
+        },
+        "all": {
+          "count": 1000000,
+          "p50": 89.837646484375,
+          "p99": 185.092041015625,
+          "max": 218.336181640625
+        },
+        "apiMs": 145.15449535,
+        "fanOutMs": 13.783615914999984,
+        "cpuMsPerChange": 131.29999999999998
+      },
+      "overhead": {
+        "p50": -0.02088559699072212,
+        "p99": 0.003638154334168142,
+        "cpu": 0.013508297954457626
+      },
+      "export": {
+        "spans": 6956,
+        "tracedChanges": 100,
+        "tracesWithCallAndFanOut": 100,
+        "fanOutSpansWithEveryStream": 100
+      }
+    }
+  ],
+  "ok": false,
+  "problems": ["1,000 streams: p50 +10.3%", "1,000 streams: p99 +7.6%"]
+}
