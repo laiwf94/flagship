@@ -218,6 +218,24 @@ groups:
           summary: 'Spans from {{ $labels.instance }} do not reach the OTLP collector'
           description: 'Spans were dropped, rejected or failed to export for 15 minutes. Check FLAGSHIP_OTLP_ENDPOINT and the collector.'
 
+      - alert: FlagshipRetentionFailing
+        expr: sum by (job) (increase(flagship_retention_runs_total{job="flagship", result="error"}[3h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Retention turns are failing'
+          description: 'A retention turn failed in the last 3 hours, so monthly partitions may not be made ahead or dropped past their policy. The server log says which table and why (often a lock timeout behind a long query).'
+
+      - alert: FlagshipPartitionsRunningOut
+        expr: (max by (job, table) (flagship_retention_covered_until_timestamp_seconds{job="flagship"}) - time()) < 2592000
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Fewer than 30 days of {{ $labels.table }} partitions are made ahead'
+          description: 'Partitions are normally made three months ahead. New rows past the newest one land in the default partition and are moved into their month later, holding the table lock while they move.'
+
   - name: flagship-relay
     rules:
       - alert: FlagshipRelayDown

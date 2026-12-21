@@ -213,6 +213,9 @@ beforeAll(async () => {
       // Every housekeeping call runs the rollup, however little the clock moved.
       rollupIntervalMs: 0,
       sessionIdleMinutes: 100_000,
+      // The clock is years ahead of the database's, which stamps audit
+      // entries, so retention would drop them as expired.
+      retentionDays: { exposures: 0, events: 0, audit: 0 },
     },
     { now: () => clock },
   );

@@ -283,7 +283,7 @@ export function experimentWriter(db: Db) {
             received_at: batch.receivedAt,
           })),
         )
-        .onConflict((oc) => oc.columns(['environment_id', 'id']).doNothing())
+        .onConflict((oc) => oc.columns(['environment_id', 'id', 'occurred_at']).doNothing())
         .execute();
     }
   };

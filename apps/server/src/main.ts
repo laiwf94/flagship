@@ -41,6 +41,9 @@ import { createTracer } from './tracing.js';
  *   FLAGSHIP_WEBHOOK_POLL_MS       fallback poll for due webhook retries (1000)
  *   FLAGSHIP_WEBHOOK_RETENTION_DAYS finished webhook deliveries kept for (30)
  *   FLAGSHIP_WEBHOOK_ALLOWED_TARGETS private receivers allowed anyway: IPs, CIDRs or host names
+ *   FLAGSHIP_RETENTION_EXPOSURE_DAYS hourly exposure counts kept for at least, 0 forever (400)
+ *   FLAGSHIP_RETENTION_EVENT_DAYS  conversion events kept for at least, 0 forever (400)
+ *   FLAGSHIP_RETENTION_AUDIT_DAYS  audit log entries kept for at least, 0 forever (730)
  *   FLAGSHIP_OTLP_ENDPOINT         OpenTelemetry collector base URL for traces over OTLP/HTTP JSON (off)
  *   FLAGSHIP_OTLP_HEADERS          headers for the collector, name=value, comma separated
  *   FLAGSHIP_TRACE_SAMPLE_RATIO    share of new traces recorded, 0 to 1 (1)

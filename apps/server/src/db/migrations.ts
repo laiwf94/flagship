@@ -716,4 +716,134 @@ export const migrations: Record<string, Migration> = {
     )`,
     `CREATE INDEX sdk_instances_last_seen_idx ON sdk_instances (last_seen_at)`,
   ]),
+
+  // Retention. The three tables that grow with traffic become range
+  // partitioned by month (UTC) on their time column, so the scheduler can
+  // drop a whole month once it is past its retention policy instead of
+  // deleting rows: exposure counts by hour, conversion events by when they
+  // happened, and the audit log by when it was written. Each also gets a
+  // default partition that catches rows outside every month (a clock far off,
+  // or a server down long enough that no partition was made ahead); the
+  // scheduler moves those into their month. A partition key must be part of
+  // every unique key, so conversions are now unique per environment, id and
+  // time: an SDK retrying a batch sends the same id and time, so a retry is
+  // still counted once. Existing rows are copied over, which rewrites these
+  // tables once, so the copy runs without the statement timeout.
+  '023_retention_partitions': statements([
+    `SET LOCAL statement_timeout = 0`,
+    `CREATE FUNCTION flagship_month_partitions(parent text, column_name text, upto timestamptz)
+      RETURNS void LANGUAGE plpgsql AS $$
+      DECLARE
+        first_month timestamp;
+        m timestamp;
+      BEGIN
+        EXECUTE format('SELECT date_trunc(''month'', min(%I) AT TIME ZONE ''UTC'') FROM %I',
+          column_name, parent || '_unpartitioned') INTO first_month;
+        m := least(coalesce(first_month, date_trunc('month', now() AT TIME ZONE 'UTC')),
+          date_trunc('month', now() AT TIME ZONE 'UTC'));
+        WHILE m < upto AT TIME ZONE 'UTC' LOOP
+          EXECUTE format('CREATE TABLE %I PARTITION OF %I FOR VALUES FROM (%L) TO (%L)',
+            parent || '_p' || to_char(m, 'YYYYMM'), parent,
+            m AT TIME ZONE 'UTC', (m + interval '1 month') AT TIME ZONE 'UTC');
+          m := m + interval '1 month';
+        END LOOP;
+        EXECUTE format('CREATE TABLE %I PARTITION OF %I DEFAULT', parent || '_default', parent);
+      END $$`,
+
+    `ALTER TABLE exposure_counts RENAME TO exposure_counts_unpartitioned`,
+    `ALTER TABLE exposure_counts_unpartitioned
+      RENAME CONSTRAINT exposure_counts_pkey TO exposure_counts_unpartitioned_pkey`,
+    `CREATE TABLE exposure_counts (
+      environment_id uuid NOT NULL REFERENCES environments (id) ON DELETE CASCADE,
+      flag_key text NOT NULL,
+      hour timestamptz NOT NULL,
+      variant text NOT NULL,
+      count bigint NOT NULL CHECK (count >= 0),
+      PRIMARY KEY (environment_id, flag_key, hour, variant)
+    ) PARTITION BY RANGE (hour)`,
+    `SELECT flagship_month_partitions('exposure_counts', 'hour', now() + interval '3 months')`,
+    `INSERT INTO exposure_counts (environment_id, flag_key, hour, variant, count)
+      SELECT environment_id, flag_key, hour, variant, count FROM exposure_counts_unpartitioned`,
+    `DROP TABLE exposure_counts_unpartitioned`,
+
+    `DROP TRIGGER conversion_events_rollup_insert ON conversion_events`,
+    `ALTER TABLE conversion_events RENAME TO conversion_events_unpartitioned`,
+    `ALTER TABLE conversion_events_unpartitioned
+      RENAME CONSTRAINT conversion_events_pkey TO conversion_events_unpartitioned_pkey`,
+    `DROP INDEX conversion_events_context_idx`,
+    `CREATE TABLE conversion_events (
+      environment_id uuid NOT NULL REFERENCES environments (id) ON DELETE CASCADE,
+      id text NOT NULL CHECK (length(id) <= 64),
+      event_key text NOT NULL,
+      context_key text NOT NULL CHECK (length(context_key) <= 1024),
+      value double precision,
+      occurred_at timestamptz NOT NULL,
+      received_at timestamptz NOT NULL,
+      PRIMARY KEY (environment_id, id, occurred_at)
+    ) PARTITION BY RANGE (occurred_at)`,
+    `CREATE INDEX conversion_events_context_idx
+      ON conversion_events (environment_id, context_key, occurred_at)`,
+    `SELECT flagship_month_partitions('conversion_events', 'occurred_at', now() + interval '3 months')`,
+    `INSERT INTO conversion_events
+        (environment_id, id, event_key, context_key, value, occurred_at, received_at)
+      SELECT environment_id, id, event_key, context_key, value, occurred_at, received_at
+      FROM conversion_events_unpartitioned`,
+    `DROP TABLE conversion_events_unpartitioned`,
+    `CREATE TRIGGER conversion_events_rollup_insert AFTER INSERT ON conversion_events
+      REFERENCING NEW TABLE AS new_rows
+      FOR EACH STATEMENT EXECUTE FUNCTION experiment_rollup_queue_conversions()`,
+
+    `DROP TRIGGER audit_log_events ON audit_log`,
+    `ALTER TABLE audit_log RENAME TO audit_log_unpartitioned`,
+    `ALTER TABLE audit_log_unpartitioned RENAME CONSTRAINT audit_log_pkey TO audit_log_unpartitioned_pkey`,
+    `ALTER SEQUENCE audit_log_id_seq RENAME TO audit_log_unpartitioned_id_seq`,
+    `DROP INDEX audit_log_search_idx`,
+    `DROP INDEX audit_log_project_idx`,
+    `DROP INDEX audit_log_target_idx`,
+    `DROP INDEX audit_log_actor_idx`,
+    `DROP INDEX audit_log_events_idx`,
+    `CREATE TABLE audit_log (
+      id bigint GENERATED ALWAYS AS IDENTITY,
+      project_id uuid REFERENCES projects (id) ON DELETE CASCADE,
+      environment_id uuid REFERENCES environments (id) ON DELETE SET NULL,
+      actor_id uuid REFERENCES users (id) ON DELETE SET NULL,
+      actor_name text NOT NULL,
+      action text NOT NULL,
+      target_type text NOT NULL,
+      target_key text NOT NULL,
+      before jsonb,
+      after jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      reason text CHECK (length(reason) BETWEEN 1 AND 1000),
+      link text CHECK (length(link) <= 2000 AND link ~ '^https?://'),
+      search tsvector GENERATED ALWAYS AS (
+        to_tsvector('simple', translate(
+          action || ' ' || target_key || ' ' || actor_name || ' ' ||
+            coalesce(reason, '') || ' ' || coalesce(link, ''),
+          '.-_/:@#?&=+~%', '             '))
+      ) STORED,
+      snapshot text CHECK (snapshot IN ('flag', 'targeting', 'segment')),
+      tx xid8 DEFAULT pg_current_xact_id(),
+      PRIMARY KEY (id, created_at)
+    ) PARTITION BY RANGE (created_at)`,
+    `CREATE INDEX audit_log_search_idx ON audit_log USING gin (search)`,
+    `CREATE INDEX audit_log_project_idx ON audit_log (project_id, created_at DESC, id DESC)`,
+    `CREATE INDEX audit_log_target_idx
+      ON audit_log (project_id, target_type, target_key, created_at DESC, id DESC)`,
+    `CREATE INDEX audit_log_actor_idx ON audit_log (project_id, actor_name, created_at DESC, id DESC)`,
+    `CREATE INDEX audit_log_events_idx ON audit_log (tx, id) WHERE tx IS NOT NULL`,
+    `SELECT flagship_month_partitions('audit_log', 'created_at', now() + interval '3 months')`,
+    `INSERT INTO audit_log (id, project_id, environment_id, actor_id, actor_name, action,
+        target_type, target_key, before, after, created_at, reason, link, snapshot, tx)
+      OVERRIDING SYSTEM VALUE
+      SELECT id, project_id, environment_id, actor_id, actor_name, action,
+        target_type, target_key, before, after, created_at, reason, link, snapshot, tx
+      FROM audit_log_unpartitioned`,
+    `SELECT setval(pg_get_serial_sequence('audit_log', 'id'), coalesce(max(id), 0) + 1, false)
+      FROM audit_log`,
+    `DROP TABLE audit_log_unpartitioned`,
+    `CREATE TRIGGER audit_log_events AFTER INSERT ON audit_log
+      FOR EACH STATEMENT EXECUTE FUNCTION audit_log_notify_events()`,
+    `DROP FUNCTION flagship_month_partitions(text, text, timestamptz)`,
+  ]),
 };

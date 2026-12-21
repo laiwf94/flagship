@@ -1800,9 +1800,10 @@ variant it was assigned when it entered.
 **Conversions.** `track(event, context, value?)` in the Node SDK and `track(event, value?)` in
 the browser SDK (for the current user) queue a conversion with a random id, the event key, the
 context key, an optional value (a price, a duration; finite, at most 10^15) and the time.
-Rows go into `conversion_events` with `ON CONFLICT (environment_id, id) DO NOTHING`, and
-pending conversions are keyed by id too, so a batch whose answer was lost and is sent again
-is stored once. They are stored raw because attribution depends on when each context was
+Rows go into `conversion_events` with `ON CONFLICT (environment_id, id, occurred_at) DO
+NOTHING` (the time is in the key because the table is partitioned on it; see
+[Retention](#retention)), and pending conversions are keyed by id too, so a batch whose
+answer was lost and is sent again, with the same ids and times, is stored once. They are stored raw because attribution depends on when each context was
 first exposed, which may be reported later than the conversion.
 
 **Attribution.** `attributedConversions` joins the two tables: a conversion counts for the
@@ -2374,7 +2375,7 @@ Metrics: `flagship_sdk_heartbeats_total{result}` (`accepted`, `refused`),
 ## Dashboards and alert rules
 
 `deploy/observability` ships what an operator would otherwise build from `/metrics` by hand:
-an example Prometheus configuration, 25 alert rules in three groups, two Grafana dashboards
+an example Prometheus configuration, 27 alert rules in three groups, two Grafana dashboards
 (server and relay) and Grafana provisioning files. Its README says how to load them.
 
 - **Latency alerts** read the objectives in `LATENCY_OBJECTIVES`. Each one is the share of
@@ -2386,8 +2387,9 @@ an example Prometheus configuration, 25 alert rules in three groups, two Grafana
 - **Other server alerts** watch for symptoms that cost data or correctness: 5xx above 1%,
   streams closed because clients fell behind, failed fan-outs, `429`s from full event or
   heartbeat queues, dropped exposure counts, failed flushes by queue, change consumer
-  errors, webhooks that gave up, failed scheduled changes, guard check errors, and spans
-  that never reached the collector. A guarded rollout that paused or rolled back raises an
+  errors, webhooks that gave up, failed scheduled changes, guard check errors, spans
+  that never reached the collector, failing retention turns, and fewer than 30 days of
+  partitions made ahead. A guarded rollout that paused or rolled back raises an
   `info` alert.
 - **Relay alerts**: a relay that is down, environments without an upstream stream, failing
   key checks, events held on disk for 15 minutes or dropped, and heartbeats refused or not
@@ -2395,7 +2397,7 @@ an example Prometheus configuration, 25 alert rules in three groups, two Grafana
 - **Dashboards** have data source, job and instance pickers. The server dashboard has an
   overview row, the five latency objectives (share under the objective over the time range,
   then p50 and p99 with the objective as a line), streaming and rulesets, ingestion and
-  connected SDKs, and automation. The relay dashboard has streams, upstream health, key
+  connected SDKs, automation, and retention. The relay dashboard has streams, upstream health, key
   checks, events and heartbeats.
 
 Every metric each exporter has is on its dashboard. A test
@@ -2417,6 +2419,62 @@ prints from `renderRelayMetrics()`:
 - no exporter has a metric missing from its dashboard
 
 `promtool check config` accepts the configuration and the rules.
+
+## Retention
+
+Three tables grow with traffic: hourly exposure counts, raw conversion events, and the audit
+log. Each has a retention policy in days, and each is range partitioned by UTC month on its
+time column (`hour`, `occurred_at` and `created_at`), so a month past its policy goes as one
+`DROP TABLE` of its partition: a catalog change whose cost doesn't depend on how many rows
+it held, with no dead tuples left for vacuum and no long `DELETE` holding locks.
+
+| Data              | Table               | Setting                            | Default | Partitioned on |
+| ----------------- | ------------------- | ---------------------------------- | ------- | -------------- |
+| Exposure counts   | `exposure_counts`   | `FLAGSHIP_RETENTION_EXPOSURE_DAYS` | 400     | `hour`         |
+| Conversion events | `conversion_events` | `FLAGSHIP_RETENTION_EVENT_DAYS`    | 400     | `occurred_at`  |
+| Audit log         | `audit_log`         | `FLAGSHIP_RETENTION_AUDIT_DAYS`    | 730     | `created_at`   |
+
+`0` keeps a table forever. Otherwise a policy is at least 31 days: conversions are accepted
+up to 7 days late and attributed up to 7 days after an exposure, and a rollup may reread
+them, so a month keeps every row that can still change a result. Experiment results live
+in the hourly rollups, which are not dropped, so an experiment's numbers stay after its raw
+events are gone. Each table's partitions are `<table>_pYYYYMM`, plus `<table>_default`.
+
+An hourly housekeeping turn on the scheduler loop does the work. Every instance tries; a
+session advisory lock lets one through and the others count a `busy` turn. For each table it:
+
+1. makes the partitions for last month, this month and the next three, so new rows always
+   have a month to go to (the migration made them up to three months ahead too);
+2. moves rows that landed in the default partition into their month, at most three months a
+   turn. Rows land there only when a clock is far off or no instance ran a turn for months.
+   The move detaches the default partition, makes the month, copies the rows (ids and
+   transaction ids included), deletes them and attaches the default again, in one transaction;
+3. drops each monthly partition that ends at or before now minus the policy, and deletes up
+   to 10,000 expired rows a turn from the default partition.
+
+Rows are therefore kept at least the policy and at most a month longer. Each partition
+change waits at most 5 s for its lock (`lock_timeout`) and otherwise gives up until the next
+turn, so a long audit search never queues writers behind a waiting `DROP`. A table that fails
+doesn't stop the others; the turn counts as an `error` and the log says which table and why.
+`flagship_retention_partitions{table}`, `flagship_retention_covered_until_timestamp_seconds`,
+`flagship_retention_partitions_dropped_total` and `flagship_retention_runs_total{result}`
+are on the server dashboard, with alerts for failing turns and for fewer than 30 days of
+partitions made ahead.
+
+A partition key has to be part of every unique key, which changed two keys:
+
+- **Conversions** are unique per environment, SDK-given id and `occurred_at`. An SDK
+  retrying a batch sends the same id and time, so a retry is still counted once; the same id
+  with a different time would now count twice, which no SDK does.
+- **Audit entries** have the key `(id, created_at)`. Ids still come from one identity
+  sequence, so they stay unique and ordered, and the event bus still reads `(tx, id)`.
+
+Migration `023_retention_partitions` copies the existing rows of the three tables into
+their new partitioned tables (one rewrite, run without the statement timeout), keeping
+audit ids and continuing the sequence after them. Months before the oldest row are not
+made; rows outside every month made go to the default partition, where the first turn moves
+or expires them. Retention runs from the scheduler loop, so `FLAGSHIP_SCHEDULER_INTERVAL_MS`
+also bounds how soon after start the first turn runs.
 
 ## When things fail
 
@@ -2466,6 +2524,8 @@ The OpenFeature provider maps these to `PROVIDER_NOT_READY`, `Stale` and `Ready`
 | Heartbeats per request              | 500 instances, 256 KB                                                          |
 | SDK instances held by a relay       | 100,000 (`FLAGSHIP_RELAY_HEARTBEAT_INSTANCES`)                                 |
 | Streams                             | 20,000 per instance, 1,000 per server key (configurable)                       |
+| Exposure counts / conversions kept  | 400 days each, dropped a month at a time (configurable, 0 keeps forever)       |
+| Audit log kept                      | 730 days, dropped a month at a time (configurable, 0 keeps forever)            |
 
 ## Security
 

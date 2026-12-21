@@ -2,11 +2,27 @@ import { resolve } from 'node:path';
 import { z } from 'zod';
 import { parseAllowEntry } from './egress.js';
 import { parseSecretKey, SecretKeyError } from './secretbox.js';
+import {
+  DEFAULT_RETENTION_DAYS,
+  MIN_RETENTION_DAYS,
+  type RetentionKind,
+} from './services/retention.js';
 
 const flag = z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' || v === '1');
 
 const int = (min: number, max: number, fallback: number) =>
   z.coerce.number().int().min(min).max(max).default(fallback);
+
+/** 0 keeps rows forever; otherwise at least a month, so no row that can still change a result goes. */
+const retentionDays = (fallback: number) =>
+  z.coerce
+    .number()
+    .int()
+    .max(36_500)
+    .refine((v) => v === 0 || v >= MIN_RETENTION_DAYS, {
+      message: `must be 0 (keep forever) or at least ${MIN_RETENTION_DAYS}`,
+    })
+    .default(fallback);
 
 const schema = z
   .object({
@@ -59,6 +75,9 @@ const schema = z
     FLAGSHIP_WEBHOOK_CONCURRENCY: int(1, 100, 8),
     FLAGSHIP_WEBHOOK_POLL_MS: int(100, 60_000, 1000),
     FLAGSHIP_WEBHOOK_RETENTION_DAYS: int(1, 365, 30),
+    FLAGSHIP_RETENTION_EXPOSURE_DAYS: retentionDays(DEFAULT_RETENTION_DAYS.exposures),
+    FLAGSHIP_RETENTION_EVENT_DAYS: retentionDays(DEFAULT_RETENTION_DAYS.events),
+    FLAGSHIP_RETENTION_AUDIT_DAYS: retentionDays(DEFAULT_RETENTION_DAYS.audit),
     FLAGSHIP_OTLP_ENDPOINT: z
       .url()
       .regex(/^https?:\/\//, 'must be an http:// or https:// URL')
@@ -155,6 +174,11 @@ export interface Config {
   /** How long finished webhook deliveries are kept. */
   webhookRetentionDays: number;
   /**
+   * Days exposure counts, conversion events and audit entries are kept for
+   * at least, dropped a month at a time; 0 keeps them forever.
+   */
+  retentionDays: Record<RetentionKind, number>;
+  /**
    * Private, loopback or link-local webhook receivers let through anyway:
    * addresses, CIDR ranges or exact host names.
    */
@@ -218,6 +242,11 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     webhookConcurrency: c.FLAGSHIP_WEBHOOK_CONCURRENCY,
     webhookPollMs: c.FLAGSHIP_WEBHOOK_POLL_MS,
     webhookRetentionDays: c.FLAGSHIP_WEBHOOK_RETENTION_DAYS,
+    retentionDays: {
+      exposures: c.FLAGSHIP_RETENTION_EXPOSURE_DAYS,
+      events: c.FLAGSHIP_RETENTION_EVENT_DAYS,
+      audit: c.FLAGSHIP_RETENTION_AUDIT_DAYS,
+    },
     webhookAllowedTargets: c.FLAGSHIP_WEBHOOK_ALLOWED_TARGETS,
     otlpEndpoint: c.FLAGSHIP_OTLP_ENDPOINT,
     otlpHeaders: c.FLAGSHIP_OTLP_HEADERS,

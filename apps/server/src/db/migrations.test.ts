@@ -47,6 +47,7 @@ describe('migrations', () => {
       '020_code_references',
       '021_ruleset_snapshots',
       '022_sdk_instances',
+      '023_retention_partitions',
     ]);
     await Promise.all(others.map((d) => d.destroy()));
 
@@ -57,9 +58,9 @@ describe('migrations', () => {
   it('create the expected tables and indexes', async () => {
     const tables = await sql<{ table_name: string }>`
       SELECT table_name FROM information_schema.tables
-      WHERE table_schema = 'public' AND table_name NOT LIKE 'kysely%' ORDER BY table_name`.execute(
-      db,
-    );
+      WHERE table_schema = 'public' AND table_name NOT LIKE 'kysely%'
+        AND table_name NOT IN (SELECT relname FROM pg_class WHERE relispartition)
+      ORDER BY table_name`.execute(db);
     expect(tables.rows.map((r) => r.table_name)).toEqual([
       'api_keys',
       'api_tokens',
@@ -428,6 +429,121 @@ describe('migrations', () => {
       await expect(
         sql`UPDATE flag_configs SET lifecycle_stage = 'stale'`.execute(old),
       ).rejects.toThrow(/check constraint/);
+    } finally {
+      await old.destroy();
+      await fresh.drop();
+    }
+  });
+
+  it('partition exposure counts, conversions and the audit log by month, keeping every row', async () => {
+    const fresh = await createTestDatabase();
+    const { db: old } = createDatabase({ url: fresh.url });
+    try {
+      const migrator = new Migrator({
+        db: old,
+        provider: { getMigrations: () => Promise.resolve(migrations) },
+      });
+      expect((await migrator.migrateTo('022_sdk_instances')).error).toBeUndefined();
+      await sql`INSERT INTO projects (key, name) VALUES ('p', 'P')`.execute(old);
+      await sql`INSERT INTO environments (project_id, key, name)
+        SELECT id, 'prod', 'Prod' FROM projects`.execute(old);
+      const env = sql`(SELECT id FROM environments)`;
+      const lastYear = new Date(Date.UTC(new Date().getUTCFullYear() - 1, 2, 10, 5));
+      const far = new Date('2199-06-01T00:00:00Z');
+      await sql`INSERT INTO exposure_counts (environment_id, flag_key, hour, variant, count)
+        VALUES (${env}, 'checkout', ${lastYear}, 'on', 3), (${env}, 'checkout', now(), 'on', 4),
+          (${env}, 'checkout', ${far}, 'on', 5)`.execute(old);
+      await sql`INSERT INTO conversion_events
+          (environment_id, id, event_key, context_key, value, occurred_at, received_at)
+        VALUES (${env}, 'c1', 'purchase', 'u1', 9.5, ${lastYear}, ${lastYear}),
+          (${env}, 'c2', 'purchase', 'u2', NULL, now(), now())`.execute(old);
+      await sql`INSERT INTO audit_log (actor_name, action, target_type, target_key, created_at, reason)
+        VALUES ('a', 'flag.create', 'flag', 'old-one', ${lastYear}, 'INC-7 rollback'),
+          ('a', 'flag.update', 'flag', 'recent', now(), NULL)`.execute(old);
+      const before = await sql<{ id: number; tx: string | null }>`
+        SELECT id, tx::text AS tx FROM audit_log ORDER BY id`.execute(old);
+      await migrate(old);
+
+      const parts = await sql<{ parent: string; name: string }>`
+        SELECT p.relname AS parent, c.relname AS name FROM pg_inherits i
+        JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_class p ON p.oid = i.inhparent
+        ORDER BY 1, 2`.execute(old);
+      const month = (d: Date) =>
+        `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      const now = new Date();
+      for (const table of ['exposure_counts', 'conversion_events', 'audit_log']) {
+        const names = parts.rows.filter((r) => r.parent === table).map((r) => r.name);
+        // Every month from the oldest row to three months ahead, plus the default.
+        expect(names).toContain(`${table}_p${month(lastYear)}`);
+        expect(names).toContain(`${table}_p${month(now)}`);
+        expect(names).toContain(
+          `${table}_p${month(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 2, 1)))}`,
+        );
+        expect(names).toContain(`${table}_default`);
+        expect(names).not.toContain(`${table}_p219906`);
+        // Each month from the oldest row's to the one three months from now, and the default.
+        const months =
+          (now.getUTCFullYear() - lastYear.getUTCFullYear()) * 12 +
+          now.getUTCMonth() -
+          lastYear.getUTCMonth() +
+          4;
+        expect(names).toHaveLength(months + 1);
+      }
+      const counts = await sql<{ tableoid: string; count: number }>`
+        SELECT tableoid::regclass::text AS tableoid, count FROM exposure_counts ORDER BY hour`.execute(
+        old,
+      );
+      expect(counts.rows).toEqual([
+        { tableoid: `exposure_counts_p${month(lastYear)}`, count: 3 },
+        { tableoid: `exposure_counts_p${month(now)}`, count: 4 },
+        // Outside every month made: it waits in the default partition.
+        { tableoid: 'exposure_counts_default', count: 5 },
+      ]);
+      const conversions = await sql<{ id: string; value: number | null }>`
+        SELECT id, value FROM conversion_events ORDER BY id`.execute(old);
+      expect(conversions.rows).toEqual([
+        { id: 'c1', value: 9.5 },
+        { id: 'c2', value: null },
+      ]);
+      // A retried conversion (same id and time) is still counted once, and a
+      // new one still queues its context for the rollup.
+      await sql`DELETE FROM experiment_rollup_pending`.execute(old);
+      await sql`INSERT INTO conversion_events
+          (environment_id, id, event_key, context_key, value, occurred_at, received_at)
+        SELECT environment_id, id, event_key, context_key, value, occurred_at, now()
+        FROM conversion_events WHERE id = 'c2'
+        ON CONFLICT (environment_id, id, occurred_at) DO NOTHING`.execute(old);
+      expect((await sql`SELECT 1 FROM conversion_events`.execute(old)).rows).toHaveLength(2);
+      await sql`INSERT INTO conversion_events
+          (environment_id, id, event_key, context_key, value, occurred_at, received_at)
+        VALUES (${env}, 'c3', 'purchase', 'u3', NULL, now(), now())`.execute(old);
+      const pending = await sql<{ context_key: string }>`
+        SELECT context_key FROM experiment_rollup_pending`.execute(old);
+      expect(pending.rows).toEqual([{ context_key: 'u3' }]);
+
+      // Audit ids, transaction ids and search survive; new entries continue the ids.
+      const after = await sql<{ id: number; tx: string | null }>`
+        SELECT id, tx::text AS tx FROM audit_log ORDER BY id`.execute(old);
+      expect(after.rows).toEqual(before.rows);
+      const hit = await sql<{ target_key: string }>`
+        SELECT target_key FROM audit_log
+        WHERE search @@ phraseto_tsquery('simple', 'INC 7')`.execute(old);
+      expect(hit.rows).toEqual([{ target_key: 'old-one' }]);
+      const added = await sql<{ id: number; tx: string | null }>`
+        INSERT INTO audit_log (actor_name, action, target_type, target_key)
+        VALUES ('a', 'flag.update', 'flag', 'next') RETURNING id, tx::text AS tx`.execute(old);
+      expect(added.rows[0]?.id).toBe(Math.max(...before.rows.map((r) => r.id)) + 1);
+      expect(added.rows[0]?.tx).toMatch(/^\d+$/);
+      await expect(
+        sql`INSERT INTO audit_log (actor_name, action, target_type, target_key, link)
+          VALUES ('a', 'x', 'flag', 'k', 'ftp://nope')`.execute(old),
+      ).rejects.toThrow(/check constraint/);
+      const leftovers = await sql`SELECT relname FROM pg_class
+        WHERE relname LIKE '%unpartitioned%'`.execute(old);
+      expect(leftovers.rows).toEqual([]);
+      const helper = await sql`SELECT proname FROM pg_proc
+        WHERE proname = 'flagship_month_partitions'`.execute(old);
+      expect(helper.rows).toEqual([]);
     } finally {
       await old.destroy();
       await fresh.drop();

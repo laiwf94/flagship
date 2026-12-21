@@ -5,7 +5,7 @@ runs on its own: copy the files into your monitoring setup, or mount them.
 
 ```text
 prometheus/prometheus.yml            example scrape configuration: jobs flagship and flagship-relay
-prometheus/flagship-alerts.yml       25 alert rules: latency objectives, errors, queues, relays
+prometheus/flagship-alerts.yml       27 alert rules: latency objectives, errors, queues, retention, relays
 grafana/dashboards/flagship-server.json   traffic, latency objectives, streaming, ingestion, automation
 grafana/dashboards/flagship-relay.json    streams, upstream health, key checks, events, heartbeats
 grafana/provisioning/dashboards.yml  loads the dashboards from /var/lib/grafana/dashboards/flagship

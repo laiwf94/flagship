@@ -183,6 +183,11 @@ thousand by chance. Stop the stack with `docker compose --profile multi --profil
 To watch a deployment, [deploy/observability](deploy/observability) has Prometheus alert rules
 (latency objectives, errors, full queues, relays losing the server) and Grafana dashboards for
 the server and the relay, with an example scrape configuration.
+Exposure counts, conversion events and the audit log are partitioned by month and dropped a
+month at a time once past their retention (400, 400 and 730 days by default; set
+`FLAGSHIP_RETENTION_EXPOSURE_DAYS`, `FLAGSHIP_RETENTION_EVENT_DAYS` and
+`FLAGSHIP_RETENTION_AUDIT_DAYS`, or 0 to keep them forever). See
+[Retention](docs/DESIGN.md#retention).
 
 Working on flagship itself needs Node 22, pnpm and Docker.
 

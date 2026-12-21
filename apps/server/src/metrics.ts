@@ -383,6 +383,34 @@ export function createMetrics() {
         ['kind'],
       ),
     ),
+    retentionRuns: registry.register(
+      new Counter(
+        'flagship_retention_runs_total',
+        'Retention turns, by outcome: ok, error (a policy failed), or busy (another instance held the lock).',
+        ['result'],
+      ),
+    ),
+    retentionDropped: registry.register(
+      new Counter(
+        'flagship_retention_partitions_dropped_total',
+        'Monthly partitions dropped for being past their retention policy, by table.',
+        ['table'],
+      ),
+    ),
+    retentionPartitions: registry.register(
+      new Gauge(
+        'flagship_retention_partitions',
+        'Monthly partitions of each retained table, as of the last retention turn on this instance.',
+        ['table'],
+      ),
+    ),
+    retentionCoveredUntil: registry.register(
+      new Gauge(
+        'flagship_retention_covered_until_timestamp_seconds',
+        'End of the newest monthly partition of each retained table, in Unix seconds, as of the last retention turn on this instance.',
+        ['table'],
+      ),
+    ),
     traceSpans: registry.register(
       new Counter(
         'flagship_trace_spans_total',

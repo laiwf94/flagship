@@ -106,6 +106,9 @@ beforeAll(async () => {
       schedulerIntervalMs: 3_600_000,
       sessionIdleMinutes: 10_000_000,
       sessionMaxHours: 10_000_000,
+      // The clock is years ahead of the database's, which stamps audit
+      // entries, so retention would drop them as expired.
+      retentionDays: { exposures: 0, events: 0, audit: 0 },
     },
     { now: () => clock },
   );

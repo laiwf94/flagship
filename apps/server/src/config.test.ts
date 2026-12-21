@@ -23,6 +23,7 @@ describe('loadConfig', () => {
       webhookConcurrency: 8,
       webhookPollMs: 1000,
       webhookRetentionDays: 30,
+      retentionDays: { exposures: 400, events: 400, audit: 730 },
       webhookAllowedTargets: [],
       otlpEndpoint: undefined,
       otlpHeaders: {},
@@ -110,6 +111,27 @@ describe('loadConfig', () => {
     expect(() =>
       loadConfig({ FLAGSHIP_DATABASE_URL: url, FLAGSHIP_WEBHOOK_TIMEOUT_MS: '60000' }),
     ).toThrow(/FLAGSHIP_WEBHOOK_TIMEOUT_MS/);
+  });
+
+  it('reads retention policies, with 0 keeping rows forever and at least a month otherwise', () => {
+    const c = loadConfig({
+      FLAGSHIP_DATABASE_URL: url,
+      FLAGSHIP_RETENTION_EXPOSURE_DAYS: '31',
+      FLAGSHIP_RETENTION_EVENT_DAYS: '0',
+      FLAGSHIP_RETENTION_AUDIT_DAYS: '3650',
+    });
+    expect(c.retentionDays).toEqual({ exposures: 31, events: 0, audit: 3650 });
+    for (const [name, value] of [
+      ['FLAGSHIP_RETENTION_EXPOSURE_DAYS', '30'],
+      ['FLAGSHIP_RETENTION_EVENT_DAYS', '-1'],
+      ['FLAGSHIP_RETENTION_AUDIT_DAYS', '1.5'],
+      ['FLAGSHIP_RETENTION_AUDIT_DAYS', '36501'],
+    ] as const) {
+      expect(() => loadConfig({ FLAGSHIP_DATABASE_URL: url, [name]: value }), value).toThrow(name);
+    }
+    expect(() =>
+      loadConfig({ FLAGSHIP_DATABASE_URL: url, FLAGSHIP_RETENTION_EXPOSURE_DAYS: '7' }),
+    ).toThrow('FLAGSHIP_RETENTION_EXPOSURE_DAYS: must be 0 (keep forever) or at least 31');
   });
 
   it('parses every setting', () => {

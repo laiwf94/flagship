@@ -23,6 +23,9 @@ beforeAll(async () => {
     {
       bootstrapAdmin: { email: 'root@example.com', password: PASSWORD },
       schedulerIntervalMs: 3_600_000,
+      // The clock is years ahead of the database's, which stamps audit
+      // entries, so retention would drop them as expired.
+      retentionDays: { exposures: 0, events: 0, audit: 0 },
     },
     { now: () => clock },
   );

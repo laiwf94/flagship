@@ -37,6 +37,7 @@ import { ExposureQueue, exposureWriter } from './services/exposures.js';
 import { lifecycleCheck } from './services/lifecycle.js';
 import { pruneSdkInstances, SdkInstanceQueue, sdkInstanceWriter } from './services/sdkInstances.js';
 import { Scheduler } from './services/schedules.js';
+import { retentionMaintenance, retentionPolicies } from './services/retention.js';
 import { Hub } from './streaming/hub.js';
 import { traceRequests } from './tracing.js';
 import { bootstrapProject } from './services/projects.js';
@@ -367,6 +368,17 @@ export async function buildApp(deps: AppDeps): Promise<App> {
         name: 'webhook_deliveries',
         everyMs: 3_600_000,
         run: pruneWebhookDeliveries(db, config.webhookRetentionDays),
+      },
+      // Hourly: makes partitions ahead and drops the months past each policy.
+      {
+        name: 'retention',
+        everyMs: 3_600_000,
+        run: retentionMaintenance({
+          db,
+          metrics,
+          logger,
+          policies: retentionPolicies(config.retentionDays),
+        }),
       },
     ],
   });
