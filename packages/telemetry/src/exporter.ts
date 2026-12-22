@@ -82,8 +82,12 @@ export class OtlpHttpExporter implements SpanProcessor {
   private readonly retryBaseMs: number;
   private readonly fetch: typeof globalThis.fetch;
   private readonly waits = new Set<{ timer: NodeJS.Timeout; done: () => void }>();
+  // A plain field, not a parameter property: this module also runs straight
+  // from source on the exporter thread in tests, where Node only strips types.
+  private readonly options: OtlpExporterOptions;
 
-  constructor(private readonly options: OtlpExporterOptions) {
+  constructor(options: OtlpExporterOptions) {
+    this.options = options;
     this.url = tracesUrl(options.endpoint);
     this.headers = { ...options.headers, 'content-type': 'application/json' };
     this.resource = options.resource ?? {};

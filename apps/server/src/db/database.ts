@@ -49,11 +49,20 @@ export function createDatabase(options: DatabaseOptions): { db: Db; pool: pg.Poo
   pool.on('release', (_err, client) => {
     client.removeListener('error', report);
   });
-  const log = options.tracer === undefined ? undefined : queryTracer(options.tracer);
+  const traceQueries = options.tracer === undefined ? undefined : queryTracer(options.tracer);
   return {
     db: new Kysely<Database>({
-      dialect: new PostgresDialect({ pool }),
-      ...(log === undefined ? {} : { log }),
+      dialect: new PostgresDialect({
+        pool,
+        ...(traceQueries === undefined
+          ? {}
+          : {
+              onCreateConnection: (connection) => {
+                traceQueries(connection);
+                return Promise.resolve();
+              },
+            }),
+      }),
     }),
     pool,
   };

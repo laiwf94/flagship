@@ -1,12 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomFillSync } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import {
-  formatTraceparent,
-  isValidSpanId,
-  isValidTraceId,
-  type SpanContext,
-} from './traceparent.js';
+import { formatTraceparent, isValidTraceId, type SpanContext } from './traceparent.js';
 
 /** OTLP's span kinds, with the numbers the wire format uses. */
 export const SpanKind = { INTERNAL: 1, SERVER: 2, CLIENT: 3, PRODUCER: 4, CONSUMER: 5 } as const;
@@ -55,31 +50,41 @@ export function nowMs(): number {
 }
 
 // IDs come from one buffer of random bytes refilled 4 KiB at a time: one
-// syscall per few hundred spans instead of one per ID.
+// syscall per few hundred spans instead of one per ID. Bytes become hex
+// through a table, which is cheaper than a Buffer.toString call per ID.
 const pool = Buffer.allocUnsafe(4096);
 let poolOffset = pool.length;
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 
-function randomHex(bytes: number): string {
+/** `bytes` random bytes as lowercase hex, or undefined when they are all zero. */
+function randomHex(bytes: number): string | undefined {
   if (poolOffset + bytes > pool.length) {
     randomFillSync(pool);
     poolOffset = 0;
   }
-  const hex = pool.toString('hex', poolOffset, poolOffset + bytes);
+  let hex = '';
+  let any = 0;
+  for (let i = poolOffset; i < poolOffset + bytes; i++) {
+    const byte = pool[i] as number;
+    any |= byte;
+    hex += HEX[byte] as string;
+  }
   poolOffset += bytes;
-  return hex;
+  // All zero is the one invalid ID; draw again (odds 2^-64 or less).
+  return any === 0 ? undefined : hex;
 }
 
 export function newTraceId(): string {
   for (;;) {
     const id = randomHex(16);
-    if (isValidTraceId(id)) return id;
+    if (id !== undefined) return id;
   }
 }
 
 export function newSpanId(): string {
   for (;;) {
     const id = randomHex(8);
-    if (isValidSpanId(id)) return id;
+    if (id !== undefined) return id;
   }
 }
 
@@ -128,8 +133,8 @@ export class Span implements ReadableSpan {
     return this;
   }
 
-  setAttributes(attributes: Attributes): this {
-    for (const [key, value] of Object.entries(attributes)) this.setAttribute(key, value);
+  setAttributes(attributes: Readonly<Attributes>): this {
+    for (const key in attributes) this.setAttribute(key, attributes[key]);
     return this;
   }
 
@@ -204,7 +209,7 @@ export interface StartSpanOptions {
    * new trace; left out for the active span, if any.
    */
   parent?: SpanContext | null;
-  attributes?: Attributes;
+  attributes?: Readonly<Attributes>;
   /** Start time in epoch milliseconds, for spans recorded after the fact. */
   startMs?: number;
 }
@@ -291,21 +296,36 @@ export class Tracer {
     }
   }
 
-  /** Records a span that already happened, as a child of the active span if it is recorded. */
+  /**
+   * Records a span that already happened, as a child of `parent` (by default
+   * the active span), if that span is recorded.
+   */
   record(
     name: string,
     startMs: number,
     endMs: number,
-    options: { kind?: SpanKind; attributes?: Attributes; error?: unknown } = {},
+    options: {
+      kind?: SpanKind;
+      attributes?: Readonly<Attributes>;
+      error?: unknown;
+      parent?: Span;
+    } = {},
   ): void {
-    const parent = storage.getStore();
-    if (parent === undefined || !parent.recording) return;
-    const span = this.startSpan(name, {
-      kind: options.kind ?? SpanKind.INTERNAL,
-      parent: parent.context,
+    const parent = options.parent ?? storage.getStore();
+    if (parent === undefined || !parent.recording || this.options.processor === undefined) return;
+    // A recorded parent has a valid, sampled context: no need to check it again.
+    const span = new Span(
+      { traceId: parent.context.traceId, spanId: newSpanId(), sampled: true },
+      parent.context.spanId,
+      name,
+      options.kind ?? SpanKind.INTERNAL,
+      true,
+      this.options.processor,
       startMs,
-      ...(options.attributes === undefined ? {} : { attributes: options.attributes }),
-    });
+    );
+    if (parent.context.tracestate !== undefined)
+      span.context.tracestate = parent.context.tracestate;
+    if (options.attributes !== undefined) span.setAttributes(options.attributes);
     if (options.error !== undefined) span.recordException(options.error);
     span.end(endMs);
   }

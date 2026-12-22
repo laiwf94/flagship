@@ -2166,7 +2166,7 @@ script or style) and `frame-ancestors 'none'`. Choices worth knowing:
 
 ## Tracing
 
-`packages/telemetry` is a tracer without an SDK, about 750 lines: spans, the W3C
+`packages/telemetry` is a tracer without an SDK, about 1,100 lines: spans, the W3C
 `traceparent` and `tracestate` headers, parent-based ratio sampling, and an exporter that
 batches spans to an OpenTelemetry collector over OTLP/HTTP with JSON bodies. Tracing is off
 until `FLAGSHIP_OTLP_ENDPOINT` names a collector (its base URL; `/v1/traces` is added).
@@ -2184,13 +2184,16 @@ What is recorded:
   failed and records the error. The rest of the request runs with the span active in an
   `AsyncLocalStorage`, so everything below becomes its child. A stream's span lasts as long as
   the stream and ends when it closes, whoever closes it.
-- **Queries.** Kysely calls a log hook in the caller's async context once a query settles, with
-  its duration; each becomes a client span (`SELECT flags`) with the parameterised SQL.
-  Values are bound separately and never recorded. The hook returns before any work when no recorded span is
-  active, and each distinct statement is named once (a cache of up to 512, started afresh when
-  full). Queries outside a traced request, such as
-  the scheduler's and the webhook worker's polls, are not recorded: they would be thousands of
-  one-span traces an hour.
+- **Queries.** Each pooled connection's `executeQuery` is wrapped once, when Kysely's
+  Postgres dialect creates the connection (`onCreateConnection`). A statement run while a
+  recorded span is active becomes a client span under it (`SELECT flags`) with the
+  parameterised SQL; values are bound separately and never recorded. Otherwise the wrapper
+  checks the active span and calls straight through, without reading the statement. Each
+  distinct statement is named once, and its attributes are built once and shared (a cache of
+  up to 512, started afresh when full). Queries outside a traced request, such as the
+  scheduler's and the webhook worker's polls, are not recorded: they would be thousands of
+  one-span traces an hour. This replaced a Kysely `log` hook, which costs several awaits on
+  every query whether or not it is recorded.
 - **Changes.** `recordChange` appends the active span's `traceparent` to the
   `flagship_changes` NOTIFY payload (`<environment>:<version>:<traceparent>`). Every instance's
   hub then records its fan-out as a consumer span in that trace, with the streams it wrote to,
@@ -2203,16 +2206,22 @@ passes the trace on, so a trace is never recorded in part. New traces are sample
 56 bits of the trace ID against the ratio, the same answer on every instance.
 
 The exporter never makes a request wait. A span joins a queue of at most 2,048 when it ends;
-the queue is sent as soon as it holds a batch of 512, or 5 seconds after its oldest span
-arrived, one request at a time with a 10-second deadline. A 429, 502, 503, 504, timeout or
+the queue is handed on as soon as it holds a batch of 512, or 5 seconds after its oldest span
+arrived. Encoding and sending happen on a worker thread of their own
+(`ThreadedOtlpExporter`), so the JSON (about 400 KB for a full batch) and the HTTP requests
+take no time from the event loop serving requests and fanning changes out. The serving thread
+only copies each batch across in one message, about 0.4 ms for 512 spans. The thread sends
+one request at a time with a 10-second deadline. A 429, 502, 503, 504, timeout or
 connection error is retried twice, after `Retry-After` when the collector sends one (up to
-30 seconds) and otherwise after 0.5 and 1 seconds. When the collector is slow or down the
-queue fills and later spans are dropped, not held, so tracing cannot cost the server its
-memory. A batch is encoded 64 spans at a time with a turn of the event loop
-between slices, starting on a later turn than the one that ended the span. A full batch of 512
-(about 400 KB of JSON, 2 ms to encode) never holds up the requests the process is serving. `flagship_trace_spans_total{result}` counts spans `exported`, `rejected` (the
+30 seconds) and otherwise after 0.5 and 1 seconds. The queue bound counts every span not yet
+sent, on either thread. When the collector is slow or down the queue fills and later spans
+are dropped, not held, so tracing cannot cost the server its memory. If the thread dies, the
+spans it held are counted as failed and the next batch starts a new one. In tests the package
+runs from source, and the thread starts there too: Node strips the types, and a resolve hook
+maps each module's `.js` imports to the `.ts` files beside them. `flagship_trace_spans_total{result}` counts spans `exported`, `rejected` (the
 collector's `partialSuccess`), `dropped` and `failed`, and a failing collector is logged at
-most once a minute. Shutdown sends what is queued, cutting retry waits short. Each span holds
+most once a minute. Shutdown sends what is queued, cutting retry waits short, then stops the
+thread. Each span holds
 at most 64 attributes and 32 events, with string values cut at 2,048 characters.
 
 ## Latency histograms
@@ -2619,18 +2628,38 @@ change and the spans exported. On the 4-vCPU host:
 
 | Streams | Tracing | p50     | p99      | API call (server) | Fan-out (server) | Server CPU per change |
 | ------- | ------- | ------- | -------- | ----------------- | ---------------- | --------------------- |
-| 1,000   | off     | 23.1 ms | 29.2 ms  | 26.8 ms           | 1.9 ms           | 18.1 ms               |
-| 1,000   | on      | 25.4 ms | 31.4 ms  | 28.1 ms           | 2.3 ms           | 21.1 ms               |
-| 10,000  | off     | 88.1 ms | 152.7 ms | 141.2 ms          | 10.6 ms          | 129.6 ms              |
-| 10,000  | on      | 86.2 ms | 153.3 ms | 145.2 ms          | 13.8 ms          | 131.3 ms              |
+| 1,000   | off     | 20.9 ms | 26.8 ms  | 25.5 ms           | 1.9 ms           | 17.2 ms               |
+| 1,000   | on      | 22.8 ms | 28.5 ms  | 26.2 ms           | 2.2 ms           | 19.5 ms               |
+| 10,000  | off     | 79.7 ms | 138.6 ms | 133.0 ms          | 10.0 ms          | 119.3 ms              |
+| 10,000  | on      | 81.5 ms | 138.7 ms | 131.0 ms          | 11.7 ms          | 117.1 ms              |
 
-At 10,000 streams exporting is within the budget (p50 −2.1%, p99 +0.4%). At 1,000 it is not
-yet: p50 +10.3% and p99 +7.6%, about 2.3 ms on a change. Profiles put that cost on the traced
-server's request path, not on the fan-out (1.9 to 2.3 ms with 1,000 streams), spread thinly
-over async context bookkeeping, about 60 spans per change with their garbage, and encoding; no
-one function stands out. Starting Node with
-`--experimental-async-context-frame` made no difference. All 100 traced changes at each size
-reached the collector with the API call and the fan-out in one trace.
+At 10,000 streams exporting is within the budget (p50 +2.2%, p99 +0.1%). At 1,000 it is not
+yet. That run added 8.8% to p50 and 6.3% to p99. Over eight runs of the same build, p50 added
+3.1% to 9.5% (median about 7%) and p99 −0.3% to 7.2% (median about 5%), against about 10% and
+9% before the changes below. The CPU column counts every thread of the server, the exporter
+thread included.
+
+Where the cost went, from CPU time on the serving thread, with two servers taking
+kill-switch calls in turn and no streams:
+
+- **Before:** tracing added about 1.1 ms per call. About 0.45 ms was encoding and sending
+  (`fetch` with a 400 KB body costs more than the JSON). About 0.3 ms was Kysely's `log` hook
+  itself, even one that does nothing, and about 0.2 ms recording the query spans. Request
+  spans and their async context took about 0.15 ms.
+- **Changes:** encoding and sending moved to the exporter thread, query spans moved from the
+  log hook into a wrapper made once per connection, each statement's attributes are shared,
+  and span IDs are hex-encoded through a table. With these, tracing adds about 0.6 ms per call
+  on the serving thread.
+- **What is left** is mostly the price of `AsyncLocalStorage` in Node 22. Once any store is
+  in use, async_hooks runs a callback for every promise and async resource in the process,
+  including every socket write of every fan-out. Starting both servers with
+  `--experimental-async-context-frame`, which keeps context without async_hooks (the default
+  in Node 24), measured +3.0% and +2.0% on p50 and −0.2% and −1.4% on p99 at 1,000 streams.
+  Before the export and query changes the same flag made no visible difference, because they
+  cost more.
+
+All 100 traced changes at each size reached the collector with the API call and the fan-out
+in one trace.
 
 `pnpm bench:scale` (`bench/scale/run.sh`) measures the same thing through relays, at a scale
 one process can't hold. `bench/scale/docker-compose.yml` runs Postgres, the server, `RELAYS`
@@ -2791,7 +2820,7 @@ Prometheus exposition are each under 300 lines here, tested against references, 
 SDKs free of transitive code. The statistics in `packages/stats` (about 750 lines) are the
 same trade: a few special functions and tests, checked against published tables, instead of
 a numerics library many times the size. So is `packages/telemetry`: tracing and its OTLP exporter in
-about 750 lines, where the OpenTelemetry SDK would bring dozens of packages to every install.
+about 1,100 lines, where the OpenTelemetry SDK would bring dozens of packages to every install.
 
 ## Larger deployments
 

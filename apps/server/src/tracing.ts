@@ -2,16 +2,21 @@ import { hostname } from 'node:os';
 import {
   activeSpan,
   nowMs,
-  OtlpHttpExporter,
   parseTraceparent,
   SpanKind,
   SpanStatus,
+  ThreadedOtlpExporter,
   Tracer,
   type Attributes,
   type Span,
 } from '@flagship/telemetry';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { LogEvent } from 'kysely';
+import type {
+  AbortableOperationOptions,
+  CompiledQuery,
+  DatabaseConnection,
+  QueryResult,
+} from 'kysely';
 import type { Logger } from 'pino';
 import type { Config } from './config.js';
 import type { Metrics } from './metrics.js';
@@ -33,7 +38,9 @@ export const SERVICE_VERSION = '0.1.0';
 export function createTracer(config: Config, deps: { metrics: Metrics; logger: Logger }): Tracer {
   if (config.otlpEndpoint === undefined) return new Tracer();
   let warned = 0;
-  const exporter = new OtlpHttpExporter({
+  // Spans are encoded and sent on a thread of their own, off the event loop
+  // that serves requests and fans changes out.
+  const exporter = new ThreadedOtlpExporter({
     endpoint: config.otlpEndpoint,
     headers: config.otlpHeaders,
     resource: {
@@ -116,11 +123,16 @@ export function traceRequests(server: FastifyInstance, tracer: Tracer): void {
 const OPERATION = /^\s*([a-z]+)/i;
 const TABLE = /\b(?:from|into|update|join)\s+"?([a-z_][a-z0-9_]*)"?/i;
 
-/** The span name and operation for a query: the same few hundred statements run over and over. */
+/**
+ * The span name and attributes for a statement: the same few hundred
+ * statements run over and over, so each is named once and its attributes are
+ * shared by every span recorded for it.
+ */
 interface QueryName {
   name: string;
   operation: string;
   table: string | undefined;
+  attributes: Readonly<Attributes>;
 }
 
 /** Statements whose names are kept; past this the cache starts again, so it stays small. */
@@ -131,10 +143,18 @@ export function queryName(text: string, cache?: Map<string, QueryName>): QueryNa
   if (cached !== undefined) return cached;
   const operation = (OPERATION.exec(text)?.[1] ?? 'query').toUpperCase();
   const table = TABLE.exec(text)?.[1];
+  const attributes: Attributes = {
+    'db.system.name': 'postgresql',
+    'db.operation.name': operation,
+  };
+  if (table !== undefined) attributes['db.collection.name'] = table;
+  // Parameterised: values travel separately and are never recorded.
+  attributes['db.query.text'] = text;
   const named = {
     name: table === undefined ? operation : `${operation} ${table}`,
     operation,
     table,
+    attributes: Object.freeze(attributes),
   };
   if (cache !== undefined) {
     if (cache.size >= QUERY_NAME_CACHE_SIZE) cache.clear();
@@ -143,36 +163,70 @@ export function queryName(text: string, cache?: Map<string, QueryName>): QueryNa
   return named;
 }
 
+/** The part of a Kysely connection that runs statements. */
+interface QueryConnection {
+  executeQuery: DatabaseConnection['executeQuery'];
+}
+
+const INSTRUMENTED = Symbol('flagship.queryTracing');
+
 /**
- * A Kysely log hook that records each query as a client span under the active
- * span. Queries outside a traced request, such as background polls, are not
- * recorded: they would be thousands of one-span traces an hour.
+ * Kysely's `onCreateConnection` hook for the Postgres dialect: it wraps each
+ * new connection's `executeQuery` once, so every statement run inside a
+ * recorded span becomes a client span under it. Statements outside one, such
+ * as background polls, are not recorded: they would be thousands of one-span
+ * traces an hour.
  *
- * Kysely calls the hook in the caller's async context once the query settles,
- * with its duration, so the span is recorded after the fact. The hook runs on
- * every query of a traced request, before the code that awaits it resumes, so
- * it returns before any work when the request is not sampled, and names each
- * distinct statement once.
+ * Wrapping the connection rather than using Kysely's `log` option keeps the
+ * cost where it belongs. A log hook puts several awaits on every query of
+ * every request, sampled or not; this adds one check of the active span to an
+ * unsampled query and one `then` to a sampled one, and reads nothing else.
  */
-export function queryTracer(tracer: Tracer): ((event: LogEvent) => void) | undefined {
+export function queryTracer(tracer: Tracer): ((connection: QueryConnection) => void) | undefined {
   if (!tracer.enabled) return undefined;
   const names = new Map<string, QueryName>();
-  return (event) => {
-    if (activeSpan()?.recording !== true) return;
-    const end = nowMs();
-    const text = event.query.sql;
-    const { name, operation, table } = queryName(text, names);
-    const attributes: Attributes = {
-      'db.system.name': 'postgresql',
-      'db.operation.name': operation,
+  return (connection) => {
+    const target = connection as QueryConnection & { [INSTRUMENTED]?: true };
+    if (target[INSTRUMENTED] === true) return;
+    target[INSTRUMENTED] = true;
+    const execute = connection.executeQuery;
+    connection.executeQuery = <R>(
+      compiled: CompiledQuery,
+      options?: AbortableOperationOptions,
+    ): Promise<QueryResult<R>> => {
+      const run = () =>
+        options === undefined
+          ? execute.call<QueryConnection, [CompiledQuery], Promise<QueryResult<R>>>(
+              connection,
+              compiled,
+            )
+          : execute.call<
+              QueryConnection,
+              [CompiledQuery, AbortableOperationOptions],
+              Promise<QueryResult<R>>
+            >(connection, compiled, options);
+      const parent = activeSpan();
+      if (parent === undefined || !parent.recording) return run();
+      const start = nowMs();
+      const record = (error?: unknown) => {
+        const { name, attributes } = queryName(compiled.sql, names);
+        tracer.record(name, start, nowMs(), {
+          kind: SpanKind.CLIENT,
+          parent,
+          attributes,
+          ...(error === undefined ? {} : { error }),
+        });
+      };
+      return run().then(
+        (result) => {
+          record();
+          return result;
+        },
+        (err: unknown) => {
+          record(err ?? new Error('query failed'));
+          throw err;
+        },
+      );
     };
-    if (table !== undefined) attributes['db.collection.name'] = table;
-    // Parameterised: values travel separately and are never recorded.
-    attributes['db.query.text'] = text;
-    tracer.record(name, end - event.queryDurationMillis, end, {
-      kind: SpanKind.CLIENT,
-      attributes,
-      ...(event.level === 'error' ? { error: event.error } : {}),
-    });
   };
 }

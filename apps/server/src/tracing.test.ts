@@ -215,30 +215,50 @@ describe('change fan-out tracing', () => {
 });
 
 describe('query spans', () => {
-  it('name the operation and table, and record failures', () => {
+  /** A stand-in Kysely connection: answers after `ms`, or fails when the statement says so. */
+  function connection(ms = 0) {
+    const seen: { sql: string; options: unknown }[] = [];
+    return {
+      seen,
+      executeQuery: (compiled: { sql: string }, options?: unknown) => {
+        seen.push({ sql: compiled.sql, options });
+        return new Promise<never>((resolve, reject) =>
+          setTimeout(() => {
+            if (compiled.sql.includes('fail')) reject(new Error('deadlock detected'));
+            else resolve({ rows: [{ sql: compiled.sql }] } as never);
+          }, ms),
+        );
+      },
+    };
+  }
+  const query = (sql: string) => ({ sql, parameters: [], query: { kind: 'RawNode' } }) as never;
+
+  it('name the operation and table, time the statement and record failures', async () => {
     const p = memory();
     const tracer = new Tracer({ processor: p });
-    const log = queryTracer(tracer);
-    const query = (sql: string) => ({ sql, parameters: [], query: { kind: 'RawNode' } }) as never;
-    tracer.run(tracer.startSpan('parent'), () => {
-      log?.({
-        level: 'query',
-        query: query('select "id" from "flags" where "key" = $1'),
-        queryDurationMillis: 2,
-      });
-      log?.({
-        level: 'query',
-        query: query('insert into "audit_log" ("a") values ($1)'),
-        queryDurationMillis: 1,
-      });
-      log?.({ level: 'query', query: query('SELECT 1'), queryDurationMillis: 0.1 });
-      log?.({
-        level: 'error',
-        query: query('update "flags" set "a" = $1'),
-        queryDurationMillis: 3,
-        error: new Error('deadlock detected'),
-      });
-    });
+    const instrument = queryTracer(tracer);
+    const c = connection(5);
+    instrument?.(c as never);
+    const parent = tracer.startSpan('parent');
+    const results = await tracer.run(parent, async () => [
+      await c.executeQuery(query('select "id" from "flags" where "key" = $1')),
+      await c.executeQuery(query('insert into "audit_log" ("a") values ($1)'), { signal: 'x' }),
+      await c.executeQuery(query('SELECT 1')),
+      await c.executeQuery(query('update "flags" set "a" = $1 -- fail')).catch((e: unknown) => e),
+    ]);
+    expect(results.slice(0, 3)).toEqual([
+      { rows: [{ sql: 'select "id" from "flags" where "key" = $1' }] },
+      { rows: [{ sql: 'insert into "audit_log" ("a") values ($1)' }] },
+      { rows: [{ sql: 'SELECT 1' }] },
+    ]);
+    expect(results[3]).toBeInstanceOf(Error);
+    // Options reach the connection; none are made up when the caller sent none.
+    expect(c.seen.map((x) => x.options)).toEqual([
+      undefined,
+      { signal: 'x' },
+      undefined,
+      undefined,
+    ]);
     expect(p.spans.map((s) => s.name)).toEqual([
       'SELECT flags',
       'INSERT audit_log',
@@ -246,40 +266,72 @@ describe('query spans', () => {
       'UPDATE flags',
     ]);
     const [first] = p.spans as [ReadableSpan];
-    expect(first.endMs - first.startMs).toBeCloseTo(2, 5);
+    expect(first.endMs - first.startMs).toBeGreaterThanOrEqual(4);
+    expect(first).toMatchObject({
+      kind: SpanKind.CLIENT,
+      parentSpanId: parent.context.spanId,
+      context: { traceId: parent.context.traceId, sampled: true },
+      attributes: {
+        'db.system.name': 'postgresql',
+        'db.operation.name': 'SELECT',
+        'db.collection.name': 'flags',
+        'db.query.text': 'select "id" from "flags" where "key" = $1',
+      },
+    });
+    expect(p.spans[2]?.attributes).not.toHaveProperty('db.collection.name');
     expect(p.spans[3]?.status).toEqual({ code: SpanStatus.ERROR, message: 'deadlock detected' });
+    expect(p.spans[3]?.events[0]?.name).toBe('exception');
     expect(queryTracer(new Tracer())).toBeUndefined();
   });
 
-  it('record nothing outside a recorded span, without reading the statement', () => {
+  it('keep the parent the statement started under, and wrap a connection once', async () => {
+    const p = memory();
+    const tracer = new Tracer({ processor: p });
+    const instrument = queryTracer(tracer);
+    const c = connection(1);
+    instrument?.(c as never);
+    const wrapped = c.executeQuery;
+    instrument?.(c as never);
+    expect(c.executeQuery).toBe(wrapped);
+    const a = tracer.startSpan('a');
+    const b = tracer.startSpan('b');
+    const pending = tracer.run(a, () => c.executeQuery(query('select 1 from "flags"')));
+    await tracer.run(b, () => pending);
+    expect(p.spans).toHaveLength(1);
+    expect(p.spans[0]?.parentSpanId).toBe(a.context.spanId);
+  });
+
+  it('record nothing outside a recorded span, without reading the statement', async () => {
     const p = memory();
     const tracer = new Tracer({ processor: p, sampleRatio: 0 });
-    const log = queryTracer(tracer);
+    const instrument = queryTracer(tracer);
     let reads = 0;
-    const event = {
-      level: 'query',
-      query: {
-        get sql() {
-          reads++;
-          return 'select "id" from "flags"';
-        },
-        parameters: [],
-        query: { kind: 'RawNode' },
+    const compiled = {
+      get sql() {
+        reads++;
+        return 'select "id" from "flags"';
       },
-      queryDurationMillis: 1,
+      parameters: [],
+      query: { kind: 'RawNode' },
     } as never;
-    log?.(event);
-    tracer.run(tracer.startSpan('unsampled'), () => log?.(event));
+    const raw = (_compiled: unknown) => Promise.resolve({ rows: [] } as never);
+    const c = { executeQuery: raw };
+    instrument?.(c as never);
+    await c.executeQuery(compiled);
+    await tracer.run(tracer.startSpan('unsampled'), () => c.executeQuery(compiled));
     expect(reads).toBe(0);
     expect(p.spans).toEqual([]);
 
     const sampled = new Tracer({ processor: p });
-    const sampledLog = queryTracer(sampled);
-    sampled.run(sampled.startSpan('parent'), () => {
-      for (let i = 0; i < 3; i++) sampledLog?.(event);
+    const d = { executeQuery: raw };
+    queryTracer(sampled)?.(d as never);
+    await sampled.run(sampled.startSpan('parent'), async () => {
+      for (let i = 0; i < 3; i++) await d.executeQuery(compiled);
     });
     expect(reads).toBe(3);
     expect(p.spans.map((s) => s.name)).toEqual(Array(3).fill('SELECT flags'));
+    // The statement's attributes are made once and shared, never changed by a span.
+    expect(Object.isFrozen(queryName('select "id" from "flags"').attributes)).toBe(true);
   });
 
   it('name each statement once, in a bounded cache', () => {
@@ -288,13 +340,22 @@ describe('query spans', () => {
     expect(queryName('select "id" from "flags"', cache)).toBe(first);
     for (let i = 1; i < QUERY_NAME_CACHE_SIZE; i++) queryName(`select ${i} from "t${i}"`, cache);
     expect(cache.size).toBe(QUERY_NAME_CACHE_SIZE);
-    expect(queryName('delete from "flags"', cache)).toEqual({
+    expect(queryName('delete from "flags"', cache)).toMatchObject({
       name: 'DELETE flags',
       operation: 'DELETE',
       table: 'flags',
     });
     expect(cache.size).toBe(1);
-    expect(queryName('vacuum')).toEqual({ name: 'VACUUM', operation: 'VACUUM', table: undefined });
+    expect(queryName('vacuum')).toEqual({
+      name: 'VACUUM',
+      operation: 'VACUUM',
+      table: undefined,
+      attributes: {
+        'db.system.name': 'postgresql',
+        'db.operation.name': 'VACUUM',
+        'db.query.text': 'vacuum',
+      },
+    });
   });
 });
 
