@@ -2224,6 +2224,20 @@ most once a minute. Shutdown sends what is queued, cutting retry waits short, th
 thread. Each span holds
 at most 64 attributes and 32 events, with string values cut at 2,048 characters.
 
+The server runs on AsyncContextFrame. On Node 22, `AsyncLocalStorage` is built on async_hooks
+by default: once a store is in use, every promise and async resource in the process runs a
+hook, including each socket write of a fan-out to thousands of streams, sampled or not.
+Started with `--experimental-async-context-frame` (the default from Node 24), the context
+travels with each continuation instead and nothing runs per resource. The image's `CMD`,
+`pnpm --filter @flagship/server start`, the benchmarks (`bench/fanout.mjs`,
+`bench/scale/local.sh`), the end-to-end tests and the server, streaming and telemetry test
+projects all start Node with it, and `apps/server/src/launch.test.ts` fails if one of them
+stops. Nothing else changes: the same `AsyncLocalStorage` API, only a different
+implementation behind it. A server started some other way still traces correctly, but when
+tracing is on it logs a warning at startup naming the flag. `asyncContextFrame()` in
+`@flagship/telemetry` decides from the process's flags (`NODE_OPTIONS`, then its own, the last
+one winning), and a test checks that answer against the implementation Node actually picks.
+
 ## Latency histograms
 
 `/metrics` has one latency histogram per path an operator would put an objective on, each
@@ -2624,39 +2638,41 @@ at any size. It also exits 1 when a traced change's trace at the collector doesn
 API call and a fan-out span that counted every stream. The report
 ([`bench/results/fanout-tracing.json`](bench/results/fanout-tracing.json)) also has the
 pooled percentiles, the server's own API call and fan-out times from `/metrics`, its CPU per
-change and the spans exported. On the 4-vCPU host:
+change and the spans exported. Both servers run on AsyncContextFrame, as the image does. On a
+4-vCPU host:
 
-| Streams | Tracing | p50     | p99      | API call (server) | Fan-out (server) | Server CPU per change |
-| ------- | ------- | ------- | -------- | ----------------- | ---------------- | --------------------- |
-| 1,000   | off     | 20.9 ms | 26.8 ms  | 25.5 ms           | 1.9 ms           | 17.2 ms               |
-| 1,000   | on      | 22.8 ms | 28.5 ms  | 26.2 ms           | 2.2 ms           | 19.5 ms               |
-| 10,000  | off     | 79.7 ms | 138.6 ms | 133.0 ms          | 10.0 ms          | 119.3 ms              |
-| 10,000  | on      | 81.5 ms | 138.7 ms | 131.0 ms          | 11.7 ms          | 117.1 ms              |
+| Streams | Tracing | p50      | p99      | API call (server) | Fan-out (server) | Server CPU per change |
+| ------- | ------- | -------- | -------- | ----------------- | ---------------- | --------------------- |
+| 1,000   | off     | 39.2 ms  | 49.9 ms  | 46.1 ms           | 3.4 ms           | 26.1 ms               |
+| 1,000   | on      | 40.1 ms  | 49.2 ms  | 46.7 ms           | 3.4 ms           | 28.7 ms               |
+| 10,000  | off     | 133.3 ms | 231.5 ms | 221.0 ms          | 17.0 ms          | 175.1 ms              |
+| 10,000  | on      | 127.8 ms | 224.7 ms | 208.3 ms          | 17.8 ms          | 171.3 ms              |
 
-At 10,000 streams exporting is within the budget (p50 +2.2%, p99 +0.1%). At 1,000 it is not
-yet. That run added 8.8% to p50 and 6.3% to p99. Over eight runs of the same build, p50 added
-3.1% to 9.5% (median about 7%) and p99 −0.3% to 7.2% (median about 5%), against about 10% and
-9% before the changes below. The CPU column counts every thread of the server, the exporter
-thread included.
+Exporting is within the budget at both sizes: +2.4% on p50 and −1.5% on p99 at 1,000 streams,
+−4.1% and −2.9% at 10,000. Three more runs at 1,000 streams added 2.2% to 3.5% to p50 and
+−0.7% to 3.8% to p99, so all four of that build's runs passed. This host was slower than the
+one the earlier measurements below were taken on (tracing off, 1,000 streams: 32 to 39 ms p50
+against about 21 ms), so compare within a run, not across hosts. The CPU column counts every
+thread of the server, the exporter thread included.
 
-Where the cost went, from CPU time on the serving thread, with two servers taking
-kill-switch calls in turn and no streams:
+How it got there, from CPU time on the serving thread, with two servers taking kill-switch
+calls in turn and no streams:
 
-- **Before:** tracing added about 1.1 ms per call. About 0.45 ms was encoding and sending
-  (`fetch` with a 400 KB body costs more than the JSON). About 0.3 ms was Kysely's `log` hook
-  itself, even one that does nothing, and about 0.2 ms recording the query spans. Request
-  spans and their async context took about 0.15 ms.
-- **Changes:** encoding and sending moved to the exporter thread, query spans moved from the
-  log hook into a wrapper made once per connection, each statement's attributes are shared,
-  and span IDs are hex-encoded through a table. With these, tracing adds about 0.6 ms per call
-  on the serving thread.
-- **What is left** is mostly the price of `AsyncLocalStorage` in Node 22. Once any store is
-  in use, async_hooks runs a callback for every promise and async resource in the process,
-  including every socket write of every fan-out. Starting both servers with
-  `--experimental-async-context-frame`, which keeps context without async_hooks (the default
-  in Node 24), measured +3.0% and +2.0% on p50 and −0.2% and −1.4% on p99 at 1,000 streams.
-  Before the export and query changes the same flag made no visible difference, because they
-  cost more.
+- **First:** tracing added about 1.1 ms per call, and the benchmark about 10% to p50 and 9% to
+  p99 at 1,000 streams. About 0.45 ms was encoding and sending (`fetch` with a 400 KB body
+  costs more than the JSON). About 0.3 ms was Kysely's `log` hook itself, even one that does
+  nothing, and about 0.2 ms recording the query spans. Request spans and their async context
+  took about 0.15 ms.
+- **Then:** encoding and sending moved to the exporter thread, query spans moved from the log
+  hook into a wrapper made once per connection, each statement's attributes are shared, and
+  span IDs are hex-encoded through a table. With these, tracing added about 0.6 ms per call on
+  the serving thread. Over eight runs at 1,000 streams p50 added 3.1% to 9.5% (median about
+  7%) and p99 −0.3% to 7.2% (median about 5%): still over the budget.
+- **Last:** most of what was left was the price of `AsyncLocalStorage` on async_hooks. Once
+  any store is in use, async_hooks runs a callback for every promise and async resource in the
+  process, including every socket write of every fan-out. The server now runs on
+  AsyncContextFrame (see Tracing), which keeps context without async_hooks. Before the export
+  and query changes the same flag made no visible difference, because they cost more.
 
 All 100 traced changes at each size reached the collector with the API call and the fan-out
 in one trace.

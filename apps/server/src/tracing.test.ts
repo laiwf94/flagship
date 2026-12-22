@@ -422,7 +422,33 @@ describe('the configured exporter', () => {
     }
     expect(metrics.traceSpans.get({ result: 'failed' })).toBe(2);
     expect(logs.filter((l) => l.includes('trace export failed'))).toHaveLength(1);
+    // These tests run on AsyncContextFrame, as the server does, so nothing warned about it.
+    expect(logs.filter((l) => l.includes('AsyncContextFrame'))).toEqual([]);
     await down.shutdown();
     await tracer.shutdown();
   }, 20_000);
+
+  it('warns when tracing starts without AsyncContextFrame', async () => {
+    const logs: string[] = [];
+    const logger = createLogger('info', { write: (l: string) => void logs.push(l) });
+    const config = loadConfig({
+      FLAGSHIP_DATABASE_URL: 'postgres://u:p@h/db',
+      FLAGSHIP_OTLP_ENDPOINT: 'http://127.0.0.1:9',
+    });
+    const metrics = createMetrics();
+    const hooks = createTracer(config, { metrics, logger, contextFrame: false });
+    const warnings = logs.map((l) => JSON.parse(l) as { level: string; msg: string });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.level).toBe('warn');
+    expect(warnings[0]?.msg).toContain('--experimental-async-context-frame');
+    await hooks.shutdown();
+
+    // Off, nothing keeps trace context, so there is nothing to warn about.
+    createTracer(loadConfig({ FLAGSHIP_DATABASE_URL: 'postgres://u:p@h/db' }), {
+      metrics,
+      logger,
+      contextFrame: false,
+    });
+    expect(logs).toHaveLength(1);
+  });
 });

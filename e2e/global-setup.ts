@@ -33,20 +33,25 @@ async function waitReady(url: string): Promise<void> {
 export default async function globalSetup(): Promise<() => Promise<void>> {
   const pg = await new PostgreSqlContainer('postgres:17-alpine').start();
   const port = await freePort();
-  const server = spawn(process.execPath, ['apps/server/dist/main.js'], {
-    env: {
-      ...process.env,
-      FLAGSHIP_DATABASE_URL: pg.getConnectionUri(),
-      FLAGSHIP_HOST: '127.0.0.1',
-      FLAGSHIP_PORT: String(port),
-      FLAGSHIP_ADMIN_EMAIL: ADMIN.email,
-      FLAGSHIP_ADMIN_PASSWORD: ADMIN.password,
-      FLAGSHIP_ADMIN_UI_DIR: 'apps/admin/dist',
-      FLAGSHIP_LOG_LEVEL: 'warn',
-      FLAGSHIP_EVENTS_FLUSH_MS: '200',
+  // Started the way the image starts it: async context in AsyncContextFrame.
+  const server = spawn(
+    process.execPath,
+    ['--experimental-async-context-frame', 'apps/server/dist/main.js'],
+    {
+      env: {
+        ...process.env,
+        FLAGSHIP_DATABASE_URL: pg.getConnectionUri(),
+        FLAGSHIP_HOST: '127.0.0.1',
+        FLAGSHIP_PORT: String(port),
+        FLAGSHIP_ADMIN_EMAIL: ADMIN.email,
+        FLAGSHIP_ADMIN_PASSWORD: ADMIN.password,
+        FLAGSHIP_ADMIN_UI_DIR: 'apps/admin/dist',
+        FLAGSHIP_LOG_LEVEL: 'warn',
+        FLAGSHIP_EVENTS_FLUSH_MS: '200',
+      },
+      stdio: ['ignore', 'inherit', 'inherit'],
     },
-    stdio: ['ignore', 'inherit', 'inherit'],
-  });
+  );
   const base = `http://127.0.0.1:${port}`;
   const exited = once(server, 'exit').then(([code]) => {
     throw new Error(`server exited with code ${String(code)} before it was ready`);

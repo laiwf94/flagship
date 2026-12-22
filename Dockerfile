@@ -45,4 +45,7 @@ COPY --from=build /out /app
 ENV NODE_ENV=production FLAGSHIP_ADMIN_UI_DIR=/app/admin
 USER nonroot:nonroot
 EXPOSE 8080
-CMD ["dist/main.js"]
+# AsyncContextFrame keeps trace context without async_hooks, which would
+# otherwise cost every promise and socket write once tracing is on (the
+# default from Node 24). See Tracing in docs/DESIGN.md.
+CMD ["--experimental-async-context-frame", "dist/main.js"]

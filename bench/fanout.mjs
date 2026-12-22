@@ -47,6 +47,8 @@ const N = sizes.length > 0 ? sizes : [1000, 10_000];
 const WORKERS = 4;
 /** Exporting may add less than this to p50 and p99 at every size. */
 const BUDGET = 0.05;
+/** The flag the image starts the server with; see Tracing in docs/DESIGN.md. */
+const CONTEXT_FRAME = '--experimental-async-context-frame';
 const ADMIN = { email: 'bench@example.com', password: 'benchmark password 1' };
 const P = '/api/projects/default';
 
@@ -65,7 +67,8 @@ async function startServer(traced) {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const { FLAGSHIP_OTLP_ENDPOINT: _, ...inherited } = process.env;
-  const child = spawn(process.execPath, ['apps/server/dist/main.js'], {
+  // Started the way the image starts it: async context in AsyncContextFrame.
+  const child = spawn(process.execPath, [CONTEXT_FRAME, 'apps/server/dist/main.js'], {
     env: {
       ...inherited,
       FLAGSHIP_DATABASE_URL: pg.getConnectionUri(),
@@ -440,6 +443,7 @@ const report = {
     workers: WORKERS,
     sampleRatio: 1,
     budget: BUDGET,
+    serverNodeFlags: [CONTEXT_FRAME],
   },
   collector: { requests: sinkStats.requests, spans: sinkStats.spans },
   sizes: sizesOut,

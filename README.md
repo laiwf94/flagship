@@ -661,7 +661,8 @@ dates: every query's p95 is under 3 ms against a 50 ms budget
 ([`bench/results/audit.json`](bench/results/audit.json)).
 
 `pnpm bench`, `pnpm bench:go` and `pnpm bench:fanout` reproduce the first three tables;
-`pnpm bench:fanout --trace` measures what exporting traces adds to the fan-out
+`pnpm bench:fanout --trace` measures what exporting traces adds to the fan-out: on a server
+running on AsyncContextFrame, as the image does, under 5% at 1,000 and 10,000 streams
 ([`bench/results/fanout-tracing.json`](bench/results/fanout-tracing.json)). `pnpm bench:faults` runs
 the fault suite with 10 rounds per fault and writes recovery times to
 [`bench/results/faults.json`](bench/results/faults.json); a nightly CI job runs it too and

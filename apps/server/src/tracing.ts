@@ -1,6 +1,8 @@
 import { hostname } from 'node:os';
 import {
+  ASYNC_CONTEXT_FRAME_FLAG,
   activeSpan,
+  asyncContextFrame,
   nowMs,
   parseTraceparent,
   SpanKind,
@@ -34,9 +36,23 @@ export const SERVICE_VERSION = '0.1.0';
 /**
  * The tracer the configuration asks for: exporting to FLAGSHIP_OTLP_ENDPOINT,
  * or off, in which case every instrumentation point is a cheap no-op.
+ *
+ * Tracing keeps the active span in AsyncLocalStorage. On Node 22 without
+ * AsyncContextFrame that turns on async_hooks for the whole process, which
+ * costs every promise and socket write something, so the server warns when
+ * it starts that way (`contextFrame` defaults to how this process started).
  */
-export function createTracer(config: Config, deps: { metrics: Metrics; logger: Logger }): Tracer {
+export function createTracer(
+  config: Config,
+  deps: { metrics: Metrics; logger: Logger; contextFrame?: boolean },
+): Tracer {
   if (config.otlpEndpoint === undefined) return new Tracer();
+  if (!(deps.contextFrame ?? asyncContextFrame())) {
+    deps.logger.warn(
+      `tracing is on without AsyncContextFrame: start node with ${ASYNC_CONTEXT_FRAME_FLAG} ` +
+        '(the image does) so keeping trace context does not slow every request',
+    );
+  }
   let warned = 0;
   // Spans are encoded and sent on a thread of their own, off the event loop
   // that serves requests and fans changes out.

@@ -56,7 +56,7 @@ prof=()
   FLAGSHIP_DATABASE_URL=postgres://flagship:flagship@127.0.0.1:55432/flagship \
     FLAGSHIP_HOST=127.0.0.1 FLAGSHIP_PORT=8080 FLAGSHIP_LOG_LEVEL=warn \
     FLAGSHIP_MAX_STREAMS=1000000 FLAGSHIP_MAX_STREAMS_PER_KEY=1000000 NODE_ENV=production \
-    exec node "${prof[@]}" dist/main.js
+    exec node --experimental-async-context-frame "${prof[@]}" dist/main.js
 ) >"$LOGS/server.log" 2>&1 &
 pids+=($!)
 wait_for http://127.0.0.1:8080/readyz
