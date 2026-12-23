@@ -160,7 +160,11 @@ until check_trace 2>"$WORK/trace.err"; do
 done
 
 step "/metrics on A: the request in its latency histogram, the spans exported"
-METRICS=$(curl -fsS "$A/metrics")
+# Without FLAGSHIP_METRICS_TOKEN, /metrics answers loopback only, so read it from
+# inside A's container, as its healthcheck reaches /readyz.
+METRICS=$(docker compose exec -T flagship /nodejs/bin/node -e \
+  "fetch('http://127.0.0.1:8080/metrics').then(async (r) => { if (!r.ok) process.exit(1); process.stdout.write(await r.text()); })") ||
+  fail "could not read /metrics inside A's container"
 echo "$METRICS" | grep -E '^flagship_admin_request_duration_seconds_count\{method="PUT",route="/api/projects/:project/flags/:flag/environments/:environment"\}' ||
   fail "no latency histogram for the PUT on A"
 echo "$METRICS" | grep -E '^flagship_trace_spans_total\{result="exported"\} [1-9]' ||
