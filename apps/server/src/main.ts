@@ -48,6 +48,16 @@ import { createTracer } from './tracing.js';
  *   FLAGSHIP_OTLP_HEADERS          headers for the collector, name=value, comma separated
  *   FLAGSHIP_TRACE_SAMPLE_RATIO    share of new traces recorded, 0 to 1 (1)
  *   FLAGSHIP_SERVICE_NAME          service.name on exported traces (flagship)
+ *   FLAGSHIP_OIDC_ISSUER           OpenID provider for single sign-on, as its discovery document names it (off)
+ *   FLAGSHIP_OIDC_CLIENT_ID        client id registered at the provider
+ *   FLAGSHIP_OIDC_CLIENT_SECRET    client secret; without one the client is public and relies on PKCE
+ *   FLAGSHIP_OIDC_REDIRECT_URL     https://<host>/auth/oidc/callback, as registered at the provider
+ *   FLAGSHIP_OIDC_SCOPES           scopes asked for (openid email profile)
+ *   FLAGSHIP_OIDC_GROUPS_CLAIM     ID token claim with the user's groups; dots reach into objects (groups)
+ *   FLAGSHIP_OIDC_ROLE_MAP         JSON object of group to viewer, editor or admin
+ *   FLAGSHIP_OIDC_DEFAULT_ROLE     role for users in no mapped group, or none to refuse them (none)
+ *   FLAGSHIP_OIDC_NAME             name of the provider on the sign-in page and in the audit log (Single sign-on)
+ *   FLAGSHIP_OIDC_ALLOW_HTTP       allow plain HTTP provider endpoints off loopback, for test stacks (false)
  */
 async function main(): Promise<void> {
   let config;

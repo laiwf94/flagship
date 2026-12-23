@@ -160,6 +160,7 @@ interesting ones:
 | `audit_log`                                                                         | actor, action, before and after JSON; doubles as the event log         |
 | `event_consumers`                                                                   | each durable event consumer's position                                 |
 | `login_attempts`                                                                    | recent sign-in attempts per email and per address, shared by instances |
+| `oidc_logins`                                                                       | single sign-on in progress: state hash, PKCE verifier, nonce, 10 min   |
 | `change_requests`, `change_request_reviews`                                         | proposed targeting or segment with its base, and each review           |
 | `experiment_exposures`, `conversion_events`                                         | first exposure per context and flag; raw conversions, one per SDK id   |
 | `scheduled_changes`, `exposure_counts`, `sessions`, `api_keys`, `users`, `projects` |                                                                        |
@@ -1195,6 +1196,67 @@ issued without a counted attempt. Signed-in users are unaffected, since only sig
 
 Roles are `viewer` < `editor` < `admin`, set per route and enforced in one hook. Admins can't
 demote or disable themselves, so a project can't lose its last admin by accident.
+
+## Single sign-on (OIDC)
+
+With `FLAGSHIP_OIDC_ISSUER`, `FLAGSHIP_OIDC_CLIENT_ID` and `FLAGSHIP_OIDC_REDIRECT_URL` set, people
+can sign in through an OpenID provider instead of with a password. It is the authorization code
+flow with PKCE (S256), a state and a nonce, written against `node:crypto` with no OIDC library
+(`apps/server/src/auth/oidc.ts` and `jwt.ts`):
+
+1. `GET /auth/oidc/login?next=/path` makes a random state, nonce and code verifier, stores the
+   state's SHA-256 with the verifier, nonce and `next` in `oidc_logins` for 10 minutes, puts the
+   state in an `httpOnly`, `SameSite=Lax` cookie scoped to `/auth/oidc`, and redirects to the
+   provider's authorization endpoint with the verifier's S256 challenge.
+2. `GET /auth/oidc/callback` takes the state from the query, requires the same value in the
+   cookie (so a callback URL from someone else's sign-in can't sign this browser in as them), and
+   deletes the row in the same statement that reads it, so a state works once, on any instance.
+   It trades the code at the token endpoint with the verifier, using `client_secret_basic` when
+   `FLAGSHIP_OIDC_CLIENT_SECRET` is set and a public client's `client_id` otherwise.
+3. The ID token is verified, the user found or created, a session issued as for a password
+   sign-in, and the browser sent to `next`, which must be a same-site path.
+
+Every refusal redirects to `/sign-in?sso_error=<reason>` (`state`, `denied`, `failed`, `email`,
+`no_role`, `disabled`, `conflict` or `unavailable`), logs the detail and counts it in
+`flagship_oidc_sign_ins_total{result}`. The routes sit outside `/api` because they answer with
+redirects, not JSON, and they are not registered at all without the settings.
+
+**Discovery and keys.** The provider's `/.well-known/openid-configuration` is fetched on first
+use, so startup never waits on it, and kept for an hour. Its `issuer` must equal the configured
+one exactly, it must offer S256 if it lists PKCE methods, and its endpoints must be HTTPS unless
+they are on loopback or `FLAGSHIP_OIDC_ALLOW_HTTP=true` (for test stacks). The JWKS is kept for
+its `Cache-Control: max-age`, clamped to between a minute and a day, ten minutes without one.
+A token naming a key we don't have fetches the JWKS again, which is how a rotation is picked up
+without waiting for the cache, but at most once every 30 seconds, so tokens with made-up key
+ids can't turn us into a load generator against the provider. Concurrent callers share one
+fetch, and a failed refresh keeps the keys and discovery document we already have. Fetches
+time out after 10 seconds, refuse redirects and read at most 1 MiB.
+
+**ID token checks** (OIDC Core 3.1.3.7). `alg` must be RS256 or ES256; `none`, HMAC and
+everything else are refused before a key is looked at, so a public key can never be used as an
+HMAC secret. Keys are imported from their public JWK members only; a key is skipped if it is for
+encryption, its `alg` disagrees with its type, it is EC on a curve other than P-256, or it is
+RSA under 2048 bits. ES256 signatures must be the 64-byte `r||s` form JWS uses, not DER. A
+`crit` header is refused. Then: `iss` equal to the issuer, `aud` containing the client id, `azp`
+equal to it when there are other audiences or `azp` is present, `exp`, `iat` and `nbf` with a
+minute of leeway, a non-empty `sub`, and the `nonce` stored for this sign-in.
+
+**Users and roles.** A user is found by provider and subject (`users.oidc_issuer`,
+`users.oidc_subject`, unique together). Failing that, an existing password account with the
+same email is linked, but only when the token says `email_verified: true`, so an unverified
+address at the provider can't take over an account; linking is audited as `user.link`. If
+neither exists, the user is created without a password (`password_hash` holds a marker that never
+verifies; password sign-in for them is as slow as for anyone and fails the same way, and changing
+a password answers `409`). An `email_verified: false` or missing email is refused.
+
+The role comes from the groups claim (`FLAGSHIP_OIDC_GROUPS_CLAIM`, `groups` by default; a dotted
+name such as `realm_access.roles` reaches into an object) through `FLAGSHIP_OIDC_ROLE_MAP`, a JSON
+object of group to role. A user gets the highest role among their groups, else
+`FLAGSHIP_OIDC_DEFAULT_ROLE`, else sign-in is refused. The provider is the source of truth: the
+role, and the email, are brought up to date on every sign-in, audited as `user.update` under the
+provider's name (`FLAGSHIP_OIDC_NAME`), and a role change ends the user's other sessions, as an
+admin's change does. An admin's change to such a user lasts until their next sign-in; disabling
+them in flagship still refuses them.
 
 ## The OpenAPI document and the admin client
 

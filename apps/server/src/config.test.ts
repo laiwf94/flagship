@@ -185,4 +185,115 @@ describe('loadConfig', () => {
       loadConfig({ FLAGSHIP_DATABASE_URL: url, FLAGSHIP_ALLOWED_ORIGINS: 'not a url' }),
     ).toThrow(ConfigError);
   });
+
+  describe('OIDC', () => {
+    const oidc = {
+      FLAGSHIP_DATABASE_URL: url,
+      FLAGSHIP_OIDC_ISSUER: 'https://idp.example.com/realms/eng',
+      FLAGSHIP_OIDC_CLIENT_ID: 'flagship',
+      FLAGSHIP_OIDC_REDIRECT_URL: 'https://flags.example.com/auth/oidc/callback',
+      FLAGSHIP_OIDC_ROLE_MAP: '{"cn=flag-admins,ou=groups":"admin","eng":"editor"}',
+    };
+    const problems = (env: Record<string, string>): string => {
+      try {
+        loadConfig(env);
+        return '';
+      } catch (err) {
+        return (err as Error).message;
+      }
+    };
+
+    it('is off by default', () => {
+      expect(loadConfig({ FLAGSHIP_DATABASE_URL: url }).oidc).toBeUndefined();
+      expect(
+        loadConfig({
+          FLAGSHIP_DATABASE_URL: url,
+          FLAGSHIP_OIDC_ISSUER: '',
+          FLAGSHIP_OIDC_CLIENT_ID: '',
+        }).oidc,
+      ).toBeUndefined();
+    });
+
+    it('reads the provider, client and group mapping, with defaults', () => {
+      expect(loadConfig(oidc).oidc).toEqual({
+        issuer: 'https://idp.example.com/realms/eng',
+        clientId: 'flagship',
+        clientSecret: undefined,
+        redirectUrl: 'https://flags.example.com/auth/oidc/callback',
+        scopes: ['openid', 'email', 'profile'],
+        groupsClaim: 'groups',
+        roleMap: { 'cn=flag-admins,ou=groups': 'admin', eng: 'editor' },
+        defaultRole: null,
+        name: 'Single sign-on',
+        allowHttp: false,
+      });
+      expect(
+        loadConfig({
+          ...oidc,
+          FLAGSHIP_OIDC_CLIENT_SECRET: 's3cret',
+          FLAGSHIP_OIDC_SCOPES: 'openid, email groups',
+          FLAGSHIP_OIDC_GROUPS_CLAIM: 'realm_access.roles',
+          FLAGSHIP_OIDC_ROLE_MAP: '',
+          FLAGSHIP_OIDC_DEFAULT_ROLE: 'viewer',
+          FLAGSHIP_OIDC_NAME: 'Company login',
+        }).oidc,
+      ).toMatchObject({
+        clientSecret: 's3cret',
+        scopes: ['openid', 'email', 'groups'],
+        groupsClaim: 'realm_access.roles',
+        roleMap: {},
+        defaultRole: 'viewer',
+        name: 'Company login',
+      });
+    });
+
+    it('needs the issuer, client id and redirect URL together', () => {
+      const { FLAGSHIP_OIDC_CLIENT_ID: _, ...partial } = oidc;
+      expect(problems(partial)).toContain(
+        'set FLAGSHIP_OIDC_ISSUER, FLAGSHIP_OIDC_CLIENT_ID and FLAGSHIP_OIDC_REDIRECT_URL together',
+      );
+    });
+
+    it('needs HTTPS off loopback unless plain HTTP is allowed', () => {
+      const plain = { ...oidc, FLAGSHIP_OIDC_ISSUER: 'http://idp:8080/realms/eng' };
+      expect(problems(plain)).toContain('FLAGSHIP_OIDC_ISSUER: must be https://');
+      expect(loadConfig({ ...plain, FLAGSHIP_OIDC_ALLOW_HTTP: 'true' }).oidc?.allowHttp).toBe(true);
+      for (const host of ['localhost:8080', '127.0.0.1:8080', '[::1]:8080']) {
+        expect(loadConfig({ ...oidc, FLAGSHIP_OIDC_ISSUER: `http://${host}` }).oidc).toBeDefined();
+      }
+    });
+
+    it('needs the callback path in the redirect URL and openid in the scopes', () => {
+      expect(
+        problems({ ...oidc, FLAGSHIP_OIDC_REDIRECT_URL: 'https://flags.example.com/callback' }),
+      ).toContain('FLAGSHIP_OIDC_REDIRECT_URL: must end in /auth/oidc/callback');
+      expect(
+        problems({
+          ...oidc,
+          FLAGSHIP_OIDC_REDIRECT_URL: 'https://flags.example.com/auth/oidc/callback?x=1',
+        }),
+      ).toContain('with no query');
+      expect(problems({ ...oidc, FLAGSHIP_OIDC_SCOPES: 'email profile' })).toContain(
+        'FLAGSHIP_OIDC_SCOPES: must include openid',
+      );
+      expect(problems({ ...oidc, FLAGSHIP_OIDC_SCOPES: 'openid "x"' })).toContain(
+        'printable ASCII',
+      );
+    });
+
+    it('needs a role map of known roles, or a default role', () => {
+      expect(problems({ ...oidc, FLAGSHIP_OIDC_ROLE_MAP: '{' })).toContain(
+        'must be a JSON object of group to role',
+      );
+      expect(problems({ ...oidc, FLAGSHIP_OIDC_ROLE_MAP: '{"eng":"owner"}' })).toContain(
+        'group to viewer, editor or admin',
+      );
+      expect(problems({ ...oidc, FLAGSHIP_OIDC_ROLE_MAP: '["eng"]' })).toContain(
+        'group to viewer, editor or admin',
+      );
+      expect(problems({ ...oidc, FLAGSHIP_OIDC_ROLE_MAP: '{}' })).toContain(
+        'map at least one group to a role, or set FLAGSHIP_OIDC_DEFAULT_ROLE',
+      );
+    });
+  });
 });

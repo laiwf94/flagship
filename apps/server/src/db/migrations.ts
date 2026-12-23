@@ -846,4 +846,22 @@ export const migrations: Record<string, Migration> = {
       FOR EACH STATEMENT EXECUTE FUNCTION audit_log_notify_events()`,
     `DROP FUNCTION flagship_month_partitions(text, text, timestamptz)`,
   ]),
+  '024_oidc_sign_in': statements([
+    // Who a single sign-on user is at the provider. Unique per provider, so a
+    // subject maps to one user and a user to one subject.
+    `ALTER TABLE users ADD COLUMN oidc_issuer text, ADD COLUMN oidc_subject text`,
+    `ALTER TABLE users ADD CONSTRAINT users_oidc_identity_key UNIQUE (oidc_issuer, oidc_subject)`,
+    `ALTER TABLE users ADD CONSTRAINT users_oidc_identity_check
+      CHECK ((oidc_issuer IS NULL) = (oidc_subject IS NULL))`,
+    // A sign-in between the redirect to the provider and its callback, kept
+    // in Postgres so the callback can land on any instance; used once.
+    `CREATE TABLE oidc_logins (
+      state_hash bytea PRIMARY KEY,
+      code_verifier text NOT NULL,
+      nonce text NOT NULL,
+      next text NOT NULL,
+      expires_at timestamptz NOT NULL
+    )`,
+    `CREATE INDEX oidc_logins_expires_idx ON oidc_logins (expires_at)`,
+  ]),
 };

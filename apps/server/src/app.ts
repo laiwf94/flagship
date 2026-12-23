@@ -6,6 +6,7 @@ import { sql } from 'kysely';
 import type { Logger } from 'pino';
 import { Tracer } from '@flagship/telemetry';
 import { requireScopeDeclaration, sessionGuard } from './auth/guard.js';
+import { OidcProvider, oidcRoutes, pruneOidcLogins } from './auth/oidc.js';
 import { SignInLimiter } from './auth/ratelimit.js';
 import type { Config } from './config.js';
 import type { Context } from './context.js';
@@ -15,7 +16,7 @@ import { AppError, errorHandler, sendError } from './errors.js';
 import { createLogger } from './log.js';
 import { createMetrics, observeRequest, type Metrics } from './metrics.js';
 import { API_VERSION, ApiCatalog, operations } from './openapi.js';
-import { sessionRoutes } from './routes/session.js';
+import { secureCookie, sessionRoutes } from './routes/session.js';
 import { changeRequestRoutes } from './routes/changeRequests.js';
 import { codeReferenceRoutes } from './routes/codeReferences.js';
 import { experimentRoutes } from './routes/experiments.js';
@@ -152,7 +153,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     if (
       uiDir !== undefined &&
       (request.method === 'GET' || request.method === 'HEAD') &&
-      !/^\/(api|sdk|metrics|healthz|readyz)(\/|$)/.test(path)
+      !/^\/(api|auth|sdk|metrics|healthz|readyz)(\/|$)/.test(path)
     ) {
       return reply
         .header('cache-control', 'no-cache')
@@ -259,6 +260,13 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     },
     { prefix: '/api' },
   );
+  const oidc =
+    config.oidc === undefined ? undefined : new OidcProvider({ config: config.oidc, now });
+  if (oidc !== undefined) {
+    await server.register(
+      oidcRoutes(ctx, { provider: oidc, secureCookie: (request) => secureCookie(ctx, request) }),
+    );
+  }
   const cache = new SnapshotBuilder({
     db,
     store:
@@ -348,6 +356,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     retention: config.changeRetention,
     housekeeping: [
       { name: 'login_attempts', everyMs: 60_000, run: (at) => limiter.prune(at) },
+      { name: 'oidc_logins', everyMs: 60_000, run: (at) => pruneOidcLogins(db, at) },
       // Hourly turns, each checking the rows not checked in the last day.
       { name: 'lifecycle', everyMs: 3_600_000, run: lifecycleCheck({ db, metrics, logger }) },
       // Hourly cohorts, each recomputed after new events touch it.

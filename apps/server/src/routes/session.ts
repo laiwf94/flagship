@@ -9,6 +9,7 @@ import {
   SESSION_COOKIE,
 } from '../auth/sessions.js';
 import { currentUser } from '../auth/guard.js';
+import { NO_PASSWORD } from '../auth/oidc.js';
 import type { Context } from '../context.js';
 import { AppError, parse } from '../errors.js';
 import { operations } from '../openapi.js';
@@ -26,7 +27,8 @@ const passwordChangeSchema = z.strictObject({
   newPassword: passwordSchema,
 });
 
-function secureCookie(ctx: Context, request: FastifyRequest): boolean {
+/** Whether the session cookie is marked Secure on this request. */
+export function secureCookie(ctx: Context, request: FastifyRequest): boolean {
   if (ctx.config.cookieSecure === 'auto') return request.protocol === 'https';
   return ctx.config.cookieSecure === 'true';
 }
@@ -90,7 +92,13 @@ export function sessionRoutes(ctx: Context, limiter: SignInLimiter) {
           .select(['id', 'email', 'name', 'role', 'password_hash', 'disabled_at'])
           .where('email', '=', normalized)
           .executeTakeFirst();
-        const ok = await verifyPassword(password, user?.password_hash ?? (await dummyHash()));
+        // Single sign-on users have no password; checking the dummy keeps the
+        // answer as slow as a real check, so it doesn't reveal them.
+        const stored =
+          user === undefined || user.password_hash === NO_PASSWORD
+            ? await dummyHash()
+            : user.password_hash;
+        const ok = (await verifyPassword(password, stored)) && user?.password_hash !== NO_PASSWORD;
         if (user === undefined || !ok || user.disabled_at !== null) {
           // The reserved attempt stays counted against both keys.
           throw new AppError('unauthenticated', 'email or password is incorrect');
@@ -155,6 +163,12 @@ export function sessionRoutes(ctx: Context, limiter: SignInLimiter) {
           .select('password_hash')
           .where('id', '=', user.id)
           .executeTakeFirstOrThrow();
+        if (row.password_hash === NO_PASSWORD) {
+          throw new AppError(
+            'failed_precondition',
+            'this account signs in with single sign-on and has no password',
+          );
+        }
         if (!(await verifyPassword(body.currentPassword, row.password_hash))) {
           throw new AppError('invalid_argument', 'current password is incorrect', [
             { path: 'currentPassword', message: 'current password is incorrect' },

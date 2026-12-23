@@ -310,6 +310,13 @@ export function createMetrics() {
         ['result'],
       ),
     ),
+    oidcSignIns: registry.register(
+      new Counter(
+        'flagship_oidc_sign_ins_total',
+        'Single sign-on callbacks, by outcome: ok or the reason sign-in was refused.',
+        ['result'],
+      ),
+    ),
     schedules: registry.register(
       new Counter('flagship_scheduled_changes_total', 'Scheduled changes processed.', ['result']),
     ),

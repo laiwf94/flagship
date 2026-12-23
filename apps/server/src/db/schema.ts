@@ -22,6 +22,20 @@ export interface UsersTable {
   role: Role;
   disabled_at: Date | null;
   created_at: CreatedAt;
+  /** Set for users who sign in through OIDC: the provider and its subject. */
+  oidc_issuer: Generated<string | null>;
+  oidc_subject: Generated<string | null>;
+}
+
+export interface OidcLoginsTable {
+  /** SHA-256 of the state parameter, which the browser also holds in a cookie. */
+  state_hash: Buffer;
+  /** PKCE verifier, sent with the code to the token endpoint. */
+  code_verifier: string;
+  nonce: string;
+  /** Same-site path to return to after sign-in. */
+  next: string;
+  expires_at: Date;
 }
 
 export interface SessionsTable {
@@ -532,6 +546,7 @@ export interface Database {
   experiment_rollup_exposures: ExperimentRollupExposuresTable;
   experiment_rollup_conversions: ExperimentRollupConversionsTable;
   login_attempts: LoginAttemptsTable;
+  oidc_logins: OidcLoginsTable;
   change_requests: ChangeRequestsTable;
   change_request_reviews: ChangeRequestReviewsTable;
   webhooks: WebhooksTable;

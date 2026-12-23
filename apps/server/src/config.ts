@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import { z } from 'zod';
+import type { Role } from './db/schema.js';
 import { parseAllowEntry } from './egress.js';
 import { parseSecretKey, SecretKeyError } from './secretbox.js';
 import {
@@ -7,6 +8,17 @@ import {
   MIN_RETENTION_DAYS,
   type RetentionKind,
 } from './services/retention.js';
+
+const ROLES = ['viewer', 'editor', 'admin'] as const;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/** OIDC endpoints must be HTTPS, except on loopback or when plain HTTP is allowed explicitly. */
+export function oidcUrlAllowed(url: string, allowHttp: boolean): boolean {
+  const u = new URL(url);
+  return u.protocol === 'https:' || allowHttp || LOOPBACK_HOSTS.has(u.hostname);
+}
+
+export const OIDC_CALLBACK_PATH = '/auth/oidc/callback';
 
 const flag = z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' || v === '1');
 
@@ -120,7 +132,97 @@ const schema = z
         }
         return list;
       }),
+    FLAGSHIP_OIDC_ISSUER: z
+      .url()
+      .regex(/^https?:\/\//, 'must be an http:// or https:// URL')
+      .optional()
+      .or(z.literal('').transform(() => undefined)),
+    FLAGSHIP_OIDC_CLIENT_ID: z
+      .string()
+      .max(255)
+      .optional()
+      .transform((v) => (v === '' ? undefined : v)),
+    FLAGSHIP_OIDC_CLIENT_SECRET: z
+      .string()
+      .max(1024)
+      .optional()
+      .transform((v) => (v === '' ? undefined : v)),
+    FLAGSHIP_OIDC_REDIRECT_URL: z
+      .url()
+      .regex(/^https?:\/\//, 'must be an http:// or https:// URL')
+      .refine((v) => new URL(v).pathname === OIDC_CALLBACK_PATH && new URL(v).search === '', {
+        message: `must end in ${OIDC_CALLBACK_PATH}, with no query`,
+      })
+      .optional()
+      .or(z.literal('').transform(() => undefined)),
+    FLAGSHIP_OIDC_SCOPES: z
+      .string()
+      .default('openid email profile')
+      .transform((v) => v.split(/[\s,]+/).filter((s) => s !== ''))
+      .refine((v) => v.includes('openid'), { message: 'must include openid' })
+      .refine((v) => v.every((s) => /^[\x21\x23-\x5b\x5d-\x7e]+$/.test(s)), {
+        message: 'scopes are printable ASCII without quotes or backslashes',
+      }),
+    FLAGSHIP_OIDC_GROUPS_CLAIM: z.string().min(1).max(255).default('groups'),
+    FLAGSHIP_OIDC_ROLE_MAP: z
+      .string()
+      .optional()
+      .transform((v, ctx) => {
+        if (v === undefined || v.trim() === '') return {};
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(v);
+        } catch {
+          ctx.addIssue({ code: 'custom', message: 'must be a JSON object of group to role' });
+          return z.NEVER;
+        }
+        const map = z.record(z.string().min(1), z.enum(ROLES)).safeParse(parsed);
+        if (!map.success) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'must be a JSON object of group to viewer, editor or admin',
+          });
+          return z.NEVER;
+        }
+        return map.data;
+      }),
+    FLAGSHIP_OIDC_DEFAULT_ROLE: z.enum([...ROLES, 'none']).default('none'),
+    FLAGSHIP_OIDC_NAME: z.string().min(1).max(64).default('Single sign-on'),
+    FLAGSHIP_OIDC_ALLOW_HTTP: flag.default(false),
   })
+  .refine(
+    (c) =>
+      [c.FLAGSHIP_OIDC_ISSUER, c.FLAGSHIP_OIDC_CLIENT_ID, c.FLAGSHIP_OIDC_REDIRECT_URL].every(
+        (v) => v === undefined,
+      ) ||
+      [c.FLAGSHIP_OIDC_ISSUER, c.FLAGSHIP_OIDC_CLIENT_ID, c.FLAGSHIP_OIDC_REDIRECT_URL].every(
+        (v) => v !== undefined,
+      ),
+    {
+      message:
+        'set FLAGSHIP_OIDC_ISSUER, FLAGSHIP_OIDC_CLIENT_ID and FLAGSHIP_OIDC_REDIRECT_URL together, or none',
+      path: ['FLAGSHIP_OIDC_ISSUER'],
+    },
+  )
+  .refine(
+    (c) =>
+      c.FLAGSHIP_OIDC_ISSUER === undefined ||
+      oidcUrlAllowed(c.FLAGSHIP_OIDC_ISSUER, c.FLAGSHIP_OIDC_ALLOW_HTTP),
+    {
+      message: 'must be https:// unless on loopback or FLAGSHIP_OIDC_ALLOW_HTTP=true',
+      path: ['FLAGSHIP_OIDC_ISSUER'],
+    },
+  )
+  .refine(
+    (c) =>
+      c.FLAGSHIP_OIDC_ISSUER === undefined ||
+      Object.keys(c.FLAGSHIP_OIDC_ROLE_MAP).length > 0 ||
+      c.FLAGSHIP_OIDC_DEFAULT_ROLE !== 'none',
+    {
+      message: 'map at least one group to a role, or set FLAGSHIP_OIDC_DEFAULT_ROLE',
+      path: ['FLAGSHIP_OIDC_ROLE_MAP'],
+    },
+  )
   .refine(
     (c) => (c.FLAGSHIP_ADMIN_EMAIL === undefined) === (c.FLAGSHIP_ADMIN_PASSWORD === undefined),
     {
@@ -128,6 +230,27 @@ const schema = z
       path: ['FLAGSHIP_ADMIN_EMAIL'],
     },
   );
+
+export interface OidcConfig {
+  /** Exactly as the provider's discovery document states it. */
+  issuer: string;
+  clientId: string;
+  /** Sent with client_secret_basic; without one the client is public and relies on PKCE alone. */
+  clientSecret: string | undefined;
+  /** Registered at the provider; its path is OIDC_CALLBACK_PATH. */
+  redirectUrl: string;
+  scopes: string[];
+  /** ID token claim holding the user's groups; a dotted path reaches into objects. */
+  groupsClaim: string;
+  /** Group to role; a user gets the highest role of their groups. */
+  roleMap: Record<string, Role>;
+  /** Role for users in no mapped group; null refuses them. */
+  defaultRole: Role | null;
+  /** Shown on the sign-in button. */
+  name: string;
+  /** Lets discovered endpoints use plain HTTP off loopback, for test stacks. */
+  allowHttp: boolean;
+}
 
 export interface Config {
   databaseUrl: string;
@@ -191,6 +314,8 @@ export interface Config {
   traceSampleRatio: number;
   /** service.name on exported traces. */
   serviceName: string;
+  /** OpenID Connect single sign-on; off when undefined. */
+  oidc: OidcConfig | undefined;
 }
 
 export class ConfigError extends Error {
@@ -252,5 +377,23 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     otlpHeaders: c.FLAGSHIP_OTLP_HEADERS,
     traceSampleRatio: c.FLAGSHIP_TRACE_SAMPLE_RATIO,
     serviceName: c.FLAGSHIP_SERVICE_NAME,
+    oidc:
+      c.FLAGSHIP_OIDC_ISSUER !== undefined &&
+      c.FLAGSHIP_OIDC_CLIENT_ID !== undefined &&
+      c.FLAGSHIP_OIDC_REDIRECT_URL !== undefined
+        ? {
+            issuer: c.FLAGSHIP_OIDC_ISSUER,
+            clientId: c.FLAGSHIP_OIDC_CLIENT_ID,
+            clientSecret: c.FLAGSHIP_OIDC_CLIENT_SECRET,
+            redirectUrl: c.FLAGSHIP_OIDC_REDIRECT_URL,
+            scopes: c.FLAGSHIP_OIDC_SCOPES,
+            groupsClaim: c.FLAGSHIP_OIDC_GROUPS_CLAIM,
+            roleMap: c.FLAGSHIP_OIDC_ROLE_MAP,
+            defaultRole:
+              c.FLAGSHIP_OIDC_DEFAULT_ROLE === 'none' ? null : c.FLAGSHIP_OIDC_DEFAULT_ROLE,
+            name: c.FLAGSHIP_OIDC_NAME,
+            allowHttp: c.FLAGSHIP_OIDC_ALLOW_HTTP,
+          }
+        : undefined,
   };
 }

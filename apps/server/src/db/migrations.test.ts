@@ -48,6 +48,7 @@ describe('migrations', () => {
       '021_ruleset_snapshots',
       '022_sdk_instances',
       '023_retention_partitions',
+      '024_oidc_sign_in',
     ]);
     await Promise.all(others.map((d) => d.destroy()));
 
@@ -83,6 +84,7 @@ describe('migrations', () => {
       'flag_evaluations',
       'flags',
       'login_attempts',
+      'oidc_logins',
       'projects',
       'rollout_plans',
       'ruleset_changes',
@@ -132,6 +134,8 @@ describe('migrations', () => {
         'flag_configs_lifecycle_due_idx',
         'flag_evaluations_pkey',
         'login_attempts_last_at_idx',
+        'oidc_logins_expires_idx',
+        'users_oidc_identity_key',
         'rollout_plans_due_idx',
         'rollout_plans_flag_idx',
         'rollout_plans_guarded_idx',
