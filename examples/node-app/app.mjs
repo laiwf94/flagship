@@ -3,6 +3,9 @@
 // the checksum of the ruleset it verified. FLAGSHIP_FLAG picks another flag;
 // SIGUSR1 makes it evaluate and print again without a change, as
 // examples/relay.sh uses it to show the app still answering in an outage.
+// It prints the instance id it heartbeats with, and for a change the server
+// traced, the traceparent of the fan-out that delivered it, as
+// examples/observability.sh uses them.
 import { FlagshipClient } from '@flagship/node';
 
 const flag = process.env.FLAGSHIP_FLAG ?? 'new-checkout';
@@ -32,9 +35,13 @@ function report(reason) {
 client.on('status', (s) => console.log(`[app] status ${s}`));
 client.on('error', (e) => console.log(`[app] error ${e.message}`));
 await client.ready();
+console.log(`[app] instance ${client.instanceId}`);
 report('ready');
 client.on('change', (c) => {
-  if (c.flags.includes(flag)) report('change');
+  if (!c.flags.includes(flag)) return;
+  if (c.traceparent !== undefined)
+    console.log(`[app] received v${c.version} in trace ${c.traceparent}`);
+  report('change');
 });
 
 const stop = async () => {

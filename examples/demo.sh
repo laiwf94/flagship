@@ -23,6 +23,10 @@
 # server-rendered React page follow one rollout on B and agree user for user.
 # And examples/relay.sh: a relay in front of A started from a signed offline
 # bundle, A killed, and apps still evaluating through the relay until it's back.
+# Both instances export every span to examples/otlp-collector.mjs on this
+# machine, and examples/observability.sh follows one change's trace from the
+# API call on A through B's fan-out to the app that received it, then stops
+# that app and waits for it to show as stale.
 # Needs Docker, Node 22, pnpm and Go 1.22 or later. Leaves the stack running;
 # stop it with
 #   docker compose --profile multi --profile relay down -v
@@ -44,8 +48,9 @@ APP_PID=
 RECEIVER_PID=
 CHECKOUT_PID=
 SHOP_PID=
+COLLECTOR_PID=
 cleanup() {
-  for pid in $APP_PID $RECEIVER_PID $CHECKOUT_PID $SHOP_PID; do kill "$pid" 2>/dev/null || true; done
+  for pid in $APP_PID $RECEIVER_PID $CHECKOUT_PID $SHOP_PID $COLLECTOR_PID; do kill "$pid" 2>/dev/null || true; done
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -62,6 +67,14 @@ ms() { node -e 'console.log(Math.round(performance.timeOrigin + performance.now(
 step "Build the SDK and start Postgres and two flagship instances"
 pnpm install --frozen-lockfile >/dev/null
 pnpm --filter @flagship/core --filter @flagship/node --filter @flagship/admin-client --filter @flagship/cli build >/dev/null
+# Both instances send their spans to a collector on this machine, and SDKs
+# beat every 10 s, for examples/observability.sh.
+OTLP_PORT=${OTLP_PORT:-4318}
+export FLAGSHIP_SPANS=$WORK/spans.jsonl
+OTLP_PORT=$OTLP_PORT node examples/otlp-collector.mjs "$FLAGSHIP_SPANS" >"$WORK/collector.log" 2>&1 &
+COLLECTOR_PID=$!
+export FLAGSHIP_OTLP_ENDPOINT=http://host.docker.internal:$OTLP_PORT
+export FLAGSHIP_SDK_HEARTBEAT_SECONDS=10
 docker compose up -d --build --wait
 echo "A $A/readyz $(curl -fsS "$A/readyz")"
 echo "B $B/readyz $(curl -fsS "$B/readyz")"
@@ -625,9 +638,12 @@ for t in $(api GET /api/tokens | json ".tokens.filter(t => t.name.endsWith(' $RU
 done
 echo "both CI tokens revoked"
 
+FLAGSHIP_URL=$A FLAGSHIP_URL_B=$B FLAGSHIP_ADMIN_PASSWORD=$PASSWORD bash examples/observability.sh ||
+  fail "the change's trace or the stopped app's stale mark did not show up"
 FLAGSHIP_URL=$A FLAGSHIP_URL_B=$B FLAGSHIP_ADMIN_PASSWORD=$PASSWORD bash examples/runtimes.sh ||
   fail "the Go, edge and React examples did not follow the rollout"
 FLAGSHIP_URL=$A FLAGSHIP_URL_B=$B FLAGSHIP_ADMIN_PASSWORD=$PASSWORD bash examples/relay.sh ||
   fail "apps did not keep evaluating through the relay with A down"
 
+echo "the collector received $(wc -l <"$FLAGSHIP_SPANS") spans from both instances during the demo"
 step "Done. Admin UI: $A or $B (admin@example.com / $PASSWORD)"

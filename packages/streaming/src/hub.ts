@@ -128,6 +128,9 @@ interface Frames {
   version?: Buffer;
 }
 
+/** Where a fan-out keeps the frames it has encoded, by change. */
+type FrameCache = Pick<WeakMap<Change, Frames>, 'get' | 'set'>;
+
 /**
  * Fans ruleset changes out to Server-Sent Events subscribers.
  *
@@ -285,26 +288,41 @@ export class Hub {
         'flagship.version': changes[changes.length - 1]?.version ?? from,
       });
     }
+    // A traced fan-out tells server keys which trace delivered each patch, so
+    // an app can tie what it received to the change's trace. Those frames
+    // carry this fan-out's context, so they are encoded once per fan-out
+    // rather than kept with the change.
+    const traceparent = span?.traceparent();
+    const frames = traceparent === undefined ? this.frames : new Map<Change, Frames>();
     for (const change of changes) {
       // Dropping a slow stream deletes it from the set, which a Set's
       // iterator tolerates: no copy of tens of thousands of entries per change.
-      for (const s of set) this.deliver(s, change);
+      for (const s of set) this.deliver(s, change, frames, traceparent);
       this.broadcastVersion.set(environmentId, change.version);
     }
     return changes.length > 0 ? 'changes' : 'idle';
   }
 
-  private deliver(s: Subscriber, change: Change): void {
+  /**
+   * Sends one change to one stream. `cache` holds the frames encoded for it so
+   * far; `traceparent` is the fan-out's trace context, added to patches.
+   */
+  private deliver(
+    s: Subscriber,
+    change: Change,
+    cache: FrameCache = this.frames,
+    traceparent?: string,
+  ): void {
     if (s.backlog !== null) {
       s.backlog.push(change);
       return;
     }
     if (change.version <= s.sent) return;
     s.sent = change.version;
-    let frames = this.frames.get(change);
+    let frames = cache.get(change);
     if (frames === undefined) {
       frames = {};
-      this.frames.set(change, frames);
+      cache.set(change, frames);
     }
     if (s.kind === 'server') {
       frames.patch ??= Buffer.from(
@@ -313,6 +331,7 @@ export class Hub {
           key: change.key,
           value: change.value,
           ...(change.checksum === null ? {} : { checksum: change.checksum }),
+          ...(traceparent === undefined ? {} : { traceparent }),
         }),
       );
       this.write(s, frames.patch);

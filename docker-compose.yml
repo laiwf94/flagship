@@ -25,6 +25,12 @@ x-flagship: &flagship
     # Seals webhook secrets at rest (32 bytes, base64). Demo only: generate
     # your own with `openssl rand -base64 32` and keep it out of the repo.
     FLAGSHIP_SECRET_KEY: aZuSugg53F4nESgW0F13JGruF7ZDgToGN/U3AcJHPw4=
+    # Traces go to an OTLP/HTTP collector when this names one, as
+    # examples/demo.sh does with a collector on the Docker host; empty is off.
+    FLAGSHIP_OTLP_ENDPOINT: ${FLAGSHIP_OTLP_ENDPOINT:-}
+    # SDKs heartbeat this often and turn stale after three missed beats. The
+    # demo uses 10 s so a stopped app shows as stale within a minute.
+    FLAGSHIP_SDK_HEARTBEAT_SECONDS: ${FLAGSHIP_SDK_HEARTBEAT_SECONDS:-60}
     # The demo's webhook receiver runs on the Docker host. Webhooks refuse
     # private addresses, so the host's name is allow-listed explicitly.
     FLAGSHIP_WEBHOOK_ALLOWED_TARGETS: host.docker.internal

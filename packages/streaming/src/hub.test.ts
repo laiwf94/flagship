@@ -483,6 +483,68 @@ describe('Hub tracing', () => {
     });
   });
 
+  it("puts the fan-out's traceparent on the patches it sends, encoded once per fan-out", async () => {
+    const source = new MemorySource();
+    const { hub, spans } = traced(source);
+    const a = new MemorySink();
+    const b = new MemorySink();
+    const c = new MemorySink();
+    await hub.subscribe(server('a'), a, undefined);
+    await hub.subscribe(server('b'), b, undefined);
+    await hub.subscribe(client('c'), c, undefined);
+    source.push();
+    source.push();
+    hub.notify('e', PARENT);
+    await hub.settled();
+    const span = spans[0];
+    expect(span).toBeDefined();
+    const traceparent = `00-${PARENT.traceId}-${span?.context.spanId ?? ''}-01`;
+    const patches = a
+      .events('patch')
+      .map((e) => JSON.parse(/data: (.*)/.exec(e)?.[1] ?? '') as unknown);
+    expect(patches).toEqual([
+      { kind: 'flag', key: 'f4', value: null, traceparent },
+      { kind: 'flag', key: 'f5', value: null, checksum: 'a'.repeat(64), traceparent },
+    ]);
+    // Both streams got the very same bytes; client keys still get only the version.
+    expect(b.events('patch')).toEqual(a.events('patch'));
+    expect(c.events('version').at(-1)).toBe(formatEvent('version', 5, { version: 5 }));
+
+    // The next fan-out has a context of its own, not the frames of the first.
+    const next = source.push();
+    hub.notify('e', { ...PARENT, spanId: '1111111111111111' });
+    await hub.settled();
+    expect(spans[1]?.parentSpanId).toBe('1111111111111111');
+    expect(a.events('patch').at(-1)).toContain(
+      `"traceparent":"00-${PARENT.traceId}-${spans[1]?.context.spanId ?? ''}-01"`,
+    );
+    expect(next.version).toBe(6);
+  });
+
+  it('passes an unsampled trace on without recording it, and sends plain patches untraced', async () => {
+    const source = new MemorySource();
+    const { hub, spans } = traced(source);
+    const sink = new MemorySink();
+    await hub.subscribe(server(), sink, undefined);
+    source.push();
+    hub.notify('e', { ...PARENT, sampled: false });
+    await hub.settled();
+    expect(spans).toHaveLength(0);
+    expect(sink.events('patch')[0]).toMatch(
+      new RegExp(`"traceparent":"00-${PARENT.traceId}-[0-9a-f]{16}-00"`),
+    );
+
+    const plain = hubWith(source);
+    const untraced = new MemorySink();
+    await plain.hub.subscribe(server('p'), untraced, undefined);
+    source.push();
+    plain.hub.notify('e', PARENT);
+    await plain.hub.settled();
+    expect(untraced.events('patch')).toEqual([
+      formatEvent('patch', 5, { kind: 'flag', key: 'f5', value: null, checksum: 'a'.repeat(64) }),
+    ]);
+  });
+
   it('starts its own trace for a resend after lost history, and records failures', async () => {
     const source = new MemorySource();
     const { hub, spans, errors } = traced(source);

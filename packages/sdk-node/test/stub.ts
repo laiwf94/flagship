@@ -206,13 +206,14 @@ export class StubServer {
   /**
    * Replaces (or with null removes) one entry, bumps the version and pushes
    * the patch. `send: false` changes the ruleset without telling anyone, as if
-   * the patch were lost; `checksum` overrides the one sent.
+   * the patch were lost; `checksum` overrides the one sent, and `traceparent`
+   * is sent as a traced fan-out sends it.
    */
   patch(
     kind: 'flag' | 'segment',
     key: string,
     value: Flag | Segment | null,
-    options: { send?: boolean; checksum?: string } = {},
+    options: { send?: boolean; checksum?: string; traceparent?: string } = {},
   ): void {
     const version = this.ruleset.version + 1;
     const flags = { ...this.ruleset.flags };
@@ -224,6 +225,7 @@ export class StubServer {
     if (options.send === false) return;
     const data: Record<string, unknown> = { kind, key, value };
     if (this.checksums) data.checksum = options.checksum ?? rulesetChecksum(this.ruleset);
+    if (options.traceparent !== undefined) data.traceparent = options.traceparent;
     this.send(`id: ${version}\nevent: patch\ndata: ${JSON.stringify(data)}\n\n`);
   }
 

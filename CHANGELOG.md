@@ -4,6 +4,64 @@ Notable changes to flagship. Each entry links the roadmap issue it belongs to.
 
 ## Unreleased
 
+### Operability ([#33](https://github.com/laiwf94/flagship/issues/33), 2026-12-21 to 2026-12-27)
+
+Migrations 022 (`sdk_instances`) and 023 (monthly partitions for `exposure_counts`,
+`conversion_events` and `audit_log`). New server settings: `FLAGSHIP_OTLP_ENDPOINT`,
+`FLAGSHIP_OTLP_HEADERS`, `FLAGSHIP_TRACE_SAMPLE_RATIO` (1), `FLAGSHIP_SERVICE_NAME`
+(`flagship`), `FLAGSHIP_SDK_HEARTBEAT_SECONDS` (60) and `FLAGSHIP_RETENTION_EXPOSURE_DAYS`,
+`FLAGSHIP_RETENTION_EVENT_DAYS` and `FLAGSHIP_RETENTION_AUDIT_DAYS` (400, 400, 730; 0 keeps
+forever). New relay setting: `FLAGSHIP_RELAY_HEARTBEAT_INSTANCES` (100,000). Tracing is off
+until an endpoint is set.
+
+#### Added
+
+- `packages/telemetry`: spans, W3C `traceparent` and `tracestate`, parent-based ratio
+  sampling and a batching OTLP/HTTP JSON exporter that encodes and sends on a thread of its
+  own, drops rather than holds spans when the collector is slow, and counts them in
+  `flagship_trace_spans_total{result}`. The server traces requests (joined to the caller's
+  trace), their queries, and the stream fan-out on every instance, carried through the change
+  NOTIFY.
+- Patches from a traced fan-out carry its `traceparent`, and the Node SDK passes it on in its
+  `change` event, so an app can tie a change it received to the API call that made it.
+- Latency histograms with buckets per objective for the admin API, `/sdk/v1/evaluate`,
+  event ingestion and its flushes, and the SSE fan-out, with the bounds checked by a test.
+- SDK heartbeats (`POST /sdk/v1/heartbeat`) from the Node, browser, edge and Go SDKs, held in
+  memory per instance and flushed in batches to `sdk_instances`. Relays answer them and send
+  one batch per key per interval. `GET /api/projects/:p/environments/:e/sdk-instances` and a
+  connected SDKs page in the admin mark stale, lagging and outdated instances.
+- `deploy/observability`: an example Prometheus configuration, 27 alert rules, server and
+  relay Grafana dashboards and provisioning files, with a test that checks every query
+  against the metrics the code registers.
+- Retention policies for exposure counts, conversion events and the audit log: monthly
+  partitions made ahead and dropped past their policy by an hourly turn on the scheduler.
+- `pnpm bench:fanout --trace` times the fan-out with and without a server exporting every
+  span, fails at 5% added to p50 or p99, and checks that each traced change reaches the
+  collector as one trace (+2.4% / −1.5% at 1,000 streams, −4.1% / −2.9% at 10,000).
+- The demo exports both instances' spans to `examples/otlp-collector.mjs`, and
+  `examples/observability.sh` checks one trace from an API call on one instance through the
+  other's fan-out to the app that received it, then a stopped app shown as stale.
+
+#### Changed
+
+- The server runs on AsyncContextFrame (`--experimental-async-context-frame`) in the image,
+  `pnpm --filter @flagship/server start`, the benchmarks and the tests, which removes the
+  async_hooks cost of `AsyncLocalStorage` on Node 22. A test fails if a launch site loses
+  the flag.
+- The conversion events' unique key now includes `occurred_at`, and audit entries are keyed
+  `(id, created_at)`, because a partition key must be in every unique key.
+- `docker-compose.yml` passes `FLAGSHIP_OTLP_ENDPOINT` and `FLAGSHIP_SDK_HEARTBEAT_SECONDS`
+  through from the environment.
+
+#### Fixed
+
+- The heartbeat body limit fits 500 maximum-size instances
+  ([#101](https://github.com/laiwf94/flagship/issues/101)).
+- Retention partition changes no longer deadlock with flag changes that write the audit log
+  ([#102](https://github.com/laiwf94/flagship/issues/102)).
+- `pnpm audit` passes again with parse5 pinned to 8.1.1
+  ([#103](https://github.com/laiwf94/flagship/issues/103)).
+
 ### Scale ([#32](https://github.com/laiwf94/flagship/issues/32), 2026-12-14 to 2026-12-20)
 
 Migration 021 adds `ruleset_snapshots` and `ruleset_deltas`. New server settings:

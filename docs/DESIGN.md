@@ -408,6 +408,9 @@ data: {"kind":"flag","key":"new-checkout","value":{...},"checksum":"df31..."}
 : ping
 ```
 
+When tracing is on, a patch sent by a traced fan-out also carries that fan-out span's
+`traceparent` (see [Tracing](#tracing)); SDKs ignore fields they don't know.
+
 The `id` is the ruleset version. On reconnect, the SDK (or the browser's EventSource) sends
 `Last-Event-ID`; the server replays exactly the patches after it from `ruleset_changes`, or
 sends a fresh `put` when some of them have been pruned or the id is from the future (a
@@ -2200,6 +2203,14 @@ What is recorded:
   the versions sent and whether it had to resend a snapshot, and the read of
   `ruleset_changes` as its child. One trace shows the API call, its writes, and the fan-out on
   each instance. A catch-up after a reconnect has no change to belong to and starts its own.
+- **Receipt.** The patches a fan-out writes to server-key streams carry its span's
+  `traceparent` as a field of the event's data, so the trace reaches the app. The Node SDK
+  passes it on as `traceparent` in its `change` event, after checking its format, for the app
+  to log or to start its own span under. Those frames are encoded once per fan-out instead of
+  being kept with the change, which costs one `JSON.stringify` per change per fan-out, not
+  per stream; untraced fan-outs and client keys' `version` events are unchanged. A patch
+  replayed on resume, or one that went through a relay, has no fan-out of its own and carries
+  none.
 
 Sampling follows the caller: a request whose `traceparent` is unsampled records nothing and
 passes the trace on, so a trace is never recorded in part. New traces are sampled by the low
@@ -2237,6 +2248,17 @@ implementation behind it. A server started some other way still traces correctly
 tracing is on it logs a warning at startup naming the flag. `asyncContextFrame()` in
 `@flagship/telemetry` decides from the process's flags (`NODE_OPTIONS`, then its own, the last
 one winning), and a test checks that answer against the implementation Node actually picks.
+
+**Seeing it end to end.** `examples/observability.sh`, run by `examples/demo.sh`, checks one
+trace on the Docker stack. Both instances export to `examples/otlp-collector.mjs` on the
+host, which writes each span as a line of JSON. A Node app on instance B follows a new flag,
+and the flag is turned on through instance A with a `traceparent` from the script. The app
+prints the `traceparent` its patch arrived with. The script then waits for the collector to
+hold that trace with A's request span under the script's span id, the request's queries
+under it, and B's `stream fan-out` span under the request, with at least one stream and the
+span id the app printed. It prints the trace as a tree (about 28 spans: the request, its
+two dozen queries, B's fan-out and its read of `ruleset_changes`). Instance A has no streams
+for that environment, so it records no fan-out of its own.
 
 ## Latency histograms
 
@@ -2394,6 +2416,10 @@ version and how far behind it is, when it was last seen, and badges for stale, l
 outdated (naming the newest version). A switch narrows it to instances that need attention
 (stale, lagging or outdated) or only stale ones. It reloads every 30 s while open, and viewers
 can see it.
+
+The same script checks the other half on the stack, with heartbeats every 10 s. The app
+appears in A's list as connected on the ruleset version it was just sent (it beats to B,
+whose queue flushes to Postgres), and once stopped it turns stale after 30 s without a beat.
 
 Metrics: `flagship_sdk_heartbeats_total{result}` (`accepted`, `refused`),
 `flagship_sdk_instance_queue_entries`, and flushes in

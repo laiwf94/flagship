@@ -213,6 +213,35 @@ describe('FlagshipClient', () => {
     expect(client.checksum).toBe(rulesetChecksum(stub.ruleset));
   });
 
+  it('passes on the traceparent a traced fan-out sends with a patch, and nothing malformed', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout'), flag('banner')));
+    await client.ready();
+    const changes: ChangeEvent[] = [];
+    client.on('change', (c) => changes.push(c));
+    const traceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+    stub.patch('flag', 'checkout', flag('checkout', { enabled: false, version: 2 }), {
+      traceparent,
+    });
+    await until(() => changes.length === 1);
+    expect(changes[0]).toEqual({ version: 11, flags: ['checkout'], segments: [], traceparent });
+    for (const bad of [
+      'not a traceparent',
+      '00-00000000000000000000000000000000-00f067aa0ba902b7-01',
+      '00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01',
+      '00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01',
+    ]) {
+      stub.patch('flag', 'banner', flag('banner', { enabled: changes.length % 2 === 0 }), {
+        traceparent: bad,
+      });
+      await until(() => changes.length === 2);
+      expect(changes.pop()).not.toHaveProperty('traceparent');
+    }
+    stub.patchFlag('checkout', { enabled: true });
+    await until(() => changes.length === 2);
+    expect(changes[1]).not.toHaveProperty('traceparent');
+    expect(client.resyncs).toBe(0);
+  });
+
   it('resyncs instead of skipping a patch it cannot apply', async () => {
     const { stub, client } = await setup(ruleset(flag('checkout')));
     await client.ready();

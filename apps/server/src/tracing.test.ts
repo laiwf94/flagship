@@ -188,6 +188,11 @@ describe('change fan-out tracing', () => {
         'flagship.version': Number(patch.id),
       },
     });
+    // The stream is told which fan-out delivered the patch, in the change's trace.
+    expect(JSON.parse(patch.data)).toMatchObject({
+      key: 'fanned',
+      traceparent: `00-${changeTrace}-${fanout?.context.spanId ?? ''}-01`,
+    });
     // Reading the changes is part of the fan-out.
     expect(
       spansOf(changeTrace).some(

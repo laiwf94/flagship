@@ -131,7 +131,16 @@ export interface ChangeEvent {
   version: number;
   flags: string[];
   segments: string[];
+  /**
+   * The W3C `traceparent` of the server's fan-out that delivered this change,
+   * when the server traced it: its trace is the trace of the API call that
+   * made the change, so an app can log it or start its own span under it.
+   * Only stream patches carry one.
+   */
+  traceparent?: string;
 }
+
+const TRACEPARENT = /^00-(?!0{32})[0-9a-f]{32}-(?!0{16})[0-9a-f]{16}-[0-9a-f]{2}$/;
 
 export class AuthError extends Error {}
 
@@ -732,7 +741,13 @@ export class FlagshipClient extends EventEmitter<Events> {
   private patch(data: unknown, version: number): boolean {
     const current = this.ruleset;
     const digest = this.digest;
-    const msg = data as { kind?: unknown; key?: unknown; value?: unknown; checksum?: unknown };
+    const msg = data as {
+      kind?: unknown;
+      key?: unknown;
+      value?: unknown;
+      checksum?: unknown;
+      traceparent?: unknown;
+    };
     if (current === undefined || digest === undefined || typeof msg.key !== 'string') return true;
     if (msg.kind !== 'flag' && msg.kind !== 'segment') return true;
     const key = msg.key;
@@ -770,10 +785,15 @@ export class FlagshipClient extends EventEmitter<Events> {
     else delete next.checksum;
     pending.apply();
     this.ruleset = next;
+    const traceparent =
+      typeof msg.traceparent === 'string' && TRACEPARENT.test(msg.traceparent)
+        ? msg.traceparent
+        : undefined;
     this.emit('change', {
       version,
       flags: msg.kind === 'flag' ? [key] : [],
       segments: msg.kind === 'segment' ? [key] : [],
+      ...(traceparent === undefined ? {} : { traceparent }),
     });
     return true;
   }
