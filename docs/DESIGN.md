@@ -1241,6 +1241,16 @@ RSA under 2048 bits. ES256 signatures must be the 64-byte `r||s` form JWS uses, 
 equal to it when there are other audiences or `azp` is present, `exp`, `iat` and `nbf` with a
 minute of leeway, a non-empty `sub`, and the `nonce` stored for this sign-in.
 
+**Tested against a real provider.** Besides a scriptable provider on loopback, the tests run
+[Dex](https://dexidp.io) in Testcontainers (`apps/server/test/dex.ts`) and sign in through it
+end to end: a confidential and a public client, Dex refusing a wrong PKCE verifier, a wrong
+secret and a reused code, and Dex's own ID tokens tried against the verifier with its keys.
+Those cover a token for another client, a token another client asked Dex to issue with us in
+its audience (Dex's cross-client trust: refused on `azp`), expiry at the edge of the leeway,
+claims changed under Dex's signature, a re-signed token under Dex's `kid`, an HMAC token keyed
+with Dex's public key, and `none`. Restarting Dex rotates its keys: the new `kid` is fetched,
+and tokens under the dropped key stop verifying.
+
 **Users and roles.** A user is found by provider and subject (`users.oidc_issuer`,
 `users.oidc_subject`, unique together). Failing that, an existing password account with the
 same email is linked, but only when the token says `email_verified: true`, so an unverified
