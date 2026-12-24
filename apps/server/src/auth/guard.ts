@@ -2,9 +2,10 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Context } from '../context.js';
 import type { Role } from '../db/schema.js';
 import { AppError } from '../errors.js';
-import type { TokenIdentity } from '../services/apitokens.js';
+import { projectRoleOf } from '../services/projectRoles.js';
 import { safeEqual } from '../util.js';
-import { isReadScope, type Scope } from './scopes.js';
+import { decide, needsGrant, type RoutePolicy, type TokenLimits } from './policy.js';
+import type { Scope } from './scopes.js';
 import { resolveSession, SESSION_COOKIE, type SessionUser } from './sessions.js';
 
 declare module 'fastify' {
@@ -12,10 +13,13 @@ declare module 'fastify' {
     user: SessionUser | null;
     session: { csrfToken: string; tokenHash: Buffer } | null;
     /** The API token a request authenticated with, when it did not use a session. */
-    apiToken: { id: string; name: string } | null;
+    apiToken: { id: string; name: string; limits: TokenLimits } | null;
   }
   interface FastifyContextConfig {
-    /** Minimum role for the route, checked against the user or the token's owner. */
+    /**
+     * Least role for the route, checked by the policy against the user or the
+     * token's owner: their role everywhere, or their grant in the route's project.
+     */
     role?: Role;
     /** Route that needs no session (sign-in). */
     public?: boolean;
@@ -26,12 +30,7 @@ declare module 'fastify' {
   }
 }
 
-const RANK: Record<Role, number> = { viewer: 0, editor: 1, admin: 2 };
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-
-export function hasRole(user: SessionUser, role: Role): boolean {
-  return RANK[user.role] >= RANK[role];
-}
 
 /**
  * Rejects cross-origin state changes. Browsers always send Origin on
@@ -77,46 +76,54 @@ function param(request: FastifyRequest, name: string): string | undefined {
 }
 
 /**
- * Authorizes a bearer-token request against the route's declared scope, the
- * owner's current role, and the token's project and environments. An
- * environment-restricted token may read project-level data, but only writes
- * through routes that name one of its environments.
+ * Asks the policy whether `user` (through `token`, when given) may use the
+ * request's route, looking up their grant in the route's project only when
+ * their role everywhere falls short. Returns the role that applies, or throws
+ * permission_denied with the policy's reason.
  */
-export function authorizeToken(identity: TokenIdentity, request: FastifyRequest): void {
-  const config = request.routeOptions.config;
-  const scope = config.scope;
-  if (scope === undefined) {
-    throw new AppError('permission_denied', 'API tokens cannot use this route; sign in instead');
-  }
-  if (!identity.scopes.includes(scope)) {
-    throw new AppError('permission_denied', `this token lacks the ${scope} scope`);
-  }
-  const role = config.role ?? 'viewer';
-  if (!hasRole(identity.user, role)) {
-    throw new AppError('permission_denied', `this needs the ${role} role`);
-  }
-  if (identity.projectKey !== null) {
-    const project = param(request, 'project');
-    if (project !== identity.projectKey) {
-      throw new AppError(
-        'permission_denied',
-        `this token is limited to project "${identity.projectKey}"`,
-      );
-    }
-  }
-  if (identity.environmentKeys !== null) {
-    const environment = param(request, 'environment');
-    const allowed =
-      environment === undefined
-        ? isReadScope(scope)
-        : identity.environmentKeys.includes(environment);
-    if (!allowed) {
-      throw new AppError(
-        'permission_denied',
-        `this token is limited to the ${identity.environmentKeys.join(', ')} environment` +
-          (identity.environmentKeys.length === 1 ? '' : 's'),
-      );
-    }
+export async function authorize(
+  ctx: Pick<Context, 'db'>,
+  request: FastifyRequest,
+  user: SessionUser,
+  token?: TokenLimits,
+  route: RoutePolicy = request.routeOptions.config,
+): Promise<Role> {
+  const input = {
+    route,
+    project: param(request, 'project'),
+    environment: param(request, 'environment'),
+    role: user.role,
+    token,
+  };
+  const grant =
+    needsGrant(input) && input.project !== undefined
+      ? await projectRoleOf(ctx.db, user.id, input.project)
+      : undefined;
+  const decision = decide({ ...input, grant });
+  if (!decision.allow) throw new AppError('permission_denied', decision.reason);
+  return decision.role;
+}
+
+/**
+ * Whether the request's user holds `role` where the request is, for a handler
+ * that allows more to some roles than the route's own least role. Asks the same
+ * policy as the guard, with the route's declaration narrowed to `role`.
+ */
+export async function allows(
+  ctx: Pick<Context, 'db'>,
+  request: FastifyRequest,
+  role: Role,
+): Promise<boolean> {
+  const user = currentUser(request);
+  try {
+    await authorize(ctx, request, user, request.apiToken?.limits, {
+      ...request.routeOptions.config,
+      role,
+    });
+    return true;
+  } catch (err) {
+    if (err instanceof AppError && err.code === 'permission_denied') return false;
+    throw err;
   }
 }
 
@@ -144,9 +151,17 @@ export function sessionGuard(ctx: Context) {
       if (identity === undefined) {
         throw new AppError('unauthenticated', 'unknown, expired or revoked API token');
       }
-      authorizeToken(identity, request);
+      await authorize(ctx, request, identity.user, identity);
       request.user = identity.user;
-      request.apiToken = { id: identity.id, name: identity.name };
+      request.apiToken = {
+        id: identity.id,
+        name: identity.name,
+        limits: {
+          scopes: identity.scopes,
+          projectKey: identity.projectKey,
+          environmentKeys: identity.environmentKeys,
+        },
+      };
       return;
     }
 
@@ -161,10 +176,7 @@ export function sessionGuard(ctx: Context) {
         throw new AppError('permission_denied', 'missing or invalid CSRF token');
       }
     }
-    const role = config.role ?? 'viewer';
-    if (!hasRole(session.user, role)) {
-      throw new AppError('permission_denied', `this needs the ${role} role`);
-    }
+    await authorize(ctx, request, session.user);
     request.user = session.user;
     request.session = { csrfToken: session.csrfToken, tokenHash: session.tokenHash };
   };

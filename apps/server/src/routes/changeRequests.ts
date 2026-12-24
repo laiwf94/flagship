@@ -1,7 +1,7 @@
 import { keySchema, prerequisiteSchema, ruleSchema, serveSchema, LIMITS } from '@flagship/core';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { currentUser, hasRole } from '../auth/guard.js';
+import { allows } from '../auth/guard.js';
 import type { Context } from '../context.js';
 import { parse } from '../errors.js';
 import { operations } from '../openapi.js';
@@ -268,7 +268,7 @@ export function changeRequestRoutes(ctx: Context) {
         const p = parse(requestParams, request.params, 'path');
         const body = parse(closeInput, request.body ?? {}, 'close');
         const s = await scope(request, p.project);
-        return closeChange(s, p.id, hasRole(currentUser(request), 'admin'), body);
+        return closeChange(s, p.id, await allows(ctx, request, 'admin'), body);
       },
     );
   };

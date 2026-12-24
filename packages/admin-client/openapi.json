@@ -2210,6 +2210,99 @@
         "x-flagship-role": "editor"
       }
     },
+    "/projects/{project}/members": {
+      "get": {
+        "operationId": "listProjectMembers",
+        "summary": "Users granted a role in the project",
+        "tags": ["projects"],
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Key" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        },
+        "security": [{ "session": [] }],
+        "x-flagship-role": "admin"
+      }
+    },
+    "/projects/{project}/members/{user}": {
+      "put": {
+        "operationId": "setProjectRole",
+        "summary": "Grant or change a user's role in the project",
+        "tags": ["projects"],
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Key" }
+          },
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/SetProjectRoleBody" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        },
+        "security": [{ "session": [], "csrf": [] }],
+        "x-flagship-role": "admin"
+      },
+      "delete": {
+        "operationId": "removeProjectRole",
+        "summary": "Take a user's role in the project away",
+        "tags": ["projects"],
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Key" }
+          },
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          }
+        ],
+        "responses": {
+          "204": { "description": "No content" },
+          "default": { "$ref": "#/components/responses/Error" }
+        },
+        "security": [{ "session": [], "csrf": [] }],
+        "x-flagship-role": "admin"
+      }
+    },
     "/projects/{project}/webhooks": {
       "get": {
         "operationId": "listWebhooks",
@@ -3513,6 +3606,12 @@
         "type": "object",
         "properties": { "enabled": { "type": "boolean" } },
         "required": ["enabled"],
+        "additionalProperties": false
+      },
+      "SetProjectRoleBody": {
+        "type": "object",
+        "properties": { "role": { "type": "string", "enum": ["viewer", "editor", "admin"] } },
+        "required": ["role"],
         "additionalProperties": false
       },
       "SetRequiredApprovalsBody": {

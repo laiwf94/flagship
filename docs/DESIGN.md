@@ -1141,9 +1141,10 @@ What a token may do is the intersection of three things, checked on every reques
   closed to them, by omission. Sessions, users and token management are session-only, so a
   leaked token can't mint another or extend itself.
 - **The owner's role, now.** Each scope has a least role (`flags:write` needs editor,
-  `webhooks:*` admin); a user can only create tokens with scopes their role allows, and the
-  route's role is checked against the owner's current role on each request. Demoting the owner
-  narrows their tokens at once; disabling them ends them.
+  `webhooks:*` admin); a user can only create tokens with scopes their role allows (for a project
+  token, their role in that project, grant included), and the route's role is checked against
+  the owner's current role, and grant, on each request. Demoting the owner or taking the grant
+  away narrows their tokens at once; disabling them ends them.
 - **Project and environments.** A token is for one project or all of them. A project token
   only reaches routes whose `:project` is that project, so cross-project routes such as
   `GET /api/projects` are refused. It may further be limited to some environments: routes
@@ -1194,8 +1195,42 @@ expired rows once a minute, 1,000 at a time, oldest first.
 If the limiter's query fails, sign-in fails closed with `503` and `Retry-After: 5`: no session is
 issued without a counted attempt. Signed-in users are unaffected, since only sign-in uses it.
 
-Roles are `viewer` < `editor` < `admin`, set per route and enforced in one hook. Admins can't
-demote or disable themselves, so a project can't lose its last admin by accident.
+Roles are `viewer` < `editor` < `admin`. Admins can't demote or disable themselves, so a project
+can't lose its last admin by accident.
+
+## Roles and the policy
+
+A user has a role everywhere and may be granted a higher one in single projects
+(`project_roles`, one row per user and project). On a route that names a `:project`, the higher
+of the two applies; on any other route (creating or importing projects, users, tokens), only the
+role everywhere does. A grant only adds: it can't take away what the role everywhere allows, so
+there is no way to lock an admin out of one project and no ordering of grants to reason about.
+Project admins, by grant or everywhere, manage the project's grants through
+`GET /api/projects/:p/members` and `PUT`/`DELETE /api/projects/:p/members/:user`. Those routes
+are session-only like users and tokens, nobody can change their own grant, and each change is
+audited in the project as `project.role.grant` or `project.role.revoke` with the role before and
+after. Grants go with the user or the project (`ON DELETE CASCADE`). `GET /api/session` returns
+them as `projectRoles`, by project key, for the admin UI.
+
+Every route declares its least role and whether tokens may use it (`scope` or `sessionOnly`) in
+its config, and one function decides: `decide` in `apps/server/src/auth/policy.ts`. It is pure:
+it takes the route's declaration, the request's `:project` and `:environment`, the user's role,
+their grant in the project and the token's limits, and returns the role that applies or the
+reason for refusing. The `/api` guard calls it for every request, sessions and tokens alike, and
+a handler that allows more to some roles (an admin closing someone else's change request) asks
+it again with the narrower role through `allows`. Nothing else compares roles. The grant is read
+only when the route names a project and the role everywhere falls short, so editors and admins
+pay no lookup, and anyone else one indexed query; it is read on each request, so a change
+applies to the very next one without ending sessions.
+
+A registry test (`apps/server/src/routes/projectRoles.test.ts`) walks every operation the server
+registered under `/api`, in a project where the caller has a grant and one where they don't, as
+users with and without grants and as project and all-project tokens, and requires each answer to
+match what `decide` says: allowed requests must not be refused by the policy, and refused ones
+must give the policy's reason. A route that skipped the policy, declared the wrong role, or
+ignored its project would disagree. Property tests on `decide` check that raising a grant never
+refuses something, that a token never allows what its owner's session wouldn't, and that a
+grant is never consulted outside a project.
 
 ## Single sign-on (OIDC)
 

@@ -194,6 +194,25 @@ export class ApiCatalog {
     });
   };
 
+  /** What every registered operation declares about access, for the policy's registry test. */
+  policies(): {
+    method: string;
+    path: string;
+    public: boolean;
+    sessionOnly: boolean;
+    scope: Scope | undefined;
+    role: Role | undefined;
+  }[] {
+    return this.routes.map((r) => ({
+      method: r.method,
+      path: r.path,
+      public: r.public,
+      sessionOnly: r.sessionOnly,
+      scope: r.scope,
+      role: r.role,
+    }));
+  }
+
   /** Every registered operation as `METHOD /path`, for coverage checks. */
   operations(): string[] {
     return this.routes.map((r) => `${r.method} ${r.path}`);

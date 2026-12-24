@@ -1,13 +1,14 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { currentUser } from '../auth/guard.js';
+import { ROLES } from '../auth/policy.js';
 import type { Context } from '../context.js';
 import { parse } from '../errors.js';
 import { createUser, listUsers, updateUser } from '../services/users.js';
 import { operations } from '../openapi.js';
 import { passwordSchema } from './session.js';
 
-const role = z.enum(['viewer', 'editor', 'admin']);
+const role = z.enum(ROLES);
 const name = z.string().trim().min(1).max(100);
 
 const createSchema = z.strictObject({

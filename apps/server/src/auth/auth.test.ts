@@ -156,6 +156,7 @@ describe('sessions', () => {
     const res = await viewer.request('GET', '/api/session');
     expect(res.json()).toEqual({
       user: { id: viewer.userId, email: 'vera@example.com', name: 'vera', role: 'viewer' },
+      projectRoles: {},
       csrfToken: viewer.csrf,
     });
   });

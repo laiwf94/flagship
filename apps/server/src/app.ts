@@ -16,6 +16,7 @@ import { AppError, errorHandler, sendError } from './errors.js';
 import { createLogger } from './log.js';
 import { createMetrics, observeRequest, type Metrics } from './metrics.js';
 import { API_VERSION, ApiCatalog, operations } from './openapi.js';
+import { projectRoleRoutes } from './routes/projectRoles.js';
 import { secureCookie, sessionRoutes } from './routes/session.js';
 import { changeRequestRoutes } from './routes/changeRequests.js';
 import { codeReferenceRoutes } from './routes/codeReferences.js';
@@ -251,6 +252,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
       await api.register(tokenRoutes(ctx));
       await api.register(userRoutes(ctx));
       await api.register(projectRoutes(ctx));
+      await api.register(projectRoleRoutes(ctx));
       await api.register(flagRoutes(ctx));
       await api.register(changeRequestRoutes(ctx));
       await api.register(experimentRoutes(ctx));

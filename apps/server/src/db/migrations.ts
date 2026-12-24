@@ -864,4 +864,18 @@ export const migrations: Record<string, Migration> = {
     )`,
     `CREATE INDEX oidc_logins_expires_idx ON oidc_logins (expires_at)`,
   ]),
+  '025_project_roles': statements([
+    // A role granted to a user in one project, on top of their role everywhere:
+    // the higher of the two applies to that project's routes.
+    `CREATE TABLE project_roles (
+      project_id uuid NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+      user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+      role text NOT NULL CHECK (role IN ('viewer', 'editor', 'admin')),
+      granted_by uuid REFERENCES users (id) ON DELETE SET NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, project_id)
+    )`,
+    `CREATE INDEX project_roles_project_idx ON project_roles (project_id)`,
+  ]),
 };

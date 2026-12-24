@@ -339,6 +339,10 @@ export type SetKillSwitchBody = {
   enabled: boolean;
 };
 
+export type SetProjectRoleBody = {
+  role: 'viewer' | 'editor' | 'admin';
+};
+
 export type SetRequiredApprovalsBody = {
   requiredApprovals: number;
 };
@@ -635,6 +639,10 @@ export type ListFlagsQuery = {
   after?: Key | undefined;
 };
 
+export type ListProjectMembersPath = {
+  project: Key;
+};
+
 export type ListRolloutPlansPath = {
   project: Key;
   flag: Key;
@@ -718,6 +726,11 @@ export type ReleaseFlagManagedByPath = {
   flag: Key;
 };
 
+export type RemoveProjectRolePath = {
+  project: Key;
+  user: string;
+};
+
 export type ReplayWebhookDeliveriesPath = {
   project: Key;
   id: string;
@@ -788,6 +801,11 @@ export type SetKillSwitchPath = {
   project: Key;
   flag: Key;
   environment: Key;
+};
+
+export type SetProjectRolePath = {
+  project: Key;
+  user: string;
 };
 
 export type SetRequiredApprovalsPath = {
@@ -1041,6 +1059,12 @@ export const OPERATIONS = {
     params: ['project'],
     empty: false,
   },
+  listProjectMembers: {
+    method: 'GET',
+    path: '/projects/{project}/members',
+    params: ['project'],
+    empty: false,
+  },
   listProjects: { method: 'GET', path: '/projects', params: [], empty: false },
   listRolloutPlans: {
     method: 'GET',
@@ -1121,6 +1145,12 @@ export const OPERATIONS = {
     params: ['project', 'flag'],
     empty: false,
   },
+  removeProjectRole: {
+    method: 'DELETE',
+    path: '/projects/{project}/members/{user}',
+    params: ['project', 'user'],
+    empty: true,
+  },
   replayWebhookDeliveries: {
     method: 'POST',
     path: '/projects/{project}/webhooks/{id}/replay',
@@ -1186,6 +1216,12 @@ export const OPERATIONS = {
     method: 'POST',
     path: '/projects/{project}/flags/{flag}/environments/{environment}/kill-switch',
     params: ['project', 'flag', 'environment'],
+    empty: false,
+  },
+  setProjectRole: {
+    method: 'PUT',
+    path: '/projects/{project}/members/{user}',
+    params: ['project', 'user'],
     empty: false,
   },
   setRequiredApprovals: {
@@ -1699,6 +1735,15 @@ export abstract class AdminOperations {
   }
 
   /**
+   * Users granted a role in the project
+   *
+   * GET /projects/{project}/members
+   */
+  listProjectMembers(args: { path: ListProjectMembersPath }): Promise<unknown> {
+    return this.send(OPERATIONS.listProjectMembers, args);
+  }
+
+  /**
    * List projects
    *
    * GET /projects
@@ -1877,6 +1922,15 @@ export abstract class AdminOperations {
   }
 
   /**
+   * Take a user's role in the project away
+   *
+   * DELETE /projects/{project}/members/{user}
+   */
+  removeProjectRole(args: { path: RemoveProjectRolePath }): Promise<void> {
+    return this.send(OPERATIONS.removeProjectRole, args).then(() => undefined);
+  }
+
+  /**
    * Send failed deliveries in a time range again
    *
    * POST /projects/{project}/webhooks/{id}/replay
@@ -2016,6 +2070,15 @@ export abstract class AdminOperations {
    */
   setKillSwitch(args: { path: SetKillSwitchPath; body: SetKillSwitchBody }): Promise<unknown> {
     return this.send(OPERATIONS.setKillSwitch, args);
+  }
+
+  /**
+   * Grant or change a user's role in the project
+   *
+   * PUT /projects/{project}/members/{user}
+   */
+  setProjectRole(args: { path: SetProjectRolePath; body: SetProjectRoleBody }): Promise<unknown> {
+    return this.send(OPERATIONS.setProjectRole, args);
   }
 
   /**

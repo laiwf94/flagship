@@ -38,6 +38,16 @@ export interface OidcLoginsTable {
   expires_at: Date;
 }
 
+/** A role granted in one project; the higher of it and the user's own role applies there. */
+export interface ProjectRolesTable {
+  project_id: string;
+  user_id: string;
+  role: Role;
+  granted_by: string | null;
+  created_at: CreatedAt;
+  updated_at: ColumnType<Date, never, Date>;
+}
+
 export interface SessionsTable {
   token_hash: Buffer;
   user_id: string;
@@ -547,6 +557,7 @@ export interface Database {
   experiment_rollup_conversions: ExperimentRollupConversionsTable;
   login_attempts: LoginAttemptsTable;
   oidc_logins: OidcLoginsTable;
+  project_roles: ProjectRolesTable;
   change_requests: ChangeRequestsTable;
   change_request_reviews: ChangeRequestReviewsTable;
   webhooks: WebhooksTable;

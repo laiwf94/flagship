@@ -14,6 +14,7 @@ import type { Context } from '../context.js';
 import { AppError, parse } from '../errors.js';
 import { operations } from '../openapi.js';
 import { recordAudit } from '../services/audit.js';
+import { projectRolesOf } from '../services/projectRoles.js';
 
 export const passwordSchema = z.string().min(12, 'use at least 12 characters').max(256);
 
@@ -115,6 +116,7 @@ export function sessionRoutes(ctx: Context, limiter: SignInLimiter) {
         });
         return {
           user: { id: user.id, email: user.email, name: user.name, role: user.role },
+          projectRoles: await projectRolesOf(ctx.db, user.id),
           csrfToken: session.csrfToken,
         };
       },
@@ -128,10 +130,14 @@ export function sessionRoutes(ctx: Context, limiter: SignInLimiter) {
           openapi: op('getSession', 'The signed-in user and CSRF token'),
         },
       },
-      async (request) => ({
-        user: currentUser(request),
-        csrfToken: request.session?.csrfToken,
-      }),
+      async (request) => {
+        const user = currentUser(request);
+        return {
+          user,
+          projectRoles: await projectRolesOf(ctx.db, user.id),
+          csrfToken: request.session?.csrfToken,
+        };
+      },
     );
 
     api.delete(

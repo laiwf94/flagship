@@ -2,8 +2,10 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Db } from '../db/database.js';
 import type { Role } from '../db/schema.js';
 import { AppError, notFound } from '../errors.js';
+import { atLeast, effectiveRole } from '../auth/policy.js';
 import { isScope, SCOPE_ROLE, SCOPES, type Scope } from '../auth/scopes.js';
 import { recordAudit, type Actor } from './audit.js';
+import { projectRoleOf } from './projectRoles.js';
 import { getEnvironment, getProject } from './projects.js';
 
 const PREFIX = 'fst_';
@@ -13,8 +15,6 @@ const DAY_MS = 86_400_000;
 export const MAX_TOKEN_DAYS = 365;
 /** Expired and revoked tokens stay listed this long, then housekeeping deletes them. */
 export const TOKEN_RETENTION_DAYS = 30;
-
-const RANK: Record<Role, number> = { viewer: 0, editor: 1, admin: 2 };
 
 export interface ApiTokenView {
   id: string;
@@ -156,19 +156,26 @@ export async function createApiToken(
   actor: Actor,
 ): Promise<ApiTokenView & { secret: string }> {
   const scopes = ordered(input.scopes.filter(isScope));
-  const above = scopes.filter((s) => RANK[SCOPE_ROLE[s]] > RANK[owner.role]);
-  if (above.length > 0) {
-    throw new AppError(
-      'permission_denied',
-      `your ${owner.role} role cannot grant ${above.join(', ')}`,
-    );
-  }
   if (input.environments !== undefined && input.project === undefined) {
     throw new AppError('invalid_argument', 'environments need a project', [
       { path: 'environments', message: 'name the project they belong to' },
     ]);
   }
   const project = input.project === undefined ? undefined : await getProject(db, input.project);
+  // A project token may carry what the owner's grant in that project allows;
+  // a token for every project only what their role everywhere does.
+  const role =
+    project === undefined
+      ? owner.role
+      : effectiveRole(owner.role, await projectRoleOf(db, owner.id, project.key));
+  const above = scopes.filter((s) => !atLeast(role, SCOPE_ROLE[s]));
+  if (above.length > 0) {
+    throw new AppError(
+      'permission_denied',
+      `your ${role} role${project === undefined ? '' : ` in ${project.key}`} cannot grant ` +
+        above.join(', '),
+    );
+  }
   const envs =
     project === undefined || input.environments === undefined
       ? undefined
