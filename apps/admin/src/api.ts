@@ -14,6 +14,8 @@ import type {
 } from '@flagship/core';
 
 export type Role = 'viewer' | 'editor' | 'admin';
+/** The roles an environment can require for direct changes. */
+export type WriteRole = Exclude<Role, 'viewer'>;
 export type FlagStatus = 'on' | 'off' | 'rollout' | 'archived';
 
 export interface User {
@@ -35,6 +37,10 @@ export interface Project {
     requireReason?: boolean;
     /** Every change here must give a ticket link. */
     requireLink?: boolean;
+    /** The least role that changes it directly; below it, changes are proposed. */
+    writeRole?: WriteRole;
+    /** Whether the signed-in user may change it directly, approve and apply. */
+    canWrite?: boolean;
   }[];
 }
 
@@ -833,6 +839,10 @@ export const api = {
       `/api/projects/${enc(project)}/environments/${enc(env)}/change-notes`,
       input,
     ),
+  setWriteRole: (project: string, env: string, writeRole: WriteRole) =>
+    request<unknown>('PUT', `/api/projects/${enc(project)}/environments/${enc(env)}/write-role`, {
+      writeRole,
+    }),
   createEnvironment: (project: string, input: { key: string; name: string }) =>
     request<{ key: string; name: string }>(
       'POST',

@@ -204,6 +204,63 @@ test('a protected change goes through review before it goes live', async ({ brow
   await admin.context().close();
 });
 
+test('below an environment’s write role, editors propose and only admins approve and apply', async ({
+  browser,
+}) => {
+  const D = '/p/default/development';
+  const admin = await newSignedInPage(browser, ADMIN);
+  const setWriteRole = async (choice: 'Admins only' | 'Editors and admins') => {
+    await admin.goto(`${base()}${D}/settings`);
+    await admin.getByRole('button', { name: 'Change rules for Development' }).click();
+    const rules = admin.getByRole('dialog', { name: 'Change rules for Development' });
+    await rules.getByRole('radio', { name: choice }).click();
+    await rules.getByRole('button', { name: 'Save rules' }).click();
+    await expect(admin.getByText('Saved the change rules for Development.')).toBeVisible();
+  };
+  await setWriteRole('Admins only');
+  const envs = admin.getByRole('list', { name: 'Environments' });
+  await expect(envs.getByText('Admins change directly')).toBeVisible();
+
+  const eddie = await newSignedInPage(browser, EDITOR);
+  try {
+    await eddie.goto(`${base()}${D}/flags/dark-mode`);
+    await expect(eddie.getByText(/Only admins change Development directly/)).toBeVisible();
+    await expect(eddie.getByRole('switch', { name: /in Development$/ })).toBeDisabled();
+    await expectAccessible(eddie, 'targeting below the write role');
+    await eddie.getByLabel('Serve when off or a prerequisite fails').selectOption('on');
+    await eddie.getByRole('button', { name: 'Review and request approval' }).click();
+    const dialog = eddie.getByRole('dialog', { name: /Request approval for Dark mode/ });
+    await dialog.getByLabel('Title').fill('Serve dark mode when off in development');
+    await dialog.getByRole('button', { name: 'Open change request' }).click();
+
+    await expect(
+      eddie.getByRole('heading', { name: 'Serve dark mode when off in development' }),
+    ).toBeVisible();
+    await expect(
+      eddie.getByText(
+        'Only admins change Development directly, so one of them approves and applies this.',
+      ),
+    ).toBeVisible();
+    await expect(eddie.getByRole('button', { name: 'Approve' })).toHaveCount(0);
+    await expect(eddie.getByRole('button', { name: 'Apply change' })).toHaveCount(0);
+    await expectAccessible(eddie, 'change request below the write role');
+    const url = eddie.url();
+
+    await admin.goto(url);
+    await admin.getByRole('button', { name: 'Approve' }).click();
+    await expect(admin.getByText('Approved.')).toBeVisible();
+    await admin.getByRole('button', { name: 'Apply change' }).click();
+    await expect(admin.getByText('Applied to Development.')).toBeVisible();
+
+    await eddie.goto(`${base()}${D}/flags/dark-mode`);
+    await expect(eddie.getByLabel('Serve when off or a prerequisite fails')).toHaveValue('on');
+  } finally {
+    await setWriteRole('Editors and admins');
+    await eddie.context().close();
+    await admin.context().close();
+  }
+});
+
 test('the main journey works with the keyboard alone', async ({ page }) => {
   await page.goto(`${base()}/sign-in`);
   await page.keyboard.press('Tab');

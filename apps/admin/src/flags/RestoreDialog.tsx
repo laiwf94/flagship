@@ -15,6 +15,7 @@ import { NoteFields } from '../components/NoteFields';
 import { useToast } from '../components/toast';
 import { Button, ErrorState, Field, Loading } from '../components/ui';
 import { useResource } from '../hooks';
+import { proposalReason, writeAccessOf } from '../writeAccess';
 import { useScope } from '../pages/Layout';
 import { DiffView } from './DiffView';
 
@@ -61,7 +62,12 @@ export function RestoreDialog({
     envKey === null ? '' : (project.environments.find((e) => e.key === envKey)?.name ?? envKey);
   const policy = envKey === null ? NO_POLICY : policyOf(project, envKey);
   const p = plan.data?.to === to ? plan.data : undefined;
-  const guarded = p !== undefined && p.requiredApprovals > 0;
+  // Settings restore directly; targeting and segments go through a change
+  // request in a protected environment or below its write role.
+  const access = writeAccessOf(project, envKey);
+  const guarded =
+    p !== undefined &&
+    (p.requiredApprovals > 0 || (p.kind !== 'flag' && envKey !== null && access.restricted));
 
   const submit = async () => {
     if (p === undefined) return;
@@ -183,9 +189,11 @@ export function RestoreDialog({
             <>
               <div className="banner banner-info" role="status">
                 <p>
-                  {envName} is protected: restoring opens a change request that needs{' '}
-                  {p.requiredApprovals} {p.requiredApprovals === 1 ? 'approval' : 'approvals'}{' '}
-                  before it goes live.
+                  {proposalReason(
+                    { ...access, approvals: Math.max(1, p.requiredApprovals) },
+                    envName,
+                    'restoring',
+                  )}
                 </p>
               </div>
               <Field label="Title (optional)" hint="Shows on the request and in History.">

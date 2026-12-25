@@ -1,6 +1,14 @@
 import { keySchema } from '@flagship/core';
 import { useState, type SyntheticEvent } from 'react';
-import { ApiError, api, type ApiKey, type ManagedUser, type Project, type Role } from '../api';
+import {
+  ApiError,
+  api,
+  type ApiKey,
+  type ManagedUser,
+  type Project,
+  type Role,
+  type WriteRole,
+} from '../api';
 import { Dialog } from '../components/dialog';
 import { useToast } from '../components/toast';
 import {
@@ -56,6 +64,7 @@ function policyBadges(e: Env) {
           {approvals} {approvals === 1 ? 'approval' : 'approvals'}
         </Badge>
       )}
+      {e.writeRole === 'admin' && <Badge tone="warning">Admins change directly</Badge>}
       {e.requireReason === true && <Badge tone="neutral">Reason required</Badge>}
       {e.requireLink === true && <Badge tone="neutral">Ticket link required</Badge>}
     </>
@@ -189,22 +198,35 @@ function Environments() {
   );
 }
 
-/** Whether every change in an environment must say why and link a ticket. */
+const WRITE_ROLES: { value: WriteRole; label: string }[] = [
+  { value: 'editor', label: 'Editors and admins' },
+  { value: 'admin', label: 'Admins only' },
+];
+
+/**
+ * Who may change an environment directly, and whether every change there
+ * must say why and link a ticket.
+ */
 function ChangeRulesDialog({ env, onClose }: { env: Env; onClose: () => void }) {
   const { project, reload } = useScope();
   const toast = useToast();
+  const savedRole = env.writeRole ?? 'editor';
+  const [writeRole, setWriteRole] = useState<WriteRole>(savedRole);
   const [requireReason, setRequireReason] = useState(env.requireReason === true);
   const [requireLink, setRequireLink] = useState(env.requireLink === true);
   const [error, setError] = useState<string | undefined>();
   const [busy, setBusy] = useState(false);
-  const unchanged =
+  const notesUnchanged =
     requireReason === (env.requireReason === true) && requireLink === (env.requireLink === true);
+  const unchanged = notesUnchanged && writeRole === savedRole;
 
   const save = async () => {
     setBusy(true);
     setError(undefined);
     try {
-      await api.setChangeNotes(project.key, env.key, { requireReason, requireLink });
+      if (writeRole !== savedRole) await api.setWriteRole(project.key, env.key, writeRole);
+      if (!notesUnchanged)
+        await api.setChangeNotes(project.key, env.key, { requireReason, requireLink });
       toast(`Saved the change rules for ${env.name}.`);
       reload();
       onClose();
@@ -233,9 +255,25 @@ function ChangeRulesDialog({ env, onClose }: { env: Env; onClose: () => void }) 
           <p>{error}</p>
         </div>
       )}
+      <div className="field">
+        <span className="small" style={{ fontWeight: 550 }} aria-hidden="true">
+          Who changes {env.name} directly
+        </span>
+        <Segmented
+          value={writeRole}
+          options={WRITE_ROLES}
+          onChange={setWriteRole}
+          label={`Who changes ${env.name} directly`}
+        />
+        <p className="hint">
+          {writeRole === 'admin'
+            ? 'Editors propose targeting and segment changes as change requests, which only admins approve and apply. The on and off switch, schedules and rollouts are for admins only.'
+            : 'Editors and admins change targeting, segments, schedules and rollouts directly.'}
+        </p>
+      </div>
       <p className="muted small">
-        Applies to targeting edits, the on and off switch, segments and scheduled changes in{' '}
-        {env.name}. A change request&rsquo;s title counts as its reason.
+        Reasons and links apply to targeting edits, the on and off switch, segments and scheduled
+        changes in {env.name}. A change request&rsquo;s title counts as its reason.
       </p>
       <Switch
         checked={requireReason}

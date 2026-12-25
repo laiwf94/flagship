@@ -21,6 +21,7 @@ import { newClause, newRuleId } from '../flags/rules';
 import { fullDate, slugify, timeAgo } from '../format';
 import { useResource } from '../hooks';
 import { useSession } from '../session';
+import { proposalReason, writeAccessOf, type WriteAccess } from '../writeAccess';
 import { useScope } from './Layout';
 
 const lines = (text: string) => [
@@ -36,7 +37,7 @@ export function Segments() {
   const { project, env, link } = useScope();
   const navigate = useNavigate();
   const envName = project.environments.find((e) => e.key === env)?.name ?? env;
-  const required = project.environments.find((e) => e.key === env)?.requiredApprovals ?? 0;
+  const access = writeAccessOf(project, env);
   const { can } = useSession();
   const list = useResource(() => api.segments(project.key, env), `${project.key}/${env}/segments`);
   const [editing, setEditing] = useState<SegmentView | 'new' | undefined>();
@@ -101,7 +102,7 @@ export function Segments() {
           env={env}
           segment={editing === 'new' ? undefined : editing}
           canEdit={can('editor')}
-          required={required}
+          access={access}
           policy={policyOf(project, env)}
           envName={envName}
           onProposed={(request) => {
@@ -126,7 +127,7 @@ function SegmentEditor({
   env,
   segment,
   canEdit,
-  required,
+  access,
   policy,
   envName,
   onClose,
@@ -137,8 +138,8 @@ function SegmentEditor({
   env: string;
   segment: SegmentView | undefined;
   canEdit: boolean;
-  /** Approvals the environment needs; above 0, edits become change requests. */
-  required: number;
+  /** Who may change the environment directly; otherwise edits become change requests. */
+  access: WriteAccess;
   /** What the environment asks each change to carry. */
   policy: NotePolicy;
   envName: string;
@@ -146,7 +147,7 @@ function SegmentEditor({
   onChanged: () => void;
   onProposed: (request: ChangeRequest) => void;
 }) {
-  const guarded = required > 0;
+  const guarded = access.proposeOnly;
   const toast = useToast();
   const [name, setName] = useState(segment?.name ?? '');
   const [key, setKey] = useState(segment?.key ?? '');
@@ -352,10 +353,7 @@ function SegmentEditor({
         <form id="segment-form" className="form-grid" onSubmit={(e) => void submit(e)} noValidate>
           {guarded && canEdit && (
             <div className="banner banner-info" role="status">
-              <p>
-                {envName} is protected: saving opens a change request that needs {required}{' '}
-                {required === 1 ? 'approval' : 'approvals'} before it goes live.
-              </p>
+              <p>{proposalReason(access, envName, 'saving')}</p>
             </div>
           )}
           {failure !== undefined && (

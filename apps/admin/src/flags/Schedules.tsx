@@ -11,6 +11,8 @@ import {
 } from '../changeNote';
 import { NoteFields } from '../components/NoteFields';
 import { useScope } from '../pages/Layout';
+import { writeAccessOf } from '../writeAccess';
+import { WriteRoleNote } from '../components/WriteRoleNote';
 import { Dialog } from '../components/dialog';
 import { useToast } from '../components/toast';
 import {
@@ -59,7 +61,7 @@ export function Schedules({
   flag,
   env,
   envName,
-  canEdit,
+  canEdit: allowed,
 }: {
   project: string;
   flag: FlagDetail;
@@ -69,6 +71,10 @@ export function Schedules({
 }) {
   const toast = useToast();
   const { project: scopeProject } = useScope();
+  // Below the environment's write role there is no change request for these,
+  // so they stay read-only.
+  const access = writeAccessOf(scopeProject, env);
+  const canEdit = allowed && !access.restricted;
   const list = useResource(
     () => api.schedules(project, flag.key, env),
     `${project}/${flag.key}/${env}`,
@@ -93,6 +99,9 @@ export function Schedules({
         ) : undefined
       }
     >
+      {allowed && access.restricted && !flag.archived && (
+        <WriteRoleNote access={access} envName={envName} what="Scheduled changes" />
+      )}
       {list.error !== undefined ? (
         <ErrorState message={list.error.message} onRetry={list.reload} />
       ) : list.data === undefined ? (

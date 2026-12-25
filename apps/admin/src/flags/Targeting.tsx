@@ -21,6 +21,7 @@ import { RuleEditor } from './RuleEditor';
 import { newRule } from './rules';
 import { ServeEditor } from './ServeEditor';
 import { useScope } from '../pages/Layout';
+import { proposalReason, writeAccessOf, writersOf } from '../writeAccess';
 
 function envOf(flag: FlagDetail, env: string) {
   const c = flag.environments[env];
@@ -109,9 +110,12 @@ export function Targeting({
   const navigate = useNavigate();
   const { project: scopeProject, link } = useScope();
   const fieldId = useId();
-  // A protected environment takes targeting changes only through a change request.
-  const required = scopeProject.environments.find((e) => e.key === env)?.requiredApprovals ?? 0;
-  const guarded = required > 0;
+  // A protected environment, or one whose write role the user is below, takes
+  // targeting changes only through a change request.
+  const access = writeAccessOf(scopeProject, env);
+  const guarded = access.proposeOnly;
+  // Below the write role even the on and off switch is someone else's.
+  const toggleable = canToggle && !access.restricted;
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   // Reason and ticket link for the save, the change request or the kill switch.
@@ -300,9 +304,18 @@ export function Targeting({
           <div className="banner banner-info" role="status">
             <Icon name="diff" />
             <p>
-              {envName} is protected: targeting changes need {required}{' '}
-              {required === 1 ? 'approval' : 'approvals'} through a change request. The on and off
-              switch still works straight away, for incidents.{' '}
+              {access.restricted ? (
+                <>
+                  {proposalReason(access, envName, 'saving targeting')} The on and off switch is for{' '}
+                  {writersOf(access.writeRole)} only.{' '}
+                </>
+              ) : (
+                <>
+                  {envName} is protected: targeting changes need {access.required}{' '}
+                  {access.required === 1 ? 'approval' : 'approvals'} through a change request. The
+                  on and off switch still works straight away, for incidents.{' '}
+                </>
+              )}
               <Link to={`${link('change-requests')}?flag=${encodeURIComponent(flag.key)}`}>
                 Change requests for this flag
               </Link>
@@ -312,7 +325,7 @@ export function Targeting({
         <Card>
           <Switch
             checked={draft.enabled}
-            disabled={!canToggle || busy}
+            disabled={!toggleable || busy}
             onChange={(next) => {
               setNoteErrors({});
               setConfirmKill(next);

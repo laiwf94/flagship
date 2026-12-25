@@ -5,6 +5,7 @@ import { Button, EmptyState, ErrorState, Loading, Segmented } from '../component
 import { fullDate, timeAgo } from '../format';
 import { useResource } from '../hooks';
 import { ChangeRequestStatus } from './ChangeRequest';
+import { writeAccessOf, writersOf } from '../writeAccess';
 import { useScope } from './Layout';
 
 const STATUSES: { value: Status; label: string }[] = [
@@ -20,7 +21,8 @@ export function ChangeRequests() {
   const { project, env, link } = useScope();
   const [params, setParams] = useSearchParams();
   const envName = project.environments.find((e) => e.key === env)?.name ?? env;
-  const required = project.environments.find((e) => e.key === env)?.requiredApprovals ?? 0;
+  const access = writeAccessOf(project, env);
+  const required = access.required;
   const status: Status = STATUSES.some((s) => s.value === params.get('status'))
     ? (params.get('status') as Status)
     : 'open';
@@ -55,9 +57,11 @@ export function ChangeRequests() {
         <div>
           <h1>Change requests</h1>
           <p className="muted">
-            {required > 0
-              ? `Targeting and segment changes in ${envName} need ${required} ${required === 1 ? 'approval' : 'approvals'} before they go live.`
-              : `${envName} takes changes directly; change requests are optional here.`}
+            {access.restricted
+              ? `Only ${writersOf(access.writeRole)} change ${envName} directly: your targeting and segment changes come here for them to approve and apply.`
+              : required > 0
+                ? `Targeting and segment changes in ${envName} need ${required} ${required === 1 ? 'approval' : 'approvals'} before they go live.`
+                : `${envName} takes changes directly; change requests are optional here.`}
           </p>
         </div>
       </div>

@@ -12,6 +12,7 @@ import { RolloutPreview } from '../flags/RolloutPreview';
 import { fullDate, timeAgo } from '../format';
 import { useResource } from '../hooks';
 import { useSession } from '../session';
+import { writeAccessOf, writersOf } from '../writeAccess';
 import { useScope } from './Layout';
 
 const STATUS: Record<Request['status'], { tone: Tone; label: string }> = {
@@ -104,6 +105,10 @@ function Review({
       : `/p/${project.key}/${r.environment}/segments`;
   const mine = user !== null && r.authorId === user.id;
   const editor = can('editor');
+  // Approving and applying stand in for a direct write, so they belong to
+  // those at or above the environment's write role.
+  const access = writeAccessOf(project, r.environment);
+  const holder = editor && !access.restricted;
   const open = r.status === 'open';
   const blocker = applyBlocker(r);
 
@@ -266,7 +271,9 @@ function Review({
           <Decision
             request={r}
             blocker={blocker}
-            canApply={editor && open}
+            canApply={holder && open}
+            restrictedTo={editor && access.restricted ? writersOf(access.writeRole) : undefined}
+            envName={envName}
             canClose={open && (mine || can('admin'))}
             busy={busy}
             onApply={() =>
@@ -284,6 +291,8 @@ function Review({
           <Discussion
             request={r}
             canReview={editor && open}
+            canApprove={holder}
+            approvers={writersOf(access.writeRole)}
             mine={mine}
             busy={busy}
             onReview={(decision, body) =>
@@ -341,6 +350,8 @@ function Decision({
   request: r,
   blocker,
   canApply,
+  restrictedTo,
+  envName,
   canClose,
   busy,
   onApply,
@@ -349,6 +360,9 @@ function Decision({
   request: Request;
   blocker: string | undefined;
   canApply: boolean;
+  /** Set below the write role: who approves and applies here instead. */
+  restrictedTo: string | undefined;
+  envName: string;
   canClose: boolean;
   busy: string | undefined;
   onApply: () => void;
@@ -398,6 +412,11 @@ function Decision({
             {blocker}
           </p>
         )}
+        {r.status === 'open' && restrictedTo !== undefined && (
+          <p className="hint">
+            Only {restrictedTo} change {envName} directly, so one of them approves and applies this.
+          </p>
+        )}
       </div>
     </Card>
   );
@@ -406,12 +425,18 @@ function Decision({
 function Discussion({
   request: r,
   canReview,
+  canApprove,
+  approvers,
   mine,
   busy,
   onReview,
 }: {
   request: Request;
   canReview: boolean;
+  /** At or above the environment's write role, where an approval counts. */
+  canApprove: boolean;
+  /** Who may approve when the user may not, like "admins". */
+  approvers: string;
   mine: boolean;
   busy: string | undefined;
   onReview: (decision: Review['decision'], body: string) => Promise<boolean>;
@@ -477,7 +502,9 @@ function Discussion({
               <p className="hint" id={`${id}-h`}>
                 {mine
                   ? 'You can comment on your own change request, but someone else has to approve it.'
-                  : 'Optional for approvals. Requesting changes blocks applying until you approve.'}
+                  : canApprove
+                    ? 'Optional for approvals. Requesting changes blocks applying until you approve.'
+                    : `Only ${approvers} approve here. Requesting changes blocks applying until the request is revised.`}
               </p>
             )}
           </div>
@@ -501,16 +528,18 @@ function Discussion({
                 >
                   Request changes
                 </Button>
-                <Button
-                  variant="primary"
-                  icon="check"
-                  busy={busy === 'approve'}
-                  onClick={() => {
-                    send('approve');
-                  }}
-                >
-                  Approve
-                </Button>
+                {canApprove && (
+                  <Button
+                    variant="primary"
+                    icon="check"
+                    busy={busy === 'approve'}
+                    onClick={() => {
+                      send('approve');
+                    }}
+                  >
+                    Approve
+                  </Button>
+                )}
               </>
             )}
           </div>

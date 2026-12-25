@@ -43,6 +43,8 @@ import {
 import { fullDate, percent, timeAgo } from '../format';
 import { useResource } from '../hooks';
 import { useScope } from '../pages/Layout';
+import { writeAccessOf } from '../writeAccess';
+import { WriteRoleNote } from '../components/WriteRoleNote';
 
 /** A plan step as typed into the editor: a percentage and a hold in minutes. */
 export interface StepDraft {
@@ -303,7 +305,7 @@ export function RolloutPlan({
   flag,
   env,
   envName,
-  canEdit,
+  canEdit: allowed,
   onChanged,
 }: {
   project: string;
@@ -317,6 +319,10 @@ export function RolloutPlan({
   const toast = useToast();
   const { project: scopeProject } = useScope();
   const policy = policyOf(scopeProject, env);
+  // Below the environment's write role there is no change request for these,
+  // so they stay read-only.
+  const access = writeAccessOf(scopeProject, env);
+  const canEdit = allowed && !access.restricted;
   const list = useResource(
     () => api.rolloutPlans(project, flag.key, env),
     `${project}/${flag.key}/${env}`,
@@ -365,6 +371,9 @@ export function RolloutPlan({
         ) : undefined
       }
     >
+      {allowed && access.restricted && !flag.archived && (
+        <WriteRoleNote access={access} envName={envName} what="Rollouts" />
+      )}
       {list.error !== undefined ? (
         <ErrorState message={list.error.message} onRetry={list.reload} />
       ) : list.data === undefined ? (

@@ -1261,6 +1261,15 @@ whether this caller, through its token when it used one, may edit targeting ther
 `canWrite` is false, as it does in protected environments. The setting is in exports when it is
 `admin`.
 
+The admin UI goes by `canWrite` too, so it agrees with the server, project grants included. Admins
+set the write role in Settings, under an environment's change rules ("Admins only" or "Editors and
+admins"), and the environment list shows "Admins change directly". Below the write role, saving
+targeting or a segment and restoring a targeting or segment entry open a change request, and the
+banner says who approves it. The on and off switch is disabled, and schedules and rollouts are
+read-only with a note, since none of them has a change request. On a change request, Approve and
+Apply change are offered only to holders. Others can still comment and request changes, and the
+page says who approves and applies instead.
+
 ## Single sign-on (OIDC)
 
 With `FLAGSHIP_OIDC_ISSUER`, `FLAGSHIP_OIDC_CLIENT_ID` and `FLAGSHIP_OIDC_REDIRECT_URL` set, people
