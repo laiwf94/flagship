@@ -1232,6 +1232,35 @@ ignored its project would disagree. Property tests on `decide` check that raisin
 refuses something, that a token never allows what its owner's session wouldn't, and that a
 grant is never consulted outside a project.
 
+### Environment write roles
+
+An environment can say who may change it directly: `write_role`, `editor` (the default, which
+restricts nothing, since every write needs editor) or `admin`, set by admins with
+`PUT .../environments/:env/write-role` and audited as `environment.write_role`. Routes that change
+one environment's live state declare `environmentWrite` (targeting, the kill switch, scheduled
+changes, rollout plans and segment writes), and `decide` raises their least role to the
+environment's write role. A user who has the route's role but not the write role gets `403` with
+"changes in production need the admin role; propose a change request instead". The write role is
+read only for those routes and only for someone who isn't an admin everywhere, one indexed query,
+and on each request like grants, so a change applies to the next request.
+
+It combines with change requests instead of replacing them. Editors still propose there, comment
+and request changes, but an approval stands in for a direct write, so approving and applying ask
+the policy for the write role in the request's environment (`authorizeWrite`), and so do restores:
+below the write role a restore opens a change request, as in a protected environment. With
+`required_approvals` above zero as well, nobody writes directly and the approvals that count come
+from holders of the write role. An approval counts if the approver could give it when they did;
+raising the write role later does not withdraw it, but applying still needs a holder. The kill
+switch is a direct write too: an environment restricted to admins is one where only admins act in
+an incident. Changes the scheduler makes (scheduled changes, rollout steps) ran the check when they
+were created.
+
+`GET /api/projects` and `GET /api/projects/:p` list each environment's `writeRole` and `canWrite`:
+whether this caller, through its token when it used one, may edit targeting there directly, as
+`decide` answers for a targeting edit. `flagship apply` proposes a change request wherever
+`canWrite` is false, as it does in protected environments. The setting is in exports when it is
+`admin`.
+
 ## Single sign-on (OIDC)
 
 With `FLAGSHIP_OIDC_ISSUER`, `FLAGSHIP_OIDC_CLIENT_ID` and `FLAGSHIP_OIDC_REDIRECT_URL` set, people
@@ -1586,6 +1615,8 @@ ruleset when proposed, rebased and applied.
 - **Rebase** writes the merge as a new revision on the live base when there are no conflicts.
   Approvals of the old revision no longer count, so the merged result is reviewed again.
 - **Close**: the author or an admin can close an open request without applying it.
+- **Write roles**: in an environment with a write role, only its holders approve and apply (see
+  [Environment write roles](#environment-write-roles)); anyone with editor proposes.
 
 Every step is in the target's audit history (`flag.change_request.open` or
 `segment.change_request.open`, then `.approve`, `.request_changes`, `.apply`, `.rebase`,

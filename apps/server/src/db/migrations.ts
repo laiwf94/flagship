@@ -878,4 +878,10 @@ export const migrations: Record<string, Migration> = {
     )`,
     `CREATE INDEX project_roles_project_idx ON project_roles (project_id)`,
   ]),
+  '026_environment_write_role': statements([
+    // The least role that may change an environment directly. Anyone below it
+    // goes through a change request that someone holding it approves and applies.
+    `ALTER TABLE environments ADD COLUMN write_role text NOT NULL DEFAULT 'editor'
+      CHECK (write_role IN ('editor', 'admin'))`,
+  ]),
 };

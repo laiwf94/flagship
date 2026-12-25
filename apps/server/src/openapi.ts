@@ -97,6 +97,7 @@ interface CatalogRoute {
   sessionOnly: boolean;
   scope: Scope | undefined;
   role: Role | undefined;
+  environmentWrite: boolean;
 }
 
 interface RouteLike {
@@ -163,6 +164,7 @@ export class ApiCatalog {
       sessionOnly?: boolean;
       scope?: Scope;
       role?: Role;
+      environmentWrite?: boolean;
     };
     const label = `${methods.join(',')} ${route.url}`;
     const doc = config.openapi;
@@ -191,6 +193,7 @@ export class ApiCatalog {
       sessionOnly: config.sessionOnly === true,
       scope: config.scope,
       role: config.role,
+      environmentWrite: config.environmentWrite === true,
     });
   };
 
@@ -202,6 +205,7 @@ export class ApiCatalog {
     sessionOnly: boolean;
     scope: Scope | undefined;
     role: Role | undefined;
+    environmentWrite: boolean;
   }[] {
     return this.routes.map((r) => ({
       method: r.method,
@@ -210,6 +214,7 @@ export class ApiCatalog {
       sessionOnly: r.sessionOnly,
       scope: r.scope,
       role: r.role,
+      environmentWrite: r.environmentWrite,
     }));
   }
 
@@ -285,6 +290,7 @@ export class ApiCatalog {
         security: securityOf(r),
         ...(r.scope === undefined ? {} : { 'x-flagship-scope': r.scope }),
         'x-flagship-role': r.public ? 'none' : (r.role ?? 'viewer'),
+        ...(r.environmentWrite ? { 'x-flagship-environment-write': true } : {}),
       };
       (paths[r.path] ??= {})[r.method.toLowerCase()] = operation;
     });

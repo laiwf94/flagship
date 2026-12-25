@@ -3,7 +3,7 @@ import type { LightMyRequestResponse } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { testApp, type TestApp } from '../../test/app.js';
 import { addUser, PASSWORD, signIn, type Client } from '../../test/session.js';
-import { decide, needsGrant, type TokenLimits } from '../auth/policy.js';
+import { decide, needsGrant, needsWriteRole, type TokenLimits } from '../auth/policy.js';
 import { SCOPE_ROLE, SCOPES, type Scope } from '../auth/scopes.js';
 import type { Role } from '../db/schema.js';
 
@@ -243,7 +243,9 @@ describe('project roles', () => {
  * the wrong role, or ignored the project would disagree somewhere here.
  */
 describe('the policy, route by route', () => {
-  const POLICY_REASON = /^(this needs the|this token|API tokens cannot)/;
+  const POLICY_REASON = /^(this needs the|this token|API tokens cannot|changes in )/;
+  // Production in alpha is changed directly only by admins; beta keeps the default.
+  const WRITE_ROLES: Record<string, Role> = { alpha: 'admin', beta: 'editor' };
 
   function fill(path: string, project: string): string {
     const values: Record<string, string> = {
@@ -284,6 +286,10 @@ describe('the policy, route by route', () => {
   }
 
   it('answers every operation as decide says, for every principal', async () => {
+    const restricted = await root.request('PUT', `${A}/environments/production/write-role`, {
+      writeRole: 'admin',
+    });
+    expect(restricted.statusCode, restricted.body).toBe(200);
     const editorScopes = SCOPES.filter((s) => SCOPE_ROLE[s] !== 'admin');
     const readScopes = SCOPES.filter((s) => s.endsWith(':read') && SCOPE_ROLE[s] === 'viewer');
     // Sessions and tokens; tokens act for an owner whose grant is the session's.
@@ -341,6 +347,7 @@ describe('the policy, route by route', () => {
     const disagreements: string[] = [];
     let allowed = 0;
     let denied = 0;
+    let restrictedRefusals = 0;
     for (const route of routes) {
       const inProject = route.path.includes('{project}');
       for (const project of inProject ? ['alpha', 'beta'] : [undefined]) {
@@ -352,9 +359,11 @@ describe('the policy, route by route', () => {
             role: p.role,
             token: p.token,
           };
+          const writeRole = needsWriteRole(input) ? WRITE_ROLES[project ?? ''] : undefined;
+          const withWriteRole = { ...input, writeRole };
           const expected = decide({
-            ...input,
-            grant: needsGrant(input) ? (p.grants[project ?? ''] ?? null) : undefined,
+            ...withWriteRole,
+            grant: needsGrant(withWriteRole) ? (p.grants[project ?? ''] ?? null) : undefined,
           });
           const url = fill(route.path, project ?? '');
           const method = route.method as 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -373,6 +382,7 @@ describe('the policy, route by route', () => {
             if (refused || res.statusCode === 401) disagreements.push(`refused ${label}`);
           } else {
             denied++;
+            if (expected.reason.startsWith('changes in ')) restrictedRefusals++;
             if (!refused || message(res) !== expected.reason) {
               disagreements.push(`allowed ${label}; expected "${expected.reason}"`);
             }
@@ -384,6 +394,8 @@ describe('the policy, route by route', () => {
       }
     }
     expect(disagreements).toEqual([]);
+    // The write role decided some answers on its own: enough for the route, not for production.
+    expect(restrictedRefusals).toBeGreaterThan(20);
     // Both outcomes are exercised widely, so neither side can pass vacuously.
     expect(allowed).toBeGreaterThan(200);
     expect(denied).toBeGreaterThan(200);

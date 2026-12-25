@@ -89,6 +89,7 @@ interface Metadata {
 
 interface EnvironmentInfo {
   key: string;
+  /** Targeting there goes through change requests: protected, or below its write role. */
   protected: boolean;
 }
 
@@ -390,12 +391,14 @@ function notFound(e: unknown): boolean {
 
 /** Reads what the plan needs from the server: environments, the named flags, orphans, rulesets. */
 export async function gather(ctx: Context, file: FlagsFile, project: string): Promise<LiveState> {
-  const p = await ctx.call<{ environments: { key: string; requiredApprovals: number }[] }>((c) =>
-    c.getProject({ path: { project } }),
-  );
+  const p = await ctx.call<{
+    environments: { key: string; requiredApprovals: number; canWrite?: boolean }[];
+  }>((c) => c.getProject({ path: { project } }));
+  // Below an environment's write role, targeting is proposed like in a
+  // protected one. A server too old to say counts as writable.
   const environments = p.environments.map((e) => ({
     key: e.key,
-    protected: e.requiredApprovals > 0,
+    protected: e.requiredApprovals > 0 || e.canWrite === false,
   }));
   const first = environments[0];
   const summaries: FlagSummary[] = [];

@@ -471,4 +471,62 @@ describe('flags as code against the server', () => {
       'has no environment staging',
     );
   });
+
+  it('proposes targeting below an environment write role, as the token’s owner', async () => {
+    await root.setWriteRole({
+      path: { project: 'web', environment: 'development' },
+      body: { writeRole: 'admin' },
+    });
+    try {
+      const edToken = (await ed.createApiToken({
+        body: {
+          name: 'editor flags-as-code',
+          scopes: [
+            'flags:read',
+            'flags:write',
+            'projects:read',
+            'change-requests:read',
+            'change-requests:write',
+          ],
+          project: 'web',
+          expiresInDays: 1,
+        },
+      })) as { secret: string };
+      file('gated.yaml', [
+        'version: 1',
+        'project: web',
+        'source: gated-repo/flags.yaml',
+        'flags:',
+        '  gated:',
+        '    name: Gated',
+        '    environments:',
+        '      development:',
+        '        enabled: true',
+        '        fallthrough: on',
+      ]);
+      // The admin's token writes development directly; the editor's proposes.
+      expect((await ok(['plan', 'gated.yaml'])).stdout).not.toContain('as a change request');
+      const asEditor = { ...env };
+      env = { ...env, FLAGSHIP_TOKEN: edToken.secret };
+      try {
+        expect((await ok(['plan', 'gated.yaml'])).stdout).toContain(
+          'development as a change request:',
+        );
+        const applied = await ok(['apply', 'gated.yaml', '--json']);
+        expect(applied.json().applied.map((a: { step: string }) => a.step)).toEqual([
+          'create',
+          'change-request',
+          'record',
+        ]);
+      } finally {
+        env = asEditor;
+      }
+      expect((await flag('gated')).environments.development.enabled).toBe(false);
+    } finally {
+      await root.setWriteRole({
+        path: { project: 'web', environment: 'development' },
+        body: { writeRole: 'editor' },
+      });
+    }
+  });
 });

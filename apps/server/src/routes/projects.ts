@@ -2,6 +2,7 @@ import { Readable } from 'node:stream';
 import { keySchema } from '@flagship/core';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { withWriteAccess } from '../auth/guard.js';
 import type { Context } from '../context.js';
 import { parse } from '../errors.js';
 import { createApiKey, listApiKeys, revokeApiKey } from '../services/apikeys.js';
@@ -14,6 +15,7 @@ import {
   listProjects,
   setChangeNotes,
   setRequiredApprovals,
+  setWriteRole,
 } from '../services/projects.js';
 import {
   exportDocumentSchema,
@@ -39,6 +41,7 @@ const changeNotesInput = z.strictObject({
   requireReason: z.boolean(),
   requireLink: z.boolean(),
 });
+const writeRoleInput = z.strictObject({ writeRole: z.enum(['editor', 'admin']) });
 const keyInput = z.strictObject({ kind: z.enum(['server', 'client']), name });
 
 export const projectParams = z.object({ project: keySchema });
@@ -59,8 +62,8 @@ export function projectRoutes(ctx: Context) {
     api.get(
       '/projects',
       { config: { scope: 'projects:read', openapi: op('listProjects', 'List projects') } },
-      async () => ({
-        projects: await listProjects(ctx.db),
+      async (request) => ({
+        projects: await withWriteAccess(ctx, request, await listProjects(ctx.db)),
       }),
     );
 
@@ -76,7 +79,8 @@ export function projectRoutes(ctx: Context) {
       },
       async (request) => {
         const { project } = parse(projectParams, request.params, 'path');
-        return getProjectView(ctx.db, project);
+        const [view] = await withWriteAccess(ctx, request, [await getProjectView(ctx.db, project)]);
+        return view;
       },
     );
 
@@ -214,6 +218,27 @@ export function projectRoutes(ctx: Context) {
         const env = await environment(request.params);
         const body = parse(changeNotesInput, request.body, 'change note settings');
         return setChangeNotes(ctx.db, env, body, user);
+      },
+    );
+
+    api.put(
+      '/projects/:project/environments/:environment/write-role',
+      {
+        config: {
+          role: 'admin',
+          scope: 'projects:write',
+          openapi: op(
+            'setWriteRole',
+            'Set the least role that may change an environment without a change request',
+            { params: envParams, body: writeRoleInput },
+          ),
+        },
+      },
+      async (request) => {
+        const user = actorOf(request);
+        const env = await environment(request.params);
+        const body = parse(writeRoleInput, request.body, 'write role');
+        return setWriteRole(ctx.db, env, body.writeRole, user);
       },
     );
 

@@ -6,6 +6,8 @@ type UpdatedAt = ColumnType<Date, never, Date>;
 type Json<T> = ColumnType<T, string, string>;
 
 export type Role = 'viewer' | 'editor' | 'admin';
+/** Roles that can be required for direct writes to an environment; every write already needs editor. */
+export type WriteRole = 'editor' | 'admin';
 export type KeyKind = 'server' | 'client';
 export type ScheduleStatus = 'pending' | 'applied' | 'failed' | 'cancelled';
 export type RolloutStatus =
@@ -77,6 +79,8 @@ export interface EnvironmentsTable {
   require_reason: Generated<boolean>;
   /** Every change here must give a ticket link. */
   require_link: Generated<boolean>;
+  /** The least role that may change this environment directly; others propose change requests. */
+  write_role: Generated<WriteRole>;
   created_at: CreatedAt;
 }
 

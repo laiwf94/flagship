@@ -2,9 +2,20 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Context } from '../context.js';
 import type { Role } from '../db/schema.js';
 import { AppError } from '../errors.js';
-import { projectRoleOf } from '../services/projectRoles.js';
+import { projectRoleOf, projectRolesOf } from '../services/projectRoles.js';
+import {
+  environmentWriteRole,
+  type EnvironmentSettings,
+  type ProjectView,
+} from '../services/projects.js';
 import { safeEqual } from '../util.js';
-import { decide, needsGrant, type RoutePolicy, type TokenLimits } from './policy.js';
+import {
+  decide,
+  needsGrant,
+  needsWriteRole,
+  type RoutePolicy,
+  type TokenLimits,
+} from './policy.js';
 import type { Scope } from './scopes.js';
 import { resolveSession, SESSION_COOKIE, type SessionUser } from './sessions.js';
 
@@ -27,6 +38,11 @@ declare module 'fastify' {
     scope?: Scope;
     /** Route that API tokens can never use (sessions, users, tokens themselves). */
     sessionOnly?: boolean;
+    /**
+     * Route that changes its `:environment` directly, so it also needs the
+     * environment's write role.
+     */
+    environmentWrite?: boolean;
   }
 }
 
@@ -77,9 +93,11 @@ function param(request: FastifyRequest, name: string): string | undefined {
 
 /**
  * Asks the policy whether `user` (through `token`, when given) may use the
- * request's route, looking up their grant in the route's project only when
- * their role everywhere falls short. Returns the role that applies, or throws
- * permission_denied with the policy's reason.
+ * request's route, looking up the environment's write role only when the
+ * route writes to it, and their grant in the route's project only when their
+ * role everywhere falls short. Returns the role that applies, or throws
+ * permission_denied with the policy's reason. `environment` stands in for the
+ * route's own `:environment`, for a handler that acts on another one.
  */
 export async function authorize(
   ctx: Pick<Context, 'db'>,
@@ -87,21 +105,37 @@ export async function authorize(
   user: SessionUser,
   token?: TokenLimits,
   route: RoutePolicy = request.routeOptions.config,
+  environment: string | undefined = param(request, 'environment'),
 ): Promise<Role> {
   const input = {
     route,
     project: param(request, 'project'),
-    environment: param(request, 'environment'),
+    environment,
     role: user.role,
     token,
   };
+  const writeRole =
+    needsWriteRole(input) && input.project !== undefined && environment !== undefined
+      ? await environmentWriteRole(ctx.db, input.project, environment)
+      : undefined;
+  const withWriteRole = { ...input, writeRole };
   const grant =
-    needsGrant(input) && input.project !== undefined
+    needsGrant(withWriteRole) && input.project !== undefined
       ? await projectRoleOf(ctx.db, user.id, input.project)
       : undefined;
-  const decision = decide({ ...input, grant });
+  const decision = decide({ ...withWriteRole, grant });
   if (!decision.allow) throw new AppError('permission_denied', decision.reason);
   return decision.role;
+}
+
+async function allowed(check: () => Promise<unknown>): Promise<boolean> {
+  try {
+    await check();
+    return true;
+  } catch (err) {
+    if (err instanceof AppError && err.code === 'permission_denied') return false;
+    throw err;
+  }
 }
 
 /**
@@ -115,16 +149,75 @@ export async function allows(
   role: Role,
 ): Promise<boolean> {
   const user = currentUser(request);
-  try {
-    await authorize(ctx, request, user, request.apiToken?.limits, {
+  return allowed(() =>
+    authorize(ctx, request, user, request.apiToken?.limits, {
       ...request.routeOptions.config,
       role,
-    });
-    return true;
-  } catch (err) {
-    if (err instanceof AppError && err.code === 'permission_denied') return false;
-    throw err;
-  }
+    }),
+  );
+}
+
+/**
+ * Throws permission_denied unless the request's user may change `environment`
+ * of the route's project directly, as a route declaring `environmentWrite`
+ * would ask: for a handler whose route names no environment, such as applying
+ * a change request.
+ */
+export async function authorizeWrite(
+  ctx: Pick<Context, 'db'>,
+  request: FastifyRequest,
+  environment: string,
+): Promise<void> {
+  await authorize(
+    ctx,
+    request,
+    currentUser(request),
+    request.apiToken?.limits,
+    { ...request.routeOptions.config, environmentWrite: true },
+    environment,
+  );
+}
+
+/** Whether `authorizeWrite` would let the request through. */
+export async function mayWrite(
+  ctx: Pick<Context, 'db'>,
+  request: FastifyRequest,
+  environment: string,
+): Promise<boolean> {
+  return allowed(() => authorizeWrite(ctx, request, environment));
+}
+
+/** What a direct targeting edit declares; `canWrite` asks the policy about it. */
+const DIRECT_WRITE: RoutePolicy = { role: 'editor', scope: 'flags:write', environmentWrite: true };
+
+/**
+ * Adds to each environment whether the request's user (through its token, when
+ * it used one) may change targeting there directly, as the policy would decide
+ * for a targeting edit. Clients use it to propose a change request instead.
+ * Reads the user's grants at most once, however many projects are listed.
+ */
+export async function withWriteAccess(
+  ctx: Pick<Context, 'db'>,
+  request: FastifyRequest,
+  projects: ProjectView[],
+): Promise<(ProjectView & { environments: (EnvironmentSettings & { canWrite: boolean })[] })[]> {
+  const user = currentUser(request);
+  const grants = user.role === 'admin' ? {} : await projectRolesOf(ctx.db, user.id);
+  return projects.map((p) => ({
+    ...p,
+    environments: p.environments.map((e) => ({
+      ...e,
+      canWrite: decide({
+        route: DIRECT_WRITE,
+        project: p.key,
+        environment: e.key,
+        role: user.role,
+        grant: grants[p.key] ?? null,
+        writeRole: e.writeRole,
+        token: request.apiToken?.limits,
+      }).allow,
+    })),
+  }));
 }
 
 function bearer(request: FastifyRequest): string | undefined {

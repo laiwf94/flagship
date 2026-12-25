@@ -448,7 +448,8 @@ options.
 Flags can live in a YAML file in your repository instead of the console. `flagship plan` shows
 what the file would change, marking anything edited outside the file since the last apply as
 drift; `flagship apply` makes the server match, sending the version the plan read with every
-write, and proposes a change request (once) where an environment is protected. `flagship pull`
+write, and proposes a change request (once) where an environment is protected or the token's
+owner is below its write role. `flagship pull`
 writes existing flags out as a file to start from.
 
 ```yaml
@@ -602,6 +603,7 @@ Scopes: `flags`, `segments`, `change-requests` and `experiments` each `:read` an
 | `GET /api/projects/:p/audit/:id/restore?to=before\|after`                   | what restoring an entry would change, against what is live                                                 |
 | `POST /api/projects/:p/audit/:id/restore`                                   | restore it, or open a change request in a protected env                                                    |
 | `PUT /api/projects/:p/environments/:e/change-notes`                         | require a reason and/or ticket link on every change (admin)                                                |
+| `PUT /api/projects/:p/environments/:e/write-role`                           | `{"writeRole": "admin"}`: only admins change it directly; editors propose change requests (admin)          |
 | `GET/POST/PATCH/DELETE /api/projects/:p/webhooks[/:id]`                     | signed webhooks for change events; the secret is shown once (admin, needs a secret key)                    |
 | `POST /api/projects/:p/webhooks/:id/secret`                                 | rotate the signing secret; the old one also signs for 24 hours (admin)                                     |
 | `GET /api/projects/:p/webhooks/:id/deliveries?status=&event=&cursor=`       | the delivery log, newest first, keyset-paged (admin)                                                       |

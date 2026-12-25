@@ -1001,7 +1001,8 @@
         },
         "security": [{ "session": [], "csrf": [] }, { "token": ["segments:write"] }],
         "x-flagship-scope": "segments:write",
-        "x-flagship-role": "editor"
+        "x-flagship-role": "editor",
+        "x-flagship-environment-write": true
       }
     },
     "/projects/{project}/environments/{environment}/segments/{segment}": {
@@ -1079,7 +1080,8 @@
         },
         "security": [{ "session": [], "csrf": [] }, { "token": ["segments:write"] }],
         "x-flagship-scope": "segments:write",
-        "x-flagship-role": "editor"
+        "x-flagship-role": "editor",
+        "x-flagship-environment-write": true
       },
       "delete": {
         "operationId": "deleteSegment",
@@ -1117,7 +1119,8 @@
         },
         "security": [{ "session": [], "csrf": [] }, { "token": ["segments:write"] }],
         "x-flagship-scope": "segments:write",
-        "x-flagship-role": "editor"
+        "x-flagship-role": "editor",
+        "x-flagship-environment-write": true
       }
     },
     "/projects/{project}/environments/{environment}/segments/{segment}/change-requests": {
@@ -1194,6 +1197,43 @@
         "security": [{ "session": [] }, { "token": ["flags:read"] }],
         "x-flagship-scope": "flags:read",
         "x-flagship-role": "viewer"
+      }
+    },
+    "/projects/{project}/environments/{environment}/write-role": {
+      "put": {
+        "operationId": "setWriteRole",
+        "summary": "Set the least role that may change an environment without a change request",
+        "tags": ["projects"],
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Key" }
+          },
+          {
+            "name": "environment",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Key" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/SetWriteRoleBody" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        },
+        "security": [{ "session": [], "csrf": [] }, { "token": ["projects:write"] }],
+        "x-flagship-scope": "projects:write",
+        "x-flagship-role": "admin"
       }
     },
     "/projects/{project}/experiments": {
@@ -1668,7 +1708,8 @@
         },
         "security": [{ "session": [], "csrf": [] }, { "token": ["flags:write"] }],
         "x-flagship-scope": "flags:write",
-        "x-flagship-role": "editor"
+        "x-flagship-role": "editor",
+        "x-flagship-environment-write": true
       }
     },
     "/projects/{project}/flags/{flag}/environments/{environment}/change-requests": {
@@ -1756,7 +1797,8 @@
         },
         "security": [{ "session": [], "csrf": [] }, { "token": ["flags:write"] }],
         "x-flagship-scope": "flags:write",
-        "x-flagship-role": "editor"
+        "x-flagship-role": "editor",
+        "x-flagship-environment-write": true
       }
     },
     "/projects/{project}/flags/{flag}/environments/{environment}/rollout-plans": {
@@ -1834,7 +1876,8 @@
         },
         "security": [{ "session": [], "csrf": [] }, { "token": ["flags:write"] }],
         "x-flagship-scope": "flags:write",
-        "x-flagship-role": "editor"
+        "x-flagship-role": "editor",
+        "x-flagship-environment-write": true
       }
     },
     "/projects/{project}/flags/{flag}/environments/{environment}/rollout-plans/{id}/guards": {
@@ -1934,7 +1977,8 @@
         },
         "security": [{ "session": [], "csrf": [] }, { "token": ["flags:write"] }],
         "x-flagship-scope": "flags:write",
-        "x-flagship-role": "editor"
+        "x-flagship-role": "editor",
+        "x-flagship-environment-write": true
       }
     },
     "/projects/{project}/flags/{flag}/environments/{environment}/schedules": {
@@ -2012,7 +2056,8 @@
         },
         "security": [{ "session": [], "csrf": [] }, { "token": ["flags:write"] }],
         "x-flagship-scope": "flags:write",
-        "x-flagship-role": "editor"
+        "x-flagship-role": "editor",
+        "x-flagship-environment-write": true
       }
     },
     "/projects/{project}/flags/{flag}/environments/{environment}/schedules/{id}": {
@@ -2059,7 +2104,8 @@
         },
         "security": [{ "session": [], "csrf": [] }, { "token": ["flags:write"] }],
         "x-flagship-scope": "flags:write",
-        "x-flagship-role": "editor"
+        "x-flagship-role": "editor",
+        "x-flagship-environment-write": true
       }
     },
     "/projects/{project}/flags/{flag}/exposures": {
@@ -3110,7 +3156,8 @@
                 "name": { "type": "string", "minLength": 1, "maxLength": 100 },
                 "requiredApprovals": { "type": "integer", "minimum": 0, "maximum": 5 },
                 "requireReason": { "type": "boolean" },
-                "requireLink": { "type": "boolean" }
+                "requireLink": { "type": "boolean" },
+                "writeRole": { "type": "string", "enum": ["editor", "admin"] }
               },
               "required": ["key", "name"],
               "additionalProperties": false
@@ -3618,6 +3665,12 @@
         "type": "object",
         "properties": { "requiredApprovals": { "type": "integer", "minimum": 0, "maximum": 5 } },
         "required": ["requiredApprovals"],
+        "additionalProperties": false
+      },
+      "SetWriteRoleBody": {
+        "type": "object",
+        "properties": { "writeRole": { "type": "string", "enum": ["editor", "admin"] } },
+        "required": ["writeRole"],
         "additionalProperties": false
       },
       "SignInBody": {

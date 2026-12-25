@@ -19,6 +19,7 @@ import { operations } from '../openapi.js';
 import { decodeCursor, searchAudit } from '../services/audit.js';
 import { exposureSummary } from '../services/exposures.js';
 import { planGuards } from '../services/guards.js';
+import { mayWrite } from '../auth/guard.js';
 import {
   archiveFlag,
   createFlag,
@@ -360,6 +361,7 @@ export function flagRoutes(ctx: Context) {
       {
         config: {
           role: 'editor',
+          environmentWrite: true,
           scope: 'flags:write',
           openapi: op('updateTargeting', "Replace a flag's targeting in one environment", {
             params: flagEnvParams,
@@ -380,6 +382,7 @@ export function flagRoutes(ctx: Context) {
       {
         config: {
           role: 'editor',
+          environmentWrite: true,
           scope: 'flags:write',
           openapi: op('setKillSwitch', 'Turn a flag on or off in one environment', {
             params: flagEnvParams,
@@ -418,6 +421,7 @@ export function flagRoutes(ctx: Context) {
       {
         config: {
           role: 'editor',
+          environmentWrite: true,
           scope: 'flags:write',
           openapi: op('createSchedule', 'Schedule a change to a flag', {
             params: flagEnvParams,
@@ -446,6 +450,7 @@ export function flagRoutes(ctx: Context) {
       {
         config: {
           role: 'editor',
+          environmentWrite: true,
           scope: 'flags:write',
           openapi: op('cancelSchedule', 'Cancel a scheduled change', { params: scheduleParams }),
         },
@@ -480,6 +485,7 @@ export function flagRoutes(ctx: Context) {
       {
         config: {
           role: 'editor',
+          environmentWrite: true,
           scope: 'flags:write',
           openapi: op('startRolloutPlan', 'Start a progressive rollout', {
             params: flagEnvParams,
@@ -528,6 +534,7 @@ export function flagRoutes(ctx: Context) {
       {
         config: {
           role: 'editor',
+          environmentWrite: true,
           scope: 'flags:write',
           openapi: op('changeRolloutPlan', 'Pause, resume or cancel a rollout plan', {
             params: planParams,
@@ -605,6 +612,7 @@ export function flagRoutes(ctx: Context) {
       {
         config: {
           role: 'editor',
+          environmentWrite: true,
           scope: 'segments:write',
           openapi: segmentOp('createSegment', 'Create a segment', {
             params: envParams,
@@ -643,6 +651,7 @@ export function flagRoutes(ctx: Context) {
       {
         config: {
           role: 'editor',
+          environmentWrite: true,
           scope: 'segments:write',
           openapi: segmentOp('updateSegment', 'Replace a segment', {
             params: segmentParams,
@@ -663,6 +672,7 @@ export function flagRoutes(ctx: Context) {
       {
         config: {
           role: 'editor',
+          environmentWrite: true,
           scope: 'segments:write',
           openapi: segmentOp('deleteSegment', 'Delete a segment no flag uses', {
             params: segmentParams,
@@ -749,7 +759,9 @@ export function flagRoutes(ctx: Context) {
       async (request, reply) => {
         const p = parse(entryParams, request.params, 'path');
         const body = parse(restoreInput, request.body, 'restore');
-        const result = await restoreEntry(await scope(request, p.project), p.id, body);
+        const result = await restoreEntry(await scope(request, p.project), p.id, body, (env) =>
+          mayWrite(ctx, request, env),
+        );
         return reply.status(result.outcome === 'proposed' ? 201 : 200).send(result);
       },
     );

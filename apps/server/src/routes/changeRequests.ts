@@ -1,12 +1,13 @@
 import { keySchema, prerequisiteSchema, ruleSchema, serveSchema, LIMITS } from '@flagship/core';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { allows } from '../auth/guard.js';
+import { allows, authorizeWrite } from '../auth/guard.js';
 import type { Context } from '../context.js';
 import { parse } from '../errors.js';
 import { operations } from '../openapi.js';
 import {
   applyChange,
+  changeRequestEnvironment,
   closeChange,
   getChangeRequest,
   listChangeRequests,
@@ -207,9 +208,17 @@ export function changeRequestRoutes(ctx: Context) {
       async (request, reply) => {
         const p = parse(requestParams, request.params, 'path');
         const body = parse(reviewInput, request.body, 'review');
-        return reply
-          .status(201)
-          .send(await reviewChange(await scope(request, p.project), p.id, body));
+        const s = await scope(request, p.project);
+        // An approval stands in for a direct write, so only those who may
+        // write there directly can give one.
+        if (body.decision === 'approve') {
+          await authorizeWrite(
+            ctx,
+            request,
+            await changeRequestEnvironment(ctx.db, s.project.id, p.id),
+          );
+        }
+        return reply.status(201).send(await reviewChange(s, p.id, body));
       },
     );
 
@@ -228,7 +237,13 @@ export function changeRequestRoutes(ctx: Context) {
       async (request) => {
         const p = parse(requestParams, request.params, 'path');
         const body = parse(revision, request.body, 'apply');
-        return applyChange(await scope(request, p.project), p.id, body);
+        const s = await scope(request, p.project);
+        await authorizeWrite(
+          ctx,
+          request,
+          await changeRequestEnvironment(ctx.db, s.project.id, p.id),
+        );
+        return applyChange(s, p.id, body);
       },
     );
 

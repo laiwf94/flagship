@@ -121,6 +121,8 @@ describe('protected environments', () => {
         requiredApprovals: 0,
         requireReason: false,
         requireLink: false,
+        writeRole: 'editor',
+        canWrite: false,
       },
       {
         key: 'production',
@@ -128,6 +130,8 @@ describe('protected environments', () => {
         requiredApprovals: 1,
         requireReason: false,
         requireLink: false,
+        writeRole: 'editor',
+        canWrite: false,
       },
     ]);
     const audit = await t.db
@@ -611,6 +615,8 @@ describe('change requests', () => {
       requiredApprovals: 1,
       requireReason: false,
       requireLink: false,
+      writeRole: 'editor',
+      canWrite: false,
     });
   });
 });

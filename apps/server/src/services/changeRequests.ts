@@ -443,6 +443,23 @@ async function viewOf(db: Db, r: RequestRow): Promise<ChangeRequestView> {
   return toView(r, reviews, live);
 }
 
+/** The key of the environment a request would change, without loading its state. */
+export async function changeRequestEnvironment(
+  db: Db,
+  projectId: string,
+  id: string,
+): Promise<string> {
+  const row = await db
+    .selectFrom('change_requests')
+    .innerJoin('environments', 'environments.id', 'change_requests.environment_id')
+    .select('environments.key')
+    .where('change_requests.id', '=', id)
+    .where('change_requests.project_id', '=', projectId)
+    .executeTakeFirst();
+  if (row === undefined) throw notFound(`change request ${id}`);
+  return row.key;
+}
+
 export async function getChangeRequest(
   db: Db,
   projectId: string,

@@ -148,6 +148,7 @@ export type ProjectExport = {
     requiredApprovals?: number;
     requireReason?: boolean;
     requireLink?: boolean;
+    writeRole?: 'editor' | 'admin';
   }[];
   flags: {
     key: Key;
@@ -345,6 +346,10 @@ export type SetProjectRoleBody = {
 
 export type SetRequiredApprovalsBody = {
   requiredApprovals: number;
+};
+
+export type SetWriteRoleBody = {
+  writeRole: 'editor' | 'admin';
 };
 
 export type SignInBody = {
@@ -813,6 +818,11 @@ export type SetRequiredApprovalsPath = {
   environment: Key;
 };
 
+export type SetWriteRolePath = {
+  project: Key;
+  environment: Key;
+};
+
 export type StartExperimentPath = {
   project: Key;
 };
@@ -1227,6 +1237,12 @@ export const OPERATIONS = {
   setRequiredApprovals: {
     method: 'PUT',
     path: '/projects/{project}/environments/{environment}/approvals',
+    params: ['project', 'environment'],
+    empty: false,
+  },
+  setWriteRole: {
+    method: 'PUT',
+    path: '/projects/{project}/environments/{environment}/write-role',
     params: ['project', 'environment'],
     empty: false,
   },
@@ -2093,6 +2109,17 @@ export abstract class AdminOperations {
     body: SetRequiredApprovalsBody;
   }): Promise<unknown> {
     return this.send(OPERATIONS.setRequiredApprovals, args);
+  }
+
+  /**
+   * Set the least role that may change an environment without a change request
+   *
+   * PUT /projects/{project}/environments/{environment}/write-role
+   *
+   * Token scope: projects:write.
+   */
+  setWriteRole(args: { path: SetWriteRolePath; body: SetWriteRoleBody }): Promise<unknown> {
+    return this.send(OPERATIONS.setWriteRole, args);
   }
 
   /**

@@ -6,6 +6,7 @@ import {
   decide,
   effectiveRole,
   needsGrant,
+  needsWriteRole,
   requiredRole,
   ROLES,
   type PolicyRequest,
@@ -126,11 +127,55 @@ describe('decide', () => {
     });
   });
 
+  it("raises a direct write to the environment's write role", () => {
+    const write = { scope: 'flags:write', role: 'editor', environmentWrite: true } as const;
+    const editor = base({ route: write, role: 'editor', grant: null, writeRole: 'admin' });
+    expect(decide(editor)).toEqual({
+      allow: false,
+      reason: 'changes in production need the admin role; propose a change request instead',
+    });
+    // Below the route's own role, the plain reason, whatever the environment asks.
+    expect(decide({ ...editor, role: 'viewer', grant: null })).toEqual({
+      allow: false,
+      reason: 'this needs the admin role',
+    });
+    // A project admin grant is enough, and an editor write role restricts nothing.
+    expect(decide({ ...editor, grant: 'admin' })).toEqual({ allow: true, role: 'admin' });
+    expect(decide({ ...editor, writeRole: 'editor' })).toEqual({ allow: true, role: 'editor' });
+    // Routes that don't write the environment directly ignore it: proposing a change request.
+    expect(
+      decide({ ...editor, route: { scope: 'change-requests:write', role: 'editor' } }),
+    ).toEqual({ allow: true, role: 'editor' });
+    // So does a route with no environment, even one declaring environmentWrite.
+    expect(decide({ ...editor, environment: undefined })).toEqual({ allow: true, role: 'editor' });
+    // A token is held to its owner's write role too.
+    expect(decide({ ...editor, token: allScopes })).toMatchObject({ allow: false });
+  });
+
+  it('looks the write role up only for direct writes by someone below admin', () => {
+    const write = { scope: 'flags:write', role: 'editor', environmentWrite: true } as const;
+    expect(needsWriteRole(base({ route: write, role: 'editor' }))).toBe(true);
+    expect(needsWriteRole(base({ route: write, role: 'viewer' }))).toBe(true);
+    expect(needsWriteRole(base({ route: write, role: 'admin' }))).toBe(false);
+    expect(needsWriteRole(base({ route: write, environment: undefined }))).toBe(false);
+    expect(needsWriteRole(base({ route: write, project: undefined }))).toBe(false);
+    expect(needsWriteRole(base({ route: { scope: 'flags:write', role: 'editor' } }))).toBe(false);
+    expect(() => decide(base({ route: write, role: 'editor', grant: undefined }))).toThrow(
+      /needsWriteRole/,
+    );
+    // The grant is needed when the write role, not the route, puts the role short.
+    expect(needsGrant(base({ route: write, role: 'editor', writeRole: 'admin' }))).toBe(true);
+    expect(needsGrant(base({ route: write, role: 'editor', writeRole: 'editor' }))).toBe(false);
+    expect(requiredRole(write, 'production', 'admin')).toBe('admin');
+    expect(requiredRole({ ...write, role: 'admin' }, 'production', 'editor')).toBe('admin');
+  });
+
   const role = fc.constantFrom<Role>(...ROLES);
   const scope = fc.constantFrom<Scope>(...SCOPES);
   const key = fc.constantFrom('alpha', 'beta');
   const route: fc.Arbitrary<RoutePolicy> = fc.oneof(
     fc.record({ scope, role: fc.option(role, { nil: undefined }) }),
+    fc.record({ scope, role: fc.option(role, { nil: undefined }), environmentWrite: fc.boolean() }),
     fc.record({ sessionOnly: fc.constant(true), role: fc.option(role, { nil: undefined }) }),
   );
   const token: fc.Arbitrary<TokenLimits> = fc.record({
@@ -144,6 +189,7 @@ describe('decide', () => {
     environment: fc.option(fc.constantFrom('development', 'production'), { nil: undefined }),
     role,
     grant: fc.option(role, { nil: null }),
+    writeRole: fc.constantFrom<Role>('editor', 'admin'),
     token: fc.option(token, { nil: undefined }),
   });
 
@@ -161,6 +207,16 @@ describe('decide', () => {
         }
         // Whatever is allowed is allowed at a role at least the route's.
         if (d.allow) expect(atLeast(d.role, requiredRole(r.route))).toBe(true);
+        // A stricter write role never allows more, and lifting it never refuses.
+        if (r.writeRole === 'editor') {
+          if (!d.allow) expect(decide({ ...r, writeRole: 'admin' }).allow).toBe(false);
+        } else if (d.allow) {
+          expect(decide({ ...r, writeRole: 'editor' }).allow).toBe(true);
+        }
+        // A direct write that is allowed holds the environment's write role.
+        if (d.allow && r.route.environmentWrite === true && r.environment !== undefined) {
+          expect(atLeast(d.role, r.writeRole ?? 'editor')).toBe(true);
+        }
         // Without a project, the grant is never consulted.
         if (r.project === undefined) {
           expect(decide({ ...r, grant: 'admin' })).toEqual(d);

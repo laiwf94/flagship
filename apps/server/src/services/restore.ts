@@ -242,6 +242,7 @@ export async function restoreEntry(
   scope: Scope,
   id: number,
   input: RestoreInput,
+  mayWrite: (environment: string) => Promise<boolean> = () => Promise.resolve(true),
 ): Promise<RestoreOutcome> {
   const s = await loadSource(scope.db, scope.project.id, id, input.to);
   if (s.kind === 'flag') {
@@ -262,6 +263,9 @@ export async function restoreEntry(
     };
   }
   const env = s.env as { id: string; key: string };
+  // Below the environment's write role, a restore is proposed like one in a
+  // protected environment.
+  const direct = await mayWrite(env.key);
   const applied = await scope.db.transaction().execute(async (trx) => {
     await lockEnvironments(trx, [env.id]);
     const { required_approvals } = await trx
@@ -269,7 +273,7 @@ export async function restoreEntry(
       .select('required_approvals')
       .where('id', '=', env.id)
       .executeTakeFirstOrThrow();
-    if (required_approvals > 0) return false;
+    if (required_approvals > 0 || !direct) return false;
     await requireNote(trx, env, scope.actor.note);
     if (s.kind === 'targeting') {
       await writeConfig(

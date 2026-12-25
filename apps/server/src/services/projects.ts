@@ -1,4 +1,5 @@
 import type { Db } from '../db/database.js';
+import type { WriteRole } from '../db/schema.js';
 import { AppError, notFound } from '../errors.js';
 import { recordAudit, type Actor } from './audit.js';
 import { configColumns, defaultEnvConfig } from './flags.js';
@@ -15,6 +16,8 @@ export interface EnvironmentSettings extends EnvironmentView {
   requireReason: boolean;
   /** Every change here must give a ticket link. */
   requireLink: boolean;
+  /** The least role that may change it directly; others propose change requests. */
+  writeRole: WriteRole;
 }
 
 export interface ProjectView {
@@ -36,7 +39,12 @@ export interface EnvironmentRow {
   project_id: string;
 }
 
-const UNPROTECTED = { requiredApprovals: 0, requireReason: false, requireLink: false };
+const UNPROTECTED = {
+  requiredApprovals: 0,
+  requireReason: false,
+  requireLink: false,
+  writeRole: 'editor' as const,
+};
 
 export const DEFAULT_ENVIRONMENTS: EnvironmentView[] = [
   { key: 'development', name: 'Development' },
@@ -72,6 +80,26 @@ export async function getEnvironment(
   return row;
 }
 
+/**
+ * The write role of an environment named by keys, for the policy: one indexed
+ * lookup. An unknown environment reads as editor, the least any write needs,
+ * so the route itself answers not found.
+ */
+export async function environmentWriteRole(
+  db: Db,
+  projectKey: string,
+  environmentKey: string,
+): Promise<WriteRole> {
+  const row = await db
+    .selectFrom('environments')
+    .innerJoin('projects', 'projects.id', 'environments.project_id')
+    .select('environments.write_role')
+    .where('projects.key', '=', projectKey)
+    .where('environments.key', '=', environmentKey)
+    .executeTakeFirst();
+  return row?.write_role ?? 'editor';
+}
+
 export async function listProjects(db: Db, only?: string): Promise<ProjectView[]> {
   let query = db.selectFrom('projects').select(['id', 'key', 'name']).orderBy('key');
   if (only !== undefined) query = query.where('key', '=', only);
@@ -79,7 +107,15 @@ export async function listProjects(db: Db, only?: string): Promise<ProjectView[]
   if (projects.length === 0) return [];
   const envs = await db
     .selectFrom('environments')
-    .select(['project_id', 'key', 'name', 'required_approvals', 'require_reason', 'require_link'])
+    .select([
+      'project_id',
+      'key',
+      'name',
+      'required_approvals',
+      'require_reason',
+      'require_link',
+      'write_role',
+    ])
     .where(
       'project_id',
       'in',
@@ -99,6 +135,7 @@ export async function listProjects(db: Db, only?: string): Promise<ProjectView[]
         requiredApprovals: e.required_approvals,
         requireReason: e.require_reason,
         requireLink: e.require_link,
+        writeRole: e.write_role,
       })),
   }));
 }
@@ -219,7 +256,7 @@ export async function setRequiredApprovals(
   return db.transaction().execute(async (trx) => {
     const before = await trx
       .selectFrom('environments')
-      .select(['key', 'name', 'required_approvals', 'require_reason', 'require_link'])
+      .select(['key', 'name', 'required_approvals', 'require_reason', 'require_link', 'write_role'])
       .where('id', '=', env.id)
       .forUpdate()
       .executeTakeFirstOrThrow();
@@ -244,6 +281,7 @@ export async function setRequiredApprovals(
       requiredApprovals,
       requireReason: before.require_reason,
       requireLink: before.require_link,
+      writeRole: before.write_role,
     };
   });
 }
@@ -262,7 +300,7 @@ export async function setChangeNotes(
   return db.transaction().execute(async (trx) => {
     const before = await trx
       .selectFrom('environments')
-      .select(['key', 'name', 'required_approvals', 'require_reason', 'require_link'])
+      .select(['key', 'name', 'required_approvals', 'require_reason', 'require_link', 'write_role'])
       .where('id', '=', env.id)
       .forUpdate()
       .executeTakeFirstOrThrow();
@@ -285,7 +323,53 @@ export async function setChangeNotes(
       key: before.key,
       name: before.name,
       requiredApprovals: before.required_approvals,
+      writeRole: before.write_role,
       ...settings,
+    };
+  });
+}
+
+/**
+ * Sets the least role that may change an environment directly. Editor lifts
+ * the restriction, since every write needs editor anyway; admin leaves editors
+ * to propose change requests, which only admins may then approve and apply.
+ * The policy reads the setting on each request, so it applies to the next one.
+ */
+export async function setWriteRole(
+  db: Db,
+  env: { id: string; projectId: string; key: string },
+  writeRole: WriteRole,
+  actor: Actor,
+): Promise<EnvironmentSettings> {
+  return db.transaction().execute(async (trx) => {
+    const before = await trx
+      .selectFrom('environments')
+      .select(['key', 'name', 'required_approvals', 'require_reason', 'require_link', 'write_role'])
+      .where('id', '=', env.id)
+      .forUpdate()
+      .executeTakeFirstOrThrow();
+    await trx
+      .updateTable('environments')
+      .set({ write_role: writeRole })
+      .where('id', '=', env.id)
+      .execute();
+    await recordAudit(trx, {
+      projectId: env.projectId,
+      environmentId: env.id,
+      actor,
+      action: 'environment.write_role',
+      targetType: 'environment',
+      targetKey: env.key,
+      before: { writeRole: before.write_role },
+      after: { writeRole },
+    });
+    return {
+      key: before.key,
+      name: before.name,
+      requiredApprovals: before.required_approvals,
+      requireReason: before.require_reason,
+      requireLink: before.require_link,
+      writeRole,
     };
   });
 }

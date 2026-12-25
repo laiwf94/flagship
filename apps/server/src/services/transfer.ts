@@ -41,7 +41,7 @@ import {
 import type { ControlledTransaction } from 'kysely';
 import { z } from 'zod';
 import type { Db } from '../db/database.js';
-import type { Database } from '../db/schema.js';
+import type { Database, WriteRole } from '../db/schema.js';
 import { AppError, notFound, type FieldIssue } from '../errors.js';
 import { recordAudit, type Actor } from './audit.js';
 import { nativeSha256, toFlag, toSegment } from './rulesets.js';
@@ -104,6 +104,8 @@ const environmentDoc = projectDoc.extend({
   /** Whether every change needs a reason or a ticket link; left out when not. */
   requireReason: z.boolean().optional(),
   requireLink: z.boolean().optional(),
+  /** The least role that may change it directly; left out when that is editor. */
+  writeRole: z.enum(['editor', 'admin']).optional(),
 });
 
 export const exportDocumentSchema = z.strictObject({
@@ -246,6 +248,7 @@ interface EnvRef {
   required_approvals: number;
   require_reason: boolean;
   require_link: boolean;
+  write_role: WriteRole;
 }
 
 /**
@@ -273,7 +276,15 @@ export async function* exportProject(
     if (project === undefined) throw notFound(`project "${projectKey}"`);
     const envs: EnvRef[] = await trx
       .selectFrom('environments')
-      .select(['id', 'key', 'name', 'required_approvals', 'require_reason', 'require_link'])
+      .select([
+        'id',
+        'key',
+        'name',
+        'required_approvals',
+        'require_reason',
+        'require_link',
+        'write_role',
+      ])
       .where('project_id', '=', project.id)
       .orderBy('created_at')
       .orderBy('key')
@@ -294,6 +305,7 @@ export async function* exportProject(
           ...(e.required_approvals > 0 ? { requiredApprovals: e.required_approvals } : {}),
           ...(e.require_reason ? { requireReason: true } : {}),
           ...(e.require_link ? { requireLink: true } : {}),
+          ...(e.write_role !== 'editor' ? { writeRole: e.write_role } : {}),
         })),
         1,
       )},\n` +
@@ -574,6 +586,7 @@ export async function importProject(
             required_approvals: env.requiredApprovals ?? 0,
             require_reason: env.requireReason ?? false,
             require_link: env.requireLink ?? false,
+            write_role: env.writeRole ?? 'editor',
           })
           .returning('id')
           .executeTakeFirstOrThrow();

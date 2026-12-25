@@ -35,6 +35,8 @@ describe('projects and environments', () => {
               requiredApprovals: 0,
               requireReason: false,
               requireLink: false,
+              writeRole: 'editor',
+              canWrite: true,
             },
             {
               key: 'production',
@@ -42,6 +44,8 @@ describe('projects and environments', () => {
               requiredApprovals: 0,
               requireReason: false,
               requireLink: false,
+              writeRole: 'editor',
+              canWrite: true,
             },
           ],
         },

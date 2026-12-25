@@ -50,6 +50,7 @@ describe('migrations', () => {
       '023_retention_partitions',
       '024_oidc_sign_in',
       '025_project_roles',
+      '026_environment_write_role',
     ]);
     await Promise.all(others.map((d) => d.destroy()));
 
