@@ -51,7 +51,7 @@ function exportOf(
       version: 1,
       exportedAt: '2026-12-26T00:00:00.000Z',
       server: 'http://flags.test',
-      head: { seq: to, hash: '' },
+      head: { seq: to, hash: AUDIT_GENESIS },
       key: null,
     },
   ];
@@ -64,6 +64,7 @@ function exportOf(
     if (seq >= from) lines.push({ type: 'entry', ...e, prev, hash });
     prev = hash;
   }
+  (lines[0] as { head: { hash: string } }).head.hash = prev;
   for (const [i, seq] of (o.cps ?? [4, 8]).entries()) {
     const day = `2026-12-${String(20 + i).padStart(2, '0')}`;
     const hash = hashes.get(seq) ?? AUDIT_GENESIS;
@@ -121,6 +122,27 @@ describe('verifyAuditExport', () => {
       seq: 4,
       message: 'entry 4 does not link to entry 3: the chain was changed at or before entry 3',
     });
+  });
+
+  it('finds the last entry changed and rehashed by the head the export started at', () => {
+    const lines = exportOf({ cps: [] });
+    const last = lines[10] as Line;
+    last.after = { on: false };
+    last.hash = auditEntryHash(last.prev as string, last as unknown as ChainedAuditEntry);
+    expect(verifyAuditExport(text(lines)).broken).toEqual({
+      line: 11,
+      seq: 10,
+      id: 110,
+      message:
+        'entry 10 does not match the head the export started at: it was changed and rehashed',
+    });
+    // A head behind the last entry, from an export that raced new entries, names an earlier one.
+    const raced = exportOf({ cps: [] });
+    const header = raced[0] as { head: { seq: number; hash: string } };
+    header.head = { seq: 9, hash: (raced[9] as Line).hash as string };
+    expect(verifyAuditExport(text(raced)).ok).toBe(true);
+    header.head.hash = (raced[8] as Line).hash as string;
+    expect(verifyAuditExport(text(raced)).broken).toMatchObject({ line: 10, seq: 9, id: 109 });
   });
 
   it('finds removed and reordered entries', () => {

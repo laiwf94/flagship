@@ -188,6 +188,9 @@ export function verifyAuditExport(
 
   /** Hash of each entry by sequence number, for the checkpoints. */
   const hashes = new Map<number, string>();
+  /** Line and audit entry id of each entry by sequence number, to name the head's entry. */
+  const lineOf = new Map<number, number>();
+  const idOf = new Map<number, number | null>();
   let last: { seq: number; hash: string } | null = null;
   let seenCheckpoint = false;
   for (let i = 1; i < parsed.length; i++) {
@@ -229,6 +232,8 @@ export function verifyAuditExport(
         return fail(line, e.seq, id, `entry ${e.seq} does not match its hash: it was changed`);
       }
       hashes.set(e.seq, e.hash);
+      lineOf.set(e.seq, line);
+      idOf.set(e.seq, id);
       result.entries += 1;
       result.firstSeq ??= e.seq;
       result.lastSeq = e.seq;
@@ -284,6 +289,20 @@ export function verifyAuditExport(
       null,
       `the export ends at entry ${result.lastSeq ?? 'none'}, before the head ${head.seq} it started at: entries were removed from the end`,
     );
+  }
+  // The head is read in the transaction that last moved it, apart from the
+  // entries: an entry changed and rehashed in place, with nothing after it to
+  // link to it, still disagrees with the head.
+  if (isRecord(head) && typeof head.seq === 'number' && typeof head.hash === 'string') {
+    const at = hashes.get(head.seq);
+    if (HEX64.test(head.hash) && at !== undefined && at !== head.hash) {
+      return fail(
+        lineOf.get(head.seq) ?? parsed.length,
+        head.seq,
+        idOf.get(head.seq) ?? null,
+        `entry ${head.seq} does not match the head the export started at: it was changed and rehashed`,
+      );
+    }
   }
   result.ok = true;
   return result;

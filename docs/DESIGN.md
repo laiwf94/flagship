@@ -1693,9 +1693,12 @@ entry and moves the head in `audit_chain`. The consumer's row lock makes the cha
 however many instances run it, and no writer waits on a chain-wide lock, so a change costs what
 it did before. An entry is linked within one bus round of its commit, normally milliseconds;
 until then it is simply not in the chain yet. The consumer started at the very beginning of the
-log, so entries from before the chain existed are linked too, oldest first. A test commits 24
-changes at once and checks the chain stays gapless with every entry linked to exactly one
-predecessor.
+log, so entries from before the chain existed are linked too, oldest first. Tests commit 40
+changes at once through two instances whose buses drain throughout, so their linkers race, and
+check the chain stays gapless, each entry linked to the one before, in exactly the bus's (transaction
+id, entry id) order; and they hold one transaction open with three entries while five later
+changes commit, and check none of those is linked before it commits, after which its three entries
+come first and together.
 
 **Checkpoints.** With `FLAGSHIP_AUDIT_SIGNING_KEY` set (a base64 32-byte Ed25519 seed from
 `flagship audit keygen`, or a PKCS #8 PEM private key), an hourly housekeeping turn signs the
@@ -1724,11 +1727,25 @@ the first broken link, naming its line and audit entry id, with exit status 1:
 | ------------------------------------------------ | -------------------------------------------------------------------- |
 | an entry's fields were changed                   | `entry 5 does not match its hash: it was changed`                    |
 | an entry was changed and its hash recomputed     | `entry 6 does not link to entry 5: the chain was changed at or…`     |
+| the newest entry was changed and rehashed        | `entry 9 does not match the head the export started at: it was…`     |
 | entries were removed                             | `entry 7 follows entry 4: 2 removed`                                 |
 | entries were moved                               | `entry 2 follows entry 3: out of order`                              |
 | everything after an entry was rewritten          | `the checkpoint of 2026-12-20 (entry 4) does not match the…`         |
 | entries were cut from the end                    | `the checkpoint of … is past the last entry`, or the header's head   |
 | a checkpoint was forged or signed by another key | `… has a bad signature`, `… is signed by key …, which was not given` |
+
+The head is read from `audit_chain` before the chain is paged, so it names an entry the export
+holds; that entry must have the head's hash, which catches the newest entry being changed and
+rehashed when nothing after it links to it. Someone who also moves the head can relink every entry
+after the last checkpoint and verify won't notice until the next checkpoint signs a different hash:
+the checkpoint is what fixes the past. Removing the oldest entries looks the same as retention:
+verify passes and counts the checkpoints before the first entry as expired.
+
+Tests change, delete and reorder rows in Postgres (fields, the microsecond time, chain positions,
+the end of the log with and without the head moved back, a relinked chain with the checkpoint's
+hash rewritten to match) and check verify names the first broken entry; property tests over random
+chains check that any changed field, removal or move is reported at the first line it affects and
+never before, and that a relinked chain passes exactly when no checkpoint covers the changed entry.
 
 Keys are PEM files or the raw 32-byte key in base64; pass several after a rotation. Without a
 key the chain and the checkpoints' hashes are still checked, and the result says the signatures
