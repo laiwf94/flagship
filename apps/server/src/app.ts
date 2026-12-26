@@ -40,6 +40,12 @@ import { lifecycleCheck } from './services/lifecycle.js';
 import { pruneSdkInstances, SdkInstanceQueue, sdkInstanceWriter } from './services/sdkInstances.js';
 import { Scheduler } from './services/schedules.js';
 import { retentionMaintenance, retentionPolicies } from './services/retention.js';
+import {
+  AUDIT_CHAIN_CONSUMER,
+  auditChainLinker,
+  auditCheckpointJob,
+} from './services/auditChain.js';
+import { auditChainRoutes } from './routes/auditChain.js';
 import { Hub } from './streaming/hub.js';
 import { traceRequests } from './tracing.js';
 import { bootstrapProject } from './services/projects.js';
@@ -254,6 +260,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
       await api.register(projectRoutes(ctx));
       await api.register(projectRoleRoutes(ctx));
       await api.register(flagRoutes(ctx));
+      await api.register(auditChainRoutes(ctx));
       await api.register(changeRequestRoutes(ctx));
       await api.register(experimentRoutes(ctx));
       await api.register(webhookRoutes(ctx));
@@ -313,6 +320,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
   await hub.start();
   events.start();
   events.consume(WEBHOOKS_CONSUMER, webhookOutbox(now));
+  events.consume(AUDIT_CHAIN_CONSUMER, auditChainLinker());
   webhooks.start();
   const exposures = new ExposureQueue({
     write: exposureWriter(db),
@@ -380,6 +388,16 @@ export async function buildApp(deps: AppDeps): Promise<App> {
         everyMs: 3_600_000,
         run: pruneWebhookDeliveries(db, config.webhookRetentionDays),
       },
+      // Hourly, signing the audit chain's head once per UTC day.
+      ...(config.auditSigningKey === undefined
+        ? []
+        : [
+            {
+              name: 'audit_checkpoint',
+              everyMs: 3_600_000,
+              run: auditCheckpointJob({ db, key: config.auditSigningKey, logger }),
+            },
+          ]),
       // Hourly: makes partitions ahead and drops the months past each policy.
       {
         name: 'retention',

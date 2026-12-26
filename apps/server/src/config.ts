@@ -4,6 +4,11 @@ import type { Role } from './db/schema.js';
 import { parseAllowEntry } from './egress.js';
 import { parseSecretKey, SecretKeyError } from './secretbox.js';
 import {
+  AuditKeyError,
+  parseAuditSigningKey,
+  type AuditSigningKey,
+} from './services/auditChain.js';
+import {
   DEFAULT_RETENTION_DAYS,
   MIN_RETENTION_DAYS,
   type RetentionKind,
@@ -79,6 +84,19 @@ const schema = z
           return parseSecretKey(v);
         } catch (err) {
           if (!(err instanceof SecretKeyError)) throw err;
+          ctx.addIssue({ code: 'custom', message: err.message });
+          return z.NEVER;
+        }
+      }),
+    FLAGSHIP_AUDIT_SIGNING_KEY: z
+      .string()
+      .optional()
+      .transform((v, ctx) => {
+        if (v === undefined || v === '') return undefined;
+        try {
+          return parseAuditSigningKey(v);
+        } catch (err) {
+          if (!(err instanceof AuditKeyError)) throw err;
           ctx.addIssue({ code: 'custom', message: err.message });
           return z.NEVER;
         }
@@ -288,6 +306,8 @@ export interface Config {
   adminUiDir: string | undefined;
   /** Encrypts secrets at rest, such as webhook signing secrets; webhooks need it. */
   secretKey: Buffer | undefined;
+  /** Signs a daily checkpoint of the audit chain; no checkpoints without one. */
+  auditSigningKey: AuditSigningKey | undefined;
   /** Deadline for one webhook delivery attempt: connect, send and read the response. */
   webhookTimeoutMs: number;
   /** Webhook deliveries in flight at once on each instance. */
@@ -363,6 +383,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     adminUiDir:
       c.FLAGSHIP_ADMIN_UI_DIR === undefined ? undefined : resolve(c.FLAGSHIP_ADMIN_UI_DIR),
     secretKey: c.FLAGSHIP_SECRET_KEY,
+    auditSigningKey: c.FLAGSHIP_AUDIT_SIGNING_KEY,
     webhookTimeoutMs: c.FLAGSHIP_WEBHOOK_TIMEOUT_MS,
     webhookConcurrency: c.FLAGSHIP_WEBHOOK_CONCURRENCY,
     webhookPollMs: c.FLAGSHIP_WEBHOOK_POLL_MS,

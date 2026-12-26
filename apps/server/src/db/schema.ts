@@ -198,6 +198,30 @@ export interface AuditLogTable {
   search: ColumnType<string, never, never>;
   /** The writing transaction's id (xid8, as text); null on entries from before the event bus. */
   tx: ColumnType<string | null, never, never>;
+  /** Position in the audit chain, set by the `audit.chain` consumer after commit. */
+  chain_seq: ColumnType<number | null, never, number>;
+  /** The previous entry's hash (zeros before the first). */
+  chain_prev: ColumnType<string | null, never, string>;
+  /** SHA-256 over the entry and `chain_prev`, hex. */
+  chain_hash: ColumnType<string | null, never, string>;
+  created_at: CreatedAt;
+}
+
+/** The audit chain's head: one row. */
+export interface AuditChainTable {
+  id: number;
+  seq: number;
+  hash: string;
+  updated_at: ColumnType<Date, never, Date>;
+}
+
+export interface AuditCheckpointsTable {
+  /** The UTC day, as YYYY-MM-DD. */
+  day: ColumnType<string, string, never>;
+  seq: number;
+  hash: string;
+  key_id: string;
+  signature: string;
   created_at: CreatedAt;
 }
 
@@ -544,6 +568,8 @@ export interface Database {
   flag_configs: FlagConfigsTable;
   segments: SegmentsTable;
   audit_log: AuditLogTable;
+  audit_chain: AuditChainTable;
+  audit_checkpoints: AuditCheckpointsTable;
   event_consumers: EventConsumersTable;
   ruleset_changes: RulesetChangesTable;
   ruleset_snapshots: RulesetSnapshotsTable;

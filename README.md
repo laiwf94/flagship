@@ -63,7 +63,9 @@ Editing is versioned, and a stale edit gets `409`. A flag's metadata and its tar
 each environment have separate versions, so editing development never conflicts with an edit
 to production. The whole ruleset is validated before a
 change commits, and the UI shows a diff and a live preview of who would change variant before
-you save. An audit log records every change and who made it. Access uses three roles (viewer,
+you save. An audit log records every change and who made it, linked into a hash chain with
+Ed25519-signed daily checkpoints, so `flagship audit verify` finds the first entry anyone
+changed, removed or reordered in an export. Access uses three roles (viewer,
 editor, admin) and cookie sessions with CSRF protection, and each environment has its own
 server and client keys, stored hashed. Failed sign-ins are limited per email and per address
 from one budget in Postgres, so adding instances doesn't add guesses, and if that budget
@@ -217,6 +219,8 @@ month at a time once past their retention (400, 400 and 730 days by default; set
 `FLAGSHIP_RETENTION_EXPOSURE_DAYS`, `FLAGSHIP_RETENTION_EVENT_DAYS` and
 `FLAGSHIP_RETENTION_AUDIT_DAYS`, or 0 to keep them forever). See
 [Retention](docs/DESIGN.md#retention).
+Set `FLAGSHIP_AUDIT_SIGNING_KEY` to the key `flagship audit keygen` prints to have the server
+sign the audit chain once a day, and keep the public key to verify exports with.
 
 Working on flagship itself needs Node 22, pnpm and Docker.
 
@@ -436,8 +440,9 @@ servers and set a default project and environment. In CI, `FLAGSHIP_TOKEN`, `FLA
 `FLAGSHIP_PROJECT` and `FLAGSHIP_ENVIRONMENT` work without any config file. There are commands
 for flags (`list`, `get`, `create`, `update`, `on`, `off`, `target`, `archive`, `restore`),
 segments (`list`, `get`, `create`, `update`, `delete`), change requests (`cr list`, `get`,
-`propose`, `approve`, `request-changes`, `comment`, `apply`, `rebase`, `close`), `eval` and
-`export`. Edits send the version just read, or the one given with `--if-version`, so a
+`propose`, `approve`, `request-changes`, `comment`, `apply`, `rebase`, `close`), `eval`,
+`export`, and the audit chain (`audit export`, `audit verify`, `audit keygen`; see
+[the audit chain](docs/DESIGN.md#the-audit-chain)). Edits send the version just read, or the one given with `--if-version`, so a
 concurrent change gets `409` instead of being overwritten. `eval` fetches the ruleset (or reads
 a saved one with `--ruleset`) and evaluates it locally with `@flagship/core`, showing each rule
 tried, each clause's result and the bucket of a split. `flagship <command> --help` lists the
@@ -602,6 +607,8 @@ Scopes: `flags`, `segments`, `change-requests` and `experiments` each `:read` an
 | `GET /api/projects/:p/audit?flag=&segment=&actor=&q=&from=&to=&cursor=`     | change history with diffs, searchable, keyset-paged                                                        |
 | `GET /api/projects/:p/audit/:id/restore?to=before\|after`                   | what restoring an entry would change, against what is live                                                 |
 | `POST /api/projects/:p/audit/:id/restore`                                   | restore it, or open a change request in a protected env                                                    |
+| `GET /api/audit/chain?after=&limit=`                                        | every project's linked audit entries in chain order, for `flagship audit export` (admin)                   |
+| `GET /api/audit/checkpoints`                                                | the chain's head, its signed daily checkpoints and the signing key's id (admin)                            |
 | `PUT /api/projects/:p/environments/:e/change-notes`                         | require a reason and/or ticket link on every change (admin)                                                |
 | `PUT /api/projects/:p/environments/:e/write-role`                           | `{"writeRole": "admin"}`: only admins change it directly; editors propose change requests (admin)          |
 | `GET/POST/PATCH/DELETE /api/projects/:p/webhooks[/:id]`                     | signed webhooks for change events; the secret is shown once (admin, needs a secret key)                    |

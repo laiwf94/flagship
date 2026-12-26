@@ -1,4 +1,5 @@
 import type { Command } from '../command.js';
+import { auditCommands } from './audit.js';
 import { authCommands } from './auth.js';
 import { changeRequestCommands } from './changeRequests.js';
 import { codeCommands } from './code.js';
@@ -15,6 +16,7 @@ export const COMMANDS: readonly Command[] = [
   ...segmentCommands,
   ...changeRequestCommands,
   ...evalCommands,
+  ...auditCommands,
   ...codeCommands,
   ...scanCommands,
   ...codegenCommands,

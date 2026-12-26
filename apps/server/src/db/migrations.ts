@@ -884,4 +884,36 @@ export const migrations: Record<string, Migration> = {
     `ALTER TABLE environments ADD COLUMN write_role text NOT NULL DEFAULT 'editor'
       CHECK (write_role IN ('editor', 'admin'))`,
   ]),
+  // The audit chain. The `audit.chain` bus consumer links each entry, in
+  // commit order, to the one before it: `chain_seq` counts from 1 without
+  // gaps, `chain_prev` is the previous entry's hash and `chain_hash` covers
+  // the entry and `chain_prev`. Keeping the previous hash on the row lets the
+  // oldest entry retention kept still be checked.
+  // `audit_chain` holds the head. A daily checkpoint signs the head with
+  // Ed25519 when FLAGSHIP_AUDIT_SIGNING_KEY is set. Entries from before the
+  // event bus get the lowest transaction id, so the consumer, which starts at
+  // the very beginning, links them first, in id order.
+  '027_audit_chain': statements([
+    `ALTER TABLE audit_log ADD COLUMN chain_seq bigint, ADD COLUMN chain_prev text,
+      ADD COLUMN chain_hash text`,
+    `CREATE INDEX audit_log_chain_idx ON audit_log (chain_seq) WHERE chain_seq IS NOT NULL`,
+    `UPDATE audit_log SET tx = '1'::xid8 WHERE tx IS NULL`,
+    `CREATE TABLE audit_chain (
+      id smallint PRIMARY KEY CHECK (id = 1),
+      seq bigint NOT NULL,
+      hash text NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    )`,
+    `INSERT INTO audit_chain (id, seq, hash) VALUES (1, 0, repeat('0', 64))`,
+    `INSERT INTO event_consumers (name, tx, audit_id) VALUES ('audit.chain', '0'::xid8, 0)
+      ON CONFLICT (name) DO NOTHING`,
+    `CREATE TABLE audit_checkpoints (
+      day date PRIMARY KEY,
+      seq bigint NOT NULL,
+      hash text NOT NULL,
+      key_id text NOT NULL,
+      signature text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    )`,
+  ]),
 };

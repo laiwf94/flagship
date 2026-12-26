@@ -146,7 +146,7 @@ cannot loop.
 
 ## Storage and the write path
 
-PostgreSQL through Kysely, with typed tables and migrations in code. Thirty-three tables; the
+PostgreSQL through Kysely, with typed tables and migrations in code. Thirty-five tables; the
 interesting ones:
 
 | Table                                                                               | Holds                                                                  |
@@ -158,6 +158,7 @@ interesting ones:
 | `ruleset_changes`                                                                   | one row per version: kind, key, new value (or null), ruleset checksum  |
 | `ruleset_snapshots`, `ruleset_deltas`                                               | built snapshots and deltas per version, gzip and brotli, never updated |
 | `audit_log`                                                                         | actor, action, before and after JSON; doubles as the event log         |
+| `audit_chain`, `audit_checkpoints`                                                  | the audit chain's head, and its signed daily checkpoints               |
 | `event_consumers`                                                                   | each durable event consumer's position                                 |
 | `login_attempts`                                                                    | recent sign-in attempts per email and per address, shared by instances |
 | `oidc_logins`                                                                       | single sign-on in progress: state hash, PKCE verifier, nonce, 10 min   |
@@ -214,7 +215,8 @@ one gets a larger id, so nothing can appear behind a reader's position. A partia
 event committed after it started until it ends; nothing is lost. The horizon covers every
 transaction on the Postgres server, in any database, so a long one elsewhere on a shared
 server delays events too. Entries written before
-migration 014 have no transaction id and are not events.
+migration 014 had no transaction id; migration 027 gives them the lowest one, so the audit chain
+links them first, and every other consumer is already past them.
 
 There are two kinds of handler:
 
@@ -1672,6 +1674,74 @@ each have a B-tree index in that order, so a date range is an index range and th
 matches end the scan. The response asks for one entry more than the page to tell whether
 `next` is null.
 
+## The audit chain
+
+The audit log is tamper-evident. Every entry is linked into one chain across all projects:
+it gets a sequence number, gapless from 1, and a hash, SHA-256 over a version line, the previous
+entry's hash and the entry's fields as canonical JSON (RFC 8785, the same canonical form as the
+ruleset checksum): sequence number, id, the exact microsecond time, project, environment, actor
+id and name, action, target, reason, link, snapshot kind, and the before and after JSON. The
+format lives in `packages/core/src/auditChain.ts`, so the server that links and the command line
+that verifies share it. Changing one byte of an entry changes its hash; removing or reordering
+entries leaves a gap or a link that doesn't match.
+
+Entries are linked after they commit, not while they are written. The `audit.chain` consumer on
+the event bus takes committed entries in the bus's order (transaction id, then entry id, below
+the oldest running transaction; see [the event bus](#the-internal-event-bus)) and, in the
+transaction that advances its position, sets `chain_seq`, `chain_prev` and `chain_hash` on each
+entry and moves the head in `audit_chain`. The consumer's row lock makes the chain linear
+however many instances run it, and no writer waits on a chain-wide lock, so a change costs what
+it did before. An entry is linked within one bus round of its commit, normally milliseconds;
+until then it is simply not in the chain yet. The consumer started at the very beginning of the
+log, so entries from before the chain existed are linked too, oldest first. A test commits 24
+changes at once and checks the chain stays gapless with every entry linked to exactly one
+predecessor.
+
+**Checkpoints.** With `FLAGSHIP_AUDIT_SIGNING_KEY` set (a base64 32-byte Ed25519 seed from
+`flagship audit keygen`, or a PKCS #8 PEM private key), an hourly housekeeping turn signs the
+chain's head once per UTC day: `flagship-audit-checkpoint-v1`, the day, the sequence number and
+the hash, each on its own line, signed with Ed25519 from `node:crypto`. The day is the primary
+key of `audit_checkpoints`, so of several instances the first one wins and the others insert
+nothing. A checkpoint names its key by the first 16 hex digits of SHA-256 over the raw public
+key. Someone who can write to the database can still change entries after the last checkpoint
+and relink everything after them, but not entries a checkpoint covers: that needs the private
+key, which is in the server's environment and never in the database. Without a key the chain
+is still kept and verified, only nothing is signed.
+
+**Export.** `GET /api/audit/chain?after=SEQ&limit=N` (1–5,000, default 1,000) pages the linked
+entries in chain order, each with `prev` and `hash`, and `GET /api/audit/checkpoints` gives the
+head, the checkpoints and the current public key. Both are for admins everywhere (API tokens
+need `audit:read` and an admin owner, and no project limit), since the chain holds every
+project. `flagship audit export [--out FILE]` reads the checkpoints first and then pages the
+chain, so every checkpoint it writes names an entry it also writes, and writes JSON lines: a
+header (format `flagship-audit`, version 1, the head when the export began, the server's key for
+information), one line per entry, then one per checkpoint.
+
+**Verify.** `flagship audit verify FILE [--public-key KEY]...` recomputes the chain and stops at
+the first broken link, naming its line and audit entry id, with exit status 1:
+
+| Problem                                          | What verify says                                                     |
+| ------------------------------------------------ | -------------------------------------------------------------------- |
+| an entry's fields were changed                   | `entry 5 does not match its hash: it was changed`                    |
+| an entry was changed and its hash recomputed     | `entry 6 does not link to entry 5: the chain was changed at or…`     |
+| entries were removed                             | `entry 7 follows entry 4: 2 removed`                                 |
+| entries were moved                               | `entry 2 follows entry 3: out of order`                              |
+| everything after an entry was rewritten          | `the checkpoint of 2026-12-20 (entry 4) does not match the…`         |
+| entries were cut from the end                    | `the checkpoint of … is past the last entry`, or the header's head   |
+| a checkpoint was forged or signed by another key | `… has a bad signature`, `… is signed by key …, which was not given` |
+
+Keys are PEM files or the raw 32-byte key in base64; pass several after a rotation. Without a
+key the chain and the checkpoints' hashes are still checked, and the result says the signatures
+weren't. Pin the public key `keygen` printed rather than trusting the one an export carries.
+
+Retention drops whole months of the audit log, which removes the oldest part of the chain, so
+an export may start after entry 1. Each entry keeps the previous hash on its row, so the oldest
+entry left is still checked, and checkpoints older than it are counted as expired rather than
+failed. Linking follows commit order and partitions follow entry time, which agree except for a
+transaction that started before a month boundary and committed after another that started after
+it; if retention drops exactly that month, verify reports a gap there. Moving rows out of the
+default partition copies every column, so links survive it.
+
 ## Rollback
 
 An audit entry that changed something live is a snapshot: its `before` and `after` hold the
@@ -2748,6 +2818,9 @@ The OpenFeature provider maps these to `PROVIDER_NOT_READY`, `Stale` and `Ready`
   and shown once. Webhook attempts follow no redirects, read at most 64 KiB of a response,
   and refuse private, loopback and link-local addresses after DNS resolution unless they are
   listed in `FLAGSHIP_WEBHOOK_ALLOWED_TARGETS`.
+- The audit log is a hash chain with Ed25519-signed daily checkpoints when
+  `FLAGSHIP_AUDIT_SIGNING_KEY` is set; `flagship audit verify` finds the first broken link in an
+  export ([the audit chain](#the-audit-chain)).
 - The Docker image runs as nonroot on distroless Node; compose runs it read-only with no
   capabilities.
 

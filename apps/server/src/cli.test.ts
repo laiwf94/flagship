@@ -7,6 +7,7 @@ import { ALIASES, COMMANDS, run, type Io } from '@flagship/cli';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { testApp, type TestApp } from '../test/app.js';
 import { PASSWORD } from '../test/session.js';
+import { auditCheckpointJob, parseAuditSigningKey } from './services/auditChain.js';
 
 let t: TestApp;
 let server: string;
@@ -446,6 +447,60 @@ describe('the flagship CLI against the server', () => {
     const doc = JSON.parse(readFileSync(join(dir, 'shop.json'), 'utf8'));
     expect(doc).toMatchObject({ format: 'flagship.project', project: { key: 'shop' } });
     expect((await ok(['export', '--json'])).json().flags).toHaveLength(2);
+  });
+
+  it('exports the audit chain and verifies it against a key made by keygen', async () => {
+    const k = (await ok(['audit', 'keygen', '--out', 'audit.pub', '--json'])).json();
+    // The server signs with the key keygen made; here its checkpoint job runs directly, once
+    // the bus has linked what the earlier tests wrote (other files' transactions can hold it back).
+    for (let i = 0; i < 500; i++) {
+      await t.app.events.drain();
+      const left = await t.db
+        .selectFrom('audit_log')
+        .select('id')
+        .where('chain_seq', 'is', null)
+        .executeTakeFirst();
+      if (left === undefined) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const job = auditCheckpointJob({
+      db: t.db,
+      key: parseAuditSigningKey(k.signingKey),
+      logger: t.logger,
+    });
+    expect(await job(new Date())).toBe(1);
+
+    const exported = await ok(['audit', 'export', '--out', 'audit.jsonl', '--page-size', '5']);
+    expect(exported.stdout).toMatch(
+      /^Exported \d+ audit entries and 1 checkpoints to audit.jsonl\.$/,
+    );
+    const verified = await ok(['audit', 'verify', 'audit.jsonl', '--public-key', 'audit.pub']);
+    expect(verified.stdout).toMatch(
+      /^Intact: \d+ entries \(1 to \d+\); 1 signed checkpoints verified\.$/,
+    );
+    expect((await ok(['audit', 'verify', 'audit.jsonl', '--json'])).json()).toMatchObject({
+      ok: true,
+      firstSeq: 1,
+      checkpoints: { verified: 0, unsigned: 1, expired: 0 },
+    });
+    const lines = (await ok(['audit', 'export', '--json'])).json() as { type: string }[];
+    expect(lines[0]).toMatchObject({ type: 'header', format: 'flagship-audit', server });
+    expect(lines.at(-1)).toMatchObject({ type: 'checkpoint', keyId: k.keyId });
+    expect((await ok(['audit', 'export', '--out', 'again.jsonl', '--json'])).json()).toMatchObject({
+      checkpoints: 1,
+    });
+
+    // One changed character in the file is the first broken link.
+    const text = readFileSync(join(dir, 'audit.jsonl'), 'utf8').split('\n');
+    text[2] = (text[2] ?? '').replace('"action":"', '"action":"x');
+    writeFileSync(join(dir, 'tampered.jsonl'), text.join('\n'));
+    const broken = await cli(['audit', 'verify', 'tampered.jsonl', '--json']);
+    expect(broken.status).toBe(1);
+    expect(broken.json().broken).toMatchObject({
+      line: 3,
+      seq: 2,
+      message: 'entry 2 does not match its hash: it was changed',
+    });
   });
 
   it('pulls a flag into a file, plans and applies an edit, and then has nothing to do', async () => {

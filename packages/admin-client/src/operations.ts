@@ -721,6 +721,11 @@ export type ProposeSegmentChangePath = {
   segment: Key;
 };
 
+export type ReadAuditChainQuery = {
+  after?: number | undefined;
+  limit?: number | undefined;
+};
+
 export type RebaseChangeRequestPath = {
   project: Key;
   id: string;
@@ -1045,6 +1050,7 @@ export const OPERATIONS = {
   },
   importProject: { method: 'POST', path: '/projects/import', params: [], empty: false },
   listApiTokens: { method: 'GET', path: '/tokens', params: [], empty: false },
+  listAuditCheckpoints: { method: 'GET', path: '/audit/checkpoints', params: [], empty: false },
   listChangeRequests: {
     method: 'GET',
     path: '/projects/{project}/change-requests',
@@ -1143,6 +1149,7 @@ export const OPERATIONS = {
     params: ['project', 'environment', 'segment'],
     empty: false,
   },
+  readAuditChain: { method: 'GET', path: '/audit/chain', params: [], empty: false },
   rebaseChangeRequest: {
     method: 'POST',
     path: '/projects/{project}/change-requests/{id}/rebase',
@@ -1701,6 +1708,17 @@ export abstract class AdminOperations {
   }
 
   /**
+   * The audit chain's head, its signed daily checkpoints and the signing key
+   *
+   * GET /audit/checkpoints
+   *
+   * Token scope: audit:read.
+   */
+  listAuditCheckpoints(): Promise<unknown> {
+    return this.send(OPERATIONS.listAuditCheckpoints, {});
+  }
+
+  /**
    * List change requests, newest first
    *
    * GET /projects/{project}/change-requests
@@ -1910,6 +1928,17 @@ export abstract class AdminOperations {
     body: ProposeSegmentChangeBody;
   }): Promise<unknown> {
     return this.send(OPERATIONS.proposeSegmentChange, args);
+  }
+
+  /**
+   * Linked audit entries of every project, in chain order
+   *
+   * GET /audit/chain
+   *
+   * Token scope: audit:read.
+   */
+  readAuditChain(args: { query?: ReadAuditChainQuery } = {}): Promise<unknown> {
+    return this.send(OPERATIONS.readAuditChain, args);
   }
 
   /**

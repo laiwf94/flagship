@@ -51,6 +51,7 @@ describe('migrations', () => {
       '024_oidc_sign_in',
       '025_project_roles',
       '026_environment_write_role',
+      '027_audit_chain',
     ]);
     await Promise.all(others.map((d) => d.destroy()));
 
@@ -67,6 +68,8 @@ describe('migrations', () => {
     expect(tables.rows.map((r) => r.table_name)).toEqual([
       'api_keys',
       'api_tokens',
+      'audit_chain',
+      'audit_checkpoints',
       'audit_log',
       'change_request_reviews',
       'change_requests',
@@ -107,6 +110,9 @@ describe('migrations', () => {
     expect(indexes.rows.map((r) => r.indexname)).toEqual(
       expect.arrayContaining([
         'audit_log_actor_idx',
+        'audit_log_chain_idx',
+        'audit_chain_pkey',
+        'audit_checkpoints_pkey',
         'project_roles_pkey',
         'project_roles_project_idx',
         'sdk_instances_last_seen_idx',
@@ -362,7 +368,7 @@ describe('migrations', () => {
     }
   });
 
-  it('leave entries from before the event bus without a transaction id, and stamp new ones', async () => {
+  it('stamp new entries with their transaction, and give older ones the lowest id for the audit chain', async () => {
     const fresh = await createTestDatabase();
     const { db: old } = createDatabase({ url: fresh.url });
     try {
@@ -373,22 +379,39 @@ describe('migrations', () => {
       expect((await migrator.migrateTo('013_experiments')).error).toBeUndefined();
       await sql`INSERT INTO audit_log (actor_name, action, target_type, target_key)
         VALUES ('a', 'flag.create', 'flag', 'old')`.execute(old);
-      await migrate(old);
+      expect((await migrator.migrateTo('026_environment_write_role')).error).toBeUndefined();
       await old.transaction().execute(async (trx) => {
         await sql`INSERT INTO audit_log (actor_name, action, target_type, target_key)
           VALUES ('a', 'flag.create', 'flag', 'new1'), ('a', 'flag.create', 'flag', 'new2')`.execute(
           trx,
         );
       });
-      const rows = await sql<{ target_key: string; tx: string | null }>`
-        SELECT target_key, tx::text AS tx FROM audit_log ORDER BY id`.execute(old);
-      expect(rows.rows[0]).toEqual({ target_key: 'old', tx: null });
+      const read = async () =>
+        (
+          await sql<{ target_key: string; tx: string | null }>`
+            SELECT target_key, tx::text AS tx FROM audit_log ORDER BY id`.execute(old)
+        ).rows;
+      const before = await read();
+      expect(before[0]).toEqual({ target_key: 'old', tx: null });
       // Both entries of one transaction carry its id.
-      expect(rows.rows[1]?.tx).toMatch(/^\d+$/);
-      expect(rows.rows[2]?.tx).toBe(rows.rows[1]?.tx);
+      expect(before[1]?.tx).toMatch(/^\d+$/);
+      expect(before[2]?.tx).toBe(before[1]?.tx);
       await expect(
         sql`INSERT INTO event_consumers (name, tx, audit_id) VALUES ('Bad', '1', 0)`.execute(old),
       ).rejects.toThrow(/check constraint/);
+
+      // The chain's consumer starts before every entry, the old one first.
+      await migrate(old);
+      const after = await read();
+      expect(after.map((r) => r.tx)).toEqual(['1', before[1]?.tx, before[1]?.tx]);
+      const consumer = await sql<{ tx: string; audit_id: number }>`
+        SELECT tx::text AS tx, audit_id FROM event_consumers WHERE name = 'audit.chain'`.execute(
+        old,
+      );
+      expect(consumer.rows).toEqual([{ tx: '0', audit_id: 0 }]);
+      const head = await sql<{ seq: number; hash: string }>`
+        SELECT seq, hash FROM audit_chain`.execute(old);
+      expect(head.rows).toEqual([{ seq: 0, hash: '0'.repeat(64) }]);
     } finally {
       await old.destroy();
       await fresh.drop();

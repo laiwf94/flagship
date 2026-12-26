@@ -141,6 +141,7 @@ describe('API keys', () => {
       .selectFrom('audit_log')
       .select('action')
       .where('target_type', '=', 'api_key')
+      .orderBy('id')
       .execute();
     expect(actions.map((a) => a.action)).toEqual([
       'api_key.create',
