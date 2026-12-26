@@ -235,6 +235,23 @@ describe('event bus', () => {
     expect(await readEvents(t.db, head, 0)).toEqual({ events: [], held: false });
   });
 
+  it('orders transaction ids as numbers, so a consumer never moves back when they gain a digit', async () => {
+    await entry('nine');
+    await entry('ten');
+    // Transaction ids are cluster-wide and climb past 9999 to 10000 in any long-lived server.
+    await sql`UPDATE audit_log SET tx = '9'::xid8 WHERE target_key = 'nine'`.execute(t.db);
+    await sql`UPDATE audit_log SET tx = '10'::xid8 WHERE target_key = 'ten'`.execute(t.db);
+    const batch = await readEvents(t.db, { tx: '8', id: 0 }, 2);
+    expect(batch.events.map((e) => [e.tx, e.targetKey])).toEqual([
+      ['9', 'nine'],
+      ['10', 'ten'],
+    ]);
+    // Resuming after the first carries on with the second instead of skipping to later ones.
+    const [first] = batch.events;
+    const next = await readEvents(t.db, { tx: first?.tx ?? '', id: first?.id ?? 0 }, 1);
+    expect(next.events.map((e) => e.targetKey)).toEqual(['ten']);
+  });
+
   it('hands every event to a durable consumer exactly once across racing instances', async () => {
     const record =
       (name: string): DurableHandler =>

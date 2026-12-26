@@ -137,8 +137,9 @@ export async function readEvents(db: Db, after: EventCursor, limit: number): Pro
     ])
     .where('tx', 'is not', null)
     .where(sql<boolean>`(tx, id) > (${after.tx}::xid8, ${after.id}::bigint)`)
-    .orderBy('tx')
-    .orderBy('id')
+    // The column, not the text alias selected above: as text, 10000 sorts before 9999.
+    .orderBy('audit_log.tx')
+    .orderBy('audit_log.id')
     .limit(limit)
     .execute();
   const ready = rows.filter((r) => r.ready);
