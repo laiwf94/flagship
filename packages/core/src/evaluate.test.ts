@@ -306,6 +306,8 @@ function referenceAttribute(c: AttributeClause, ctx: Context): boolean {
   const raw = own(ctx, c.attribute);
   if (raw === undefined || raw === null) return false;
   const values = Array.isArray(raw) ? raw : [raw];
+  const instant = (x: unknown) =>
+    typeof x === 'number' ? x : typeof x === 'string' ? Date.parse(x) : NaN;
   const version = (s: string) => s.split('.').map(Number);
   const cmpVersion = (a: string, b: string) => {
     const [x, y] = [version(a), version(b)];
@@ -341,6 +343,11 @@ function referenceAttribute(c: AttributeClause, ctx: Context): boolean {
         return s && /^\d+\.\d+\.\d+$/.test(a) && cmpVersion(a, e) < 0;
       case 'semverGt':
         return s && /^\d+\.\d+\.\d+$/.test(a) && cmpVersion(a, e) > 0;
+      // The arbitraries only write timestamps Date.parse reads the same way.
+      case 'before':
+        return typeof e === 'string' && instant(a) < Date.parse(e);
+      case 'after':
+        return typeof e === 'string' && instant(a) > Date.parse(e);
     }
   };
   const hit = values.some((a) => c.values.some((e) => one(a, e)));

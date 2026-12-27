@@ -36,9 +36,9 @@ if (
 
 A flag has boolean, string, number or JSON variants and is configured separately in each
 environment. Targeting rules look at attributes of the context: equality and lists, string
-tests, number and semantic-version comparisons, and regular expressions. A linear-time engine
-runs the patterns, so a bad one can't hang an SDK. Rules can also point at reusable segments,
-which have include and exclude lists.
+tests, number and semantic-version comparisons, RFC 3339 dates (`before` and `after`), and
+regular expressions. A linear-time engine runs the patterns, so a bad one can't hang an SDK.
+Rules can also point at reusable segments, which have include and exclude lists.
 
 Percentage rollouts use consistent hashing. The same user gets the same variant on every
 server, and raising the percentage never moves anyone out. You can bucket by user, or by any

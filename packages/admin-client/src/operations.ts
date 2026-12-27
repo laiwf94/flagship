@@ -274,7 +274,9 @@ export type Rule = {
           | 'gte'
           | 'semverEq'
           | 'semverLt'
-          | 'semverGt';
+          | 'semverGt'
+          | 'before'
+          | 'after';
         values: (string | number | boolean)[];
         negate?: boolean;
       }
@@ -305,7 +307,9 @@ export type SegmentRule = {
       | 'gte'
       | 'semverEq'
       | 'semverLt'
-      | 'semverGt';
+      | 'semverGt'
+      | 'before'
+      | 'after';
     values: (string | number | boolean)[];
     negate?: boolean;
   }[];

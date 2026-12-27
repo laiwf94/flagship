@@ -2,6 +2,7 @@ import { own, type AttributeOperator } from './limits.js';
 import type { AttributeClause, ClauseValue, Context, ContextValue } from './model.js';
 import { matchesPattern, patternProblem } from './regex.js';
 import { compareSemver, parseSemver } from './semver.js';
+import { instantOf, parseTimestamp } from './time.js';
 
 type Scalar = Exclude<ContextValue, null | unknown[]>;
 
@@ -47,6 +48,14 @@ function matchOne(op: AttributeOperator, actual: Scalar, expected: ClauseValue):
       if (a === undefined || b === undefined) return false;
       const c = compareSemver(a, b);
       return op === 'semverEq' ? c === 0 : op === 'semverLt' ? c < 0 : c > 0;
+    }
+    case 'before':
+    case 'after': {
+      if (typeof expected !== 'string') return false;
+      const a = instantOf(actual);
+      const b = parseTimestamp(expected);
+      if (a === undefined || b === undefined) return false;
+      return op === 'before' ? a < b : a > b;
     }
   }
 }
@@ -111,6 +120,15 @@ export function clauseValueProblems(clause: AttributeClause): [number | undefine
       values.forEach((v, i) => {
         if (typeof v !== 'string' || parseSemver(v) === undefined) {
           out.push([i, 'must be a semantic version such as 2.4.0']);
+        }
+      });
+      break;
+    case 'before':
+    case 'after':
+      single();
+      values.forEach((v, i) => {
+        if (typeof v !== 'string' || parseTimestamp(v) === undefined) {
+          out.push([i, 'must be an RFC 3339 timestamp such as 2027-01-04T09:00:00Z']);
         }
       });
       break;

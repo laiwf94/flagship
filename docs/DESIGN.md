@@ -66,6 +66,7 @@ Reason names follow the OpenFeature specification so the provider can pass them 
 | `matches`                            | the pattern finds a match (see [Regex safety](#regex-safety))                                                                        |
 | `lt`, `lte`, `gt`, `gte`             | number comparisons                                                                                                                   |
 | `semverEq`, `semverLt`, `semverGt`   | Semantic Versioning 2.0.0 precedence, pre-releases included; `2` and `2.1` are read as `2.0.0` and `2.1.0`, a leading `v` is ignored |
+| `before`, `after`                    | the attribute's instant is strictly earlier / later than the value's (see [Dates](#dates))                                           |
 | `inSegment`                          | the context is in any of the listed segments                                                                                         |
 
 A list attribute matches if any element does. A **missing or null attribute never
@@ -78,6 +79,24 @@ Segment membership checks the exclude list first, then the include list, then th
 segment's rules. Exclusion wins over everything because it is the explicit "never this
 person" an operator reaches for. Include and exclude lists are indexed into sets the first
 time a segment object is evaluated, so a 10,000-member segment costs a hash lookup.
+
+### Dates
+
+`before` and `after` take one RFC 3339 timestamp, such as `2027-01-04T09:00:00Z` or
+`2027-01-04T10:00:00+01:00`, and compare instants, so the offset either side is written in
+doesn't matter. The attribute can be an RFC 3339 string or a number of milliseconds since the
+epoch, compared as it is. A context can send `now` to target by the time of the request,
+which keeps evaluation a pure function of the ruleset and the context.
+
+Every SDK reads timestamps with the same hand-written parser in `packages/core/src/time.ts`,
+ported line for line to `sdk/go/time.go`, rather than `Date.parse` or `time.Parse`, which
+accept more and differ between engines. A timestamp has a four-digit year and two-digit
+fields, each in range for its month and year (no 30 February, no leap second); `T`, `t` or a
+space between date and time; an optional fraction of 1 to 9 digits, cut to milliseconds; and
+`Z`, `z` or a `+hh:mm` / `-hh:mm` offset. Anything else, a bare date included, is not a
+timestamp: a clause value that isn't one is rejected on write, and an attribute that isn't
+one is no match. The instant is computed in integers from the civil date, so both SDKs get
+the same number for the year 0000 as for 2027.
 
 ## Sticky percentage rollouts
 
@@ -894,6 +913,8 @@ every one exactly, and `gofmt` and `go vet` must pass. The vectors cover:
 - MurmurHash3, including lone surrogates, and buckets;
 - number formatting;
 - semver parsing on both sides of the length limit, and ordering;
+- RFC 3339 timestamps: generated valid ones in several offsets, the same with one character
+  changed, and strings built from date and time pieces, each with its instant or rejection;
 - 5,000 patterns, half random characters and half from the supported grammar, each with
   inputs including ones at the 1,024-unit edge;
 - validation of generated rulesets and of randomly mutated rulesets, flags and segments.

@@ -132,6 +132,70 @@ describe('semver clauses', () => {
   });
 });
 
+describe('date clauses', () => {
+  const at = (when: unknown): Context => ({ key: 'k', signedUp: when as string });
+  const date = (op: AttributeOperator, value: string, negate?: boolean) =>
+    clause('signedUp', op, [value], negate);
+  const cutoff = '2027-01-04T09:00:00Z';
+
+  it('compares instants, whatever offset either side is written in', () => {
+    expect(matchAttributeClause(date('before', cutoff), at('2027-01-04T09:59:59+01:00'))).toBe(
+      true,
+    );
+    expect(matchAttributeClause(date('before', cutoff), at('2027-01-04T10:00:00+01:00'))).toBe(
+      false,
+    );
+    expect(matchAttributeClause(date('after', '2027-01-04T04:00:00-05:00'), at(cutoff))).toBe(
+      false,
+    );
+    expect(matchAttributeClause(date('after', cutoff), at('2027-01-04T09:00:00.001Z'))).toBe(true);
+  });
+
+  it('is strict at the instant itself', () => {
+    expect(matchAttributeClause(date('before', cutoff), at(cutoff))).toBe(false);
+    expect(matchAttributeClause(date('after', cutoff), at(cutoff))).toBe(false);
+  });
+
+  it('reads a number attribute as milliseconds since the epoch', () => {
+    const ms = Date.UTC(2027, 0, 4, 9);
+    expect(matchAttributeClause(date('before', cutoff), at(ms - 1))).toBe(true);
+    expect(matchAttributeClause(date('before', cutoff), at(ms))).toBe(false);
+    expect(matchAttributeClause(date('after', cutoff), at(ms + 0.5))).toBe(true);
+  });
+
+  it('does not match a value that is not a timestamp, but its negation does', () => {
+    for (const bad of [
+      '2027-01-04',
+      'Mon, 04 Jan 2027 09:00:00 GMT',
+      '2027-02-29T00:00:00Z',
+      true,
+    ]) {
+      expect(matchAttributeClause(date('before', '2030-01-01T00:00:00Z'), at(bad))).toBe(false);
+      expect(matchAttributeClause(date('before', '2030-01-01T00:00:00Z', true), at(bad))).toBe(
+        true,
+      );
+    }
+  });
+
+  it('does not match against a clause value that is not a timestamp', () => {
+    expect(matchAttributeClause(date('after', 'yesterday'), at(cutoff))).toBe(false);
+    expect(matchAttributeClause(clause('signedUp', 'after', [0]), at(cutoff))).toBe(false);
+  });
+
+  it('matches a list of timestamps when any element satisfies the clause', () => {
+    const logins: Context = { key: 'k', logins: ['junk', '2026-12-01T00:00:00Z', 1e15] };
+    expect(matchAttributeClause(clause('logins', 'before', ['2026-12-02T00:00:00Z']), logins)).toBe(
+      true,
+    );
+    expect(matchAttributeClause(clause('logins', 'after', ['2027-01-01T00:00:00Z']), logins)).toBe(
+      true,
+    );
+    expect(matchAttributeClause(clause('logins', 'before', ['2000-01-01T00:00:00Z']), logins)).toBe(
+      false,
+    );
+  });
+});
+
 describe('clauseValueProblems', () => {
   it.each<[AttributeClause, string[]]>([
     [clause('a', 'equals', ['x', 'y']), ['"equals" takes exactly one value']],
@@ -149,6 +213,15 @@ describe('clauseValueProblems', () => {
     [clause('a', 'gte', [1, 2]), ['"gte" takes exactly one value']],
     [clause('a', 'semverLt', ['two']), ['0: must be a semantic version such as 2.4.0']],
     [clause('a', 'semverGt', ['2.0.0']), []],
+    [clause('a', 'before', ['2027-01-04T09:00:00Z']), []],
+    [
+      clause('a', 'after', ['2027-01-04', 1_798_000_000_000]),
+      [
+        '"after" takes exactly one value',
+        '0: must be an RFC 3339 timestamp such as 2027-01-04T09:00:00Z',
+        '1: must be an RFC 3339 timestamp such as 2027-01-04T09:00:00Z',
+      ],
+    ],
   ])('%j', (c, expected) => {
     expect(clauseValueProblems(c).map(([i, m]) => (i === undefined ? m : `${i}: ${m}`))).toEqual(
       expected,

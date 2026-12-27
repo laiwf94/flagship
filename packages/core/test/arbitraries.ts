@@ -16,6 +16,23 @@ export const ATTRIBUTES = ['country', 'plan', 'age', 'version', 'email', 'groups
 
 const word = fc.constantFrom('us', 'de', 'jp', 'free', 'pro', 'beta', 'staff', 'acme');
 
+/** Instants around the start of 2027, written with different offsets and precisions. */
+export const timestampArb: fc.Arbitrary<string> = fc
+  .tuple(
+    fc.integer({ min: Date.UTC(2026, 11, 30), max: Date.UTC(2027, 0, 3) }),
+    fc.constantFrom(0, 60, -300, 330, 840, -720),
+    fc.boolean(),
+  )
+  .map(([ms, offset, fraction]) => {
+    const local = new Date(ms + offset * 60_000).toISOString();
+    const abs = Math.abs(offset);
+    const zone =
+      offset === 0
+        ? 'Z'
+        : `${offset < 0 ? '-' : '+'}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
+    return `${local.slice(0, fraction ? 23 : 19)}${zone}`;
+  });
+
 export const attributeClause: fc.Arbitrary<AttributeClause> = fc.oneof(
   fc.record({
     attribute: fc.constantFrom('country', 'plan', 'groups'),
@@ -45,6 +62,12 @@ export const attributeClause: fc.Arbitrary<AttributeClause> = fc.oneof(
     attribute: fc.constant('email'),
     operator: fc.constant('matches'),
     values: fc.constantFrom('@acme\\.com$', '^[a-m]', 'test').map((p) => [p]),
+    negate: fc.boolean(),
+  }),
+  fc.record({
+    attribute: fc.constant('signedUp'),
+    operator: fc.constantFrom('before', 'after'),
+    values: timestampArb.map((t) => [t]),
     negate: fc.boolean(),
   }),
 );
@@ -188,6 +211,10 @@ export const contextArb: fc.Arbitrary<Context> = fc.record(
     version: fc.tuple(fc.nat(3), fc.nat(3), fc.nat(3)).map(([a, b, c]) => `${a}.${b}.${c}`),
     email: fc.constantFrom('alice@acme.com', 'zed@example.org', 'test@acme.com'),
     groups: fc.uniqueArray(fc.constantFrom('beta', 'staff', 'acme'), { maxLength: 3 }),
+    signedUp: fc.oneof(
+      timestampArb,
+      fc.integer({ min: Date.UTC(2026, 11, 30), max: Date.UTC(2027, 0, 3) }),
+    ),
   },
   { requiredKeys: ['key'] },
 );

@@ -3548,7 +3548,9 @@
                         "gte",
                         "semverEq",
                         "semverLt",
-                        "semverGt"
+                        "semverGt",
+                        "before",
+                        "after"
                       ]
                     },
                     "values": {
@@ -3621,7 +3623,9 @@
                     "gte",
                     "semverEq",
                     "semverLt",
-                    "semverGt"
+                    "semverGt",
+                    "before",
+                    "after"
                   ]
                 },
                 "values": {

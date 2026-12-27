@@ -1,0 +1,576 @@
+{
+  "name": "dates",
+  "description": "The before and after operators: RFC 3339 timestamps in any offset, numbers as milliseconds since the epoch, strict comparison, rejected strings, lists, negation and segment rules.",
+  "ruleset": {
+    "environment": "conformance",
+    "version": 1,
+    "flags": {
+      "signup-before": {
+        "key": "signup-before",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "attribute": "signedUp",
+                "operator": "before",
+                "values": ["2027-01-04T09:00:00Z"]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "signup-before",
+        "clientSide": true,
+        "version": 1
+      },
+      "launch-after": {
+        "key": "launch-after",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "attribute": "now",
+                "operator": "after",
+                "values": ["2027-01-04T10:00:00+01:00"]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "launch-after",
+        "clientSide": true,
+        "version": 1
+      },
+      "trial-window": {
+        "key": "trial-window",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "attribute": "signedUp",
+                "operator": "after",
+                "values": ["2027-01-01T00:00:00Z"]
+              },
+              {
+                "attribute": "signedUp",
+                "operator": "before",
+                "values": ["2027-02-01T00:00:00-08:00"]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "trial-window",
+        "clientSide": true,
+        "version": 1
+      },
+      "not-churned": {
+        "key": "not-churned",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "attribute": "lastSeen",
+                "operator": "before",
+                "values": ["2026-12-01T00:00:00Z"],
+                "negate": true
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "not-churned",
+        "clientSide": true,
+        "version": 1
+      },
+      "recent-users": {
+        "key": "recent-users",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "operator": "inSegment",
+                "segments": ["recent"]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "recent-users",
+        "clientSide": true,
+        "version": 1
+      }
+    },
+    "segments": {
+      "recent": {
+        "key": "recent",
+        "included": [],
+        "excluded": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "attribute": "signedUp",
+                "operator": "after",
+                "values": ["2026-12-01T00:00:00+00:00"]
+              }
+            ]
+          }
+        ],
+        "version": 1
+      }
+    }
+  },
+  "tests": [
+    {
+      "name": "signup-before #1",
+      "flag": "signup-before",
+      "context": {
+        "key": "alice",
+        "signedUp": "2027-01-04T09:59:59+01:00"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "signup-before #2",
+      "flag": "signup-before",
+      "context": {
+        "key": "alice",
+        "signedUp": "2027-01-04T10:00:00+01:00"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "signup-before #3",
+      "flag": "signup-before",
+      "context": {
+        "key": "alice",
+        "signedUp": 1799053199999
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "signup-before #4",
+      "flag": "signup-before",
+      "context": {
+        "key": "alice",
+        "signedUp": 1799053200000
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "signup-before #5",
+      "flag": "signup-before",
+      "context": {
+        "key": "alice",
+        "signedUp": "2027-01-04"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "signup-before #6",
+      "flag": "signup-before",
+      "context": {
+        "key": "alice",
+        "signedUp": ["junk", "2026-06-01T00:00:00Z"]
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "signup-before #7",
+      "flag": "signup-before",
+      "context": {
+        "key": "alice"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "signup-before #8",
+      "flag": "signup-before",
+      "context": {
+        "key": "alice",
+        "signedUp": "2027-01-04T08:59:59.999999999Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "signup-before #9",
+      "flag": "signup-before",
+      "context": {
+        "key": "alice",
+        "signedUp": "2027-01-04t08:00:00z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "launch-after #1",
+      "flag": "launch-after",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-04T09:00:00.001Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "launch-after #2",
+      "flag": "launch-after",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-04T04:00:00-05:00"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "launch-after #3",
+      "flag": "launch-after",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-04 09:30:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "launch-after #4",
+      "flag": "launch-after",
+      "context": {
+        "key": "alice",
+        "now": "2016-12-31T23:59:60Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "launch-after #5",
+      "flag": "launch-after",
+      "context": {
+        "key": "alice",
+        "now": "2027-02-29T00:00:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "launch-after #6",
+      "flag": "launch-after",
+      "context": {
+        "key": "alice",
+        "now": true
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "launch-after #7",
+      "flag": "launch-after",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-04T09:30:00+0100"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "trial-window #1",
+      "flag": "trial-window",
+      "context": {
+        "key": "alice",
+        "signedUp": "2027-01-15T12:00:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "trial-window #2",
+      "flag": "trial-window",
+      "context": {
+        "key": "alice",
+        "signedUp": "2027-02-01T07:59:59Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "trial-window #3",
+      "flag": "trial-window",
+      "context": {
+        "key": "alice",
+        "signedUp": "2027-02-01T08:00:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "trial-window #4",
+      "flag": "trial-window",
+      "context": {
+        "key": "alice",
+        "signedUp": "2026-12-31T23:59:59Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "not-churned #1",
+      "flag": "not-churned",
+      "context": {
+        "key": "alice",
+        "lastSeen": "2026-12-15T00:00:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "not-churned #2",
+      "flag": "not-churned",
+      "context": {
+        "key": "alice",
+        "lastSeen": "2026-11-15T00:00:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "not-churned #3",
+      "flag": "not-churned",
+      "context": {
+        "key": "alice",
+        "lastSeen": "garbage"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "not-churned #4",
+      "flag": "not-churned",
+      "context": {
+        "key": "alice"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "recent-users #1",
+      "flag": "recent-users",
+      "context": {
+        "key": "alice",
+        "signedUp": "2026-12-02T00:00:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "recent-users #2",
+      "flag": "recent-users",
+      "context": {
+        "key": "alice",
+        "signedUp": 1796083200000
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "recent-users #3",
+      "flag": "recent-users",
+      "context": {
+        "key": "alice",
+        "signedUp": 1796083200001
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    }
+  ]
+}

@@ -123,6 +123,22 @@ func matchOne(op string, actual scalar, expected *ClauseValue, pattern *compiled
 			return c < 0
 		}
 		return c > 0
+	case "before", "after":
+		if expected.Kind != KindString {
+			return false
+		}
+		a, ok := instantOf(actual)
+		if !ok {
+			return false
+		}
+		b, ok := parseTimestamp(expected.String)
+		if !ok {
+			return false
+		}
+		if op == "before" {
+			return a < b
+		}
+		return a > b
 	}
 	return false
 }
@@ -245,6 +261,13 @@ func clauseValueProblems(c *Clause) []valueProblem {
 		for i, v := range c.Values {
 			if _, ok := parseSemver(v.String); v.Kind != KindString || !ok {
 				out = append(out, valueProblem{i, "must be a semantic version such as 2.4.0"})
+			}
+		}
+	case "before", "after":
+		single()
+		for i, v := range c.Values {
+			if _, ok := parseTimestamp(v.String); v.Kind != KindString || !ok {
+				out = append(out, valueProblem{i, "must be an RFC 3339 timestamp such as 2027-01-04T09:00:00Z"})
 			}
 		}
 	}

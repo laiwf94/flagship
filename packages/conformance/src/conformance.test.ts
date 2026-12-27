@@ -28,7 +28,7 @@ describe('conformance cases', () => {
         ),
       ),
     );
-    expect(operators.size).toBe(14);
+    expect(operators.size).toBe(16);
   });
 });
 

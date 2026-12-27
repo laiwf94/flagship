@@ -39,6 +39,10 @@ type vectors struct {
 		A, B string
 		Sign int
 	}
+	Timestamps []struct {
+		Input  string
+		Millis *float64
+	}
 	Patterns []struct {
 		Pattern string
 		Problem *string
@@ -121,6 +125,19 @@ func TestVectors(t *testing.T) {
 		for _, c := range v.Numbers {
 			if got := jsNumberString(c.Value); got != c.Text {
 				m.report("jsNumberString(%v) = %q, want %q", c.Value, got, c.Text)
+			}
+		}
+	})
+
+	t.Run("timestamps", func(t *testing.T) {
+		m := &mismatches{t: t}
+		for _, c := range v.Timestamps {
+			got, ok := parseTimestamp(c.Input)
+			switch {
+			case ok != (c.Millis != nil):
+				m.report("parseTimestamp(%q) ok = %v, want %v", c.Input, ok, c.Millis != nil)
+			case ok && got != *c.Millis:
+				m.report("parseTimestamp(%q) = %v, want %v", c.Input, got, *c.Millis)
 			}
 		}
 	})

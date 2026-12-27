@@ -11,7 +11,7 @@ export type OperatorKey = AttributeClause['operator'] | 'inSegment';
 export const OPERATORS: {
   value: OperatorKey;
   label: string;
-  kind: 'list' | 'one' | 'number' | 'version' | 'pattern' | 'segment';
+  kind: 'list' | 'one' | 'number' | 'version' | 'timestamp' | 'pattern' | 'segment';
 }[] = [
   { value: 'in', label: 'is one of', kind: 'list' },
   { value: 'equals', label: 'is', kind: 'one' },
@@ -26,6 +26,8 @@ export const OPERATORS: {
   { value: 'semverEq', label: 'version is', kind: 'version' },
   { value: 'semverLt', label: 'version is below', kind: 'version' },
   { value: 'semverGt', label: 'version is above', kind: 'version' },
+  { value: 'before', label: 'is before', kind: 'timestamp' },
+  { value: 'after', label: 'is after', kind: 'timestamp' },
   { value: 'inSegment', label: 'is in segment', kind: 'segment' },
 ];
 

@@ -60,6 +60,8 @@ export const ATTRIBUTE_OPERATORS = [
   'semverEq',
   'semverLt',
   'semverGt',
+  'before',
+  'after',
 ] as const;
 export type AttributeOperator = (typeof ATTRIBUTE_OPERATORS)[number];
 

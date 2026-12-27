@@ -22,7 +22,8 @@ function parseValues(
     const n = Number(text.trim());
     return [text.trim() === '' || !Number.isFinite(n) ? text : n];
   }
-  if (kind === 'one' || kind === 'pattern' || kind === 'version') return [text];
+  if (kind === 'one' || kind === 'pattern' || kind === 'version' || kind === 'timestamp')
+    return [text];
   const parts = text.split(',').map((s) => s.trim());
   return parts.length === 0
     ? ['']
@@ -149,9 +150,17 @@ export function ClauseRow({
           <input
             id={`${id}-v`}
             type={kind === 'number' ? 'number' : 'text'}
-            className={kind === 'pattern' || kind === 'version' ? 'mono' : undefined}
+            className={
+              kind === 'pattern' || kind === 'version' || kind === 'timestamp' ? 'mono' : undefined
+            }
             placeholder={
-              kind === 'list' ? 'Comma separated' : kind === 'version' ? '2.4.0' : undefined
+              kind === 'list'
+                ? 'Comma separated'
+                : kind === 'version'
+                  ? '2.4.0'
+                  : kind === 'timestamp'
+                    ? '2027-01-04T09:00:00Z'
+                    : undefined
             }
             value={valuesText(clause)}
             aria-invalid={error === undefined ? undefined : true}

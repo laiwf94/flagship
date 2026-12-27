@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { rulesetArb } from '../test/arbitraries.js';
+import { rulesetArb, timestampArb } from '../test/arbitraries.js';
 import { booleanFlag, ruleset, segment } from '../test/fixtures.js';
 import { mutate, mutation, type Json } from '../test/mutations.js';
 import { bucketOf } from './bucket.js';
@@ -22,6 +22,7 @@ import { LIMITS } from './limits.js';
 import type { Ruleset } from './model.js';
 import { patternProblem, matchesPattern } from './regex.js';
 import { compareSemver, parseSemver } from './semver.js';
+import { parseTimestamp } from './time.js';
 import { parseFlag, parseRuleset, parseSegment } from './shape.js';
 
 const goDir = join(import.meta.dirname, '..', '..', '..', 'sdk', 'go');
@@ -132,6 +133,68 @@ function semverVectors() {
   return [...fixed, ...sample(semverString, 3000, 7)].map((input) => ({
     input,
     parsed: parseSemver(input) ?? null,
+  }));
+}
+
+const timestampPiece = fc.constantFrom(
+  '2027',
+  '0000',
+  '9999',
+  '-',
+  '-01',
+  '-02',
+  '-12',
+  '-13',
+  '-28',
+  '-29',
+  '-31',
+  'T',
+  't',
+  ' ',
+  '_',
+  '00',
+  '23',
+  '24',
+  ':',
+  ':59',
+  ':60',
+  '.',
+  '.5',
+  '.123456789',
+  '.1234567890',
+  'Z',
+  'z',
+  '+01:00',
+  '-23:59',
+  '+24:00',
+  '+0100',
+  'é',
+  '２',
+);
+const timestampString = fc.oneof(
+  timestampArb,
+  fc.array(timestampPiece, { minLength: 1, maxLength: 12 }).map((parts) => parts.join('')),
+  // A valid timestamp with one character changed or removed.
+  fc
+    .tuple(timestampArb, fc.nat(30), fc.constantFrom('0', '9', ':', '-', 'T', 'Z', '+', '.', ''))
+    .map(([t, i, c]) => t.slice(0, i) + c + t.slice(i + 1)),
+);
+
+function timestampVectors() {
+  const fixed = [
+    '',
+    '1970-01-01T00:00:00Z',
+    '0000-01-01T00:00:00+23:59',
+    '9999-12-31T23:59:59.999999999-23:59',
+    '2024-02-29T12:00:00.5Z',
+    '2023-02-29T12:00:00Z',
+    '1900-02-29T00:00:00Z',
+    '2000-02-29T00:00:00Z',
+    '2016-12-31T23:59:60Z',
+  ];
+  return [...fixed, ...sample(timestampString, 4000, 17)].map((input) => ({
+    input,
+    millis: parseTimestamp(input) ?? null,
   }));
 }
 
@@ -367,6 +430,12 @@ const contextArb = fc
               fc.string({ unit: 'grapheme', maxLength: 10 }),
             ),
             org: fc.oneof(word, fc.nat(1000), fc.constant('')),
+            signedUp: fc.oneof(
+              timestampString,
+              fc.integer({ min: Date.UTC(2026, 11, 30), max: Date.UTC(2027, 0, 3) }),
+              fc.double({ noNaN: true }),
+              fc.boolean(),
+            ),
           },
           { requiredKeys: ['key'] },
         ),
@@ -395,6 +464,7 @@ describe('the Go SDK in sdk/go', () => {
         numbers: numberVectors(),
         semver: semverVectors(),
         semverOrder: semverOrderVectors(),
+        timestamps: timestampVectors(),
         patterns: patternVectors(),
         validation: validationVectors(),
         evaluations: evaluationVectors(),
