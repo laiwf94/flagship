@@ -663,7 +663,11 @@ func TestPollsWhileStreamIsDown(t *testing.T) {
 	if conn.header.Get("Last-Event-ID") != "" {
 		t.Fatal("a polled ruleset has no stream position")
 	}
-	waitFor(t, "ready on the stream", func() bool { return c.Status() == StatusReady })
+	// Listeners run after the status changes, so wait for the event too.
+	waitFor(t, "ready on the stream", func() bool {
+		st := r.statusList()
+		return c.Status() == StatusReady && len(st) > 0 && st[len(st)-1] == StatusReady
+	})
 	st := r.statusList()
 	if len(st) < 3 || st[0] != StatusReady {
 		t.Fatalf("statuses %v", st)

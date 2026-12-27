@@ -570,6 +570,10 @@ func (c *Client) publish(rs *Ruleset) {
 	first := c.snap.Load() == nil
 	c.snap.Store(&snapshot{rs: rs, checksum: c.digest.checksum()})
 	if first {
+		// Only a verified ruleset from a working stream or a successful poll
+		// gets here. Say so before WaitForReady returns, so that Status
+		// agrees with it; the poll or stream loop refreshes it afterwards.
+		c.setStatus(StatusReady)
 		c.readyOnce.Do(func() { close(c.readyCh) })
 	}
 }
