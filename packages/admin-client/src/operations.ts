@@ -1036,6 +1036,7 @@ export const OPERATIONS = {
     empty: false,
   },
   getSession: { method: 'GET', path: '/session', params: [], empty: false },
+  getSignInOptions: { method: 'GET', path: '/session/options', params: [], empty: false },
   getWebhook: {
     method: 'GET',
     path: '/projects/{project}/webhooks/{id}',
@@ -1663,6 +1664,15 @@ export abstract class AdminOperations {
    */
   getSession(): Promise<unknown> {
     return this.send(OPERATIONS.getSession, {});
+  }
+
+  /**
+   * How people can sign in: single sign-on when it is configured, besides passwords
+   *
+   * GET /session/options
+   */
+  getSignInOptions(): Promise<unknown> {
+    return this.send(OPERATIONS.getSignInOptions, {});
   }
 
   /**

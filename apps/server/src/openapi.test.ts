@@ -138,6 +138,7 @@ describe('GET /api/openapi.json', () => {
   it('states how each operation authenticates, with the token scope and role', () => {
     expect(operation('/session', 'post').security).toEqual([]);
     expect(operation('/session', 'post')['x-flagship-role']).toBe('none');
+    expect(operation('/session/options', 'get').security).toEqual([]);
     expect(operation('/tokens', 'get').security).toEqual([{ session: [] }]);
     expect(operation('/tokens', 'post').security).toEqual([{ session: [], csrf: [] }]);
     expect(operation('/projects/{project}/flags', 'get').security).toEqual([

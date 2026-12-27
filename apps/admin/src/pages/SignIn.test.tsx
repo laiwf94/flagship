@@ -2,6 +2,7 @@ import { screen, waitFor } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { apiError, mockApi, projects, session } from '../../test/server';
 import { renderAt } from '../../test/render';
+import { ssoErrorMessage } from './SignIn';
 
 describe('sign-in', () => {
   it('sends people to sign in, then back where they were going', async () => {
@@ -52,6 +53,80 @@ describe('sign-in', () => {
     expect(await screen.findByText(/Too many attempts/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Sign in' }));
     expect(await screen.findByRole('heading', { name: 'Flags' })).toBeTruthy();
+  });
+
+  it('offers single sign-on by name and keeps where people were going', async () => {
+    mockApi({
+      'GET /api/session': apiError(401, 'unauthenticated', 'sign in required'),
+      'GET /api/session/options': { sso: { name: 'Acme ID', loginPath: '/auth/oidc/login' } },
+    });
+    renderAt('/sign-in?next=/p/default/production/flags%3Fstatus%3Don');
+    const link = await screen.findByRole('link', { name: 'Sign in with Acme ID' });
+    expect(link.getAttribute('href')).toBe(
+      '/auth/oidc/login?next=%2Fp%2Fdefault%2Fproduction%2Fflags%3Fstatus%3Don',
+    );
+    // Passwords still work beside it.
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('never sends single sign-on to an off-site next link', async () => {
+    mockApi({
+      'GET /api/session': apiError(401, 'unauthenticated', 'sign in required'),
+      'GET /api/session/options': { sso: { name: 'Acme ID', loginPath: '/auth/oidc/login' } },
+    });
+    renderAt('/sign-in?next=//evil.example');
+    const link = await screen.findByRole('link', { name: 'Sign in with Acme ID' });
+    expect(link.getAttribute('href')).toBe('/auth/oidc/login?next=%2F');
+  });
+
+  it('offers passwords alone without single sign-on, or when the options fail', async () => {
+    mockApi({
+      'GET /api/session': apiError(401, 'unauthenticated', 'sign in required'),
+      'GET /api/session/options': { sso: null },
+    });
+    const first = renderAt('/sign-in');
+    await screen.findByLabelText('Email');
+    await waitFor(() => {
+      expect(screen.queryByRole('link', { name: /Sign in with/ })).toBeNull();
+    });
+    first.unmount();
+    mockApi({
+      'GET /api/session': apiError(401, 'unauthenticated', 'sign in required'),
+      'GET /api/session/options': () => {
+        throw new Error('offline');
+      },
+    });
+    renderAt('/sign-in');
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /Sign in with/ })).toBeNull();
+  });
+
+  it('explains why single sign-on sent people back', async () => {
+    mockApi({
+      'GET /api/session': apiError(401, 'unauthenticated', 'sign in required'),
+      'GET /api/session/options': { sso: { name: 'Acme ID', loginPath: '/auth/oidc/login' } },
+    });
+    renderAt('/sign-in?sso_error=no_role');
+    expect((await screen.findByRole('alert')).textContent).toContain(
+      'isn’t in a group that has access',
+    );
+    for (const reason of [
+      'state',
+      'denied',
+      'failed',
+      'email',
+      'no_role',
+      'disabled',
+      'conflict',
+      'unavailable',
+      'something-new',
+    ]) {
+      expect(ssoErrorMessage(reason)).toMatch(/\.$/);
+    }
+    expect(ssoErrorMessage(null)).toBeUndefined();
+    expect(ssoErrorMessage('something-new')).toBe(ssoErrorMessage('failed'));
+    expect(new Set(['state', 'denied', 'email', 'unavailable'].map(ssoErrorMessage)).size).toBe(4);
   });
 
   it('signs out from the header', async () => {

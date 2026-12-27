@@ -929,6 +929,24 @@ a.row:hover {
   box-shadow: var(--shadow);
 }
 
+.signin-or {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.signin-or::before,
+.signin-or::after {
+  content: '';
+  flex: 1;
+  border-top: 1px solid var(--border);
+}
+
+.signin a.btn {
+  text-decoration: none;
+}
+
 /* Flag editor */
 
 .tabs {

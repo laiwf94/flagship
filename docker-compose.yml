@@ -25,6 +25,10 @@ x-flagship: &flagship
     # Seals webhook secrets at rest (32 bytes, base64). Demo only: generate
     # your own with `openssl rand -base64 32` and keep it out of the repo.
     FLAGSHIP_SECRET_KEY: aZuSugg53F4nESgW0F13JGruF7ZDgToGN/U3AcJHPw4=
+    # Signs the audit chain's head once a UTC day (an Ed25519 seed from
+    # `flagship audit keygen`). Demo only, like the key above: examples/audit.sh
+    # holds its public half and verifies exports against it.
+    FLAGSHIP_AUDIT_SIGNING_KEY: QBtFXYRt3dL7bSpVL0JhLcXu9rLxgA5AvIVW8tv7UKw=
     # Traces go to an OTLP/HTTP collector when this names one, as
     # examples/demo.sh does with a collector on the Docker host; empty is off.
     FLAGSHIP_OTLP_ENDPOINT: ${FLAGSHIP_OTLP_ENDPOINT:-}

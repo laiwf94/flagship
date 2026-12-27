@@ -9,7 +9,7 @@ import {
   SESSION_COOKIE,
 } from '../auth/sessions.js';
 import { currentUser } from '../auth/guard.js';
-import { NO_PASSWORD } from '../auth/oidc.js';
+import { NO_PASSWORD, OIDC_LOGIN_PATH } from '../auth/oidc.js';
 import type { Context } from '../context.js';
 import { AppError, parse } from '../errors.js';
 import { operations } from '../openapi.js';
@@ -118,6 +118,29 @@ export function sessionRoutes(ctx: Context, limiter: SignInLimiter) {
           user: { id: user.id, email: user.email, name: user.name, role: user.role },
           projectRoles: await projectRolesOf(ctx.db, user.id),
           csrfToken: session.csrfToken,
+        };
+      },
+    );
+
+    api.get(
+      '/session/options',
+      {
+        config: {
+          public: true,
+          openapi: op(
+            'getSignInOptions',
+            'How people can sign in: single sign-on when it is configured, besides passwords',
+          ),
+        },
+      },
+      async (_request, reply) => {
+        // Settings, not a user's data, but they change with a restart.
+        void reply.header('cache-control', 'no-store');
+        return {
+          sso:
+            ctx.config.oidc === undefined
+              ? null
+              : { name: ctx.config.oidc.name, loginPath: OIDC_LOGIN_PATH },
         };
       },
     );

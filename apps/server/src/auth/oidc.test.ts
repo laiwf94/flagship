@@ -135,6 +135,13 @@ function refused(res: LightMyRequestResponse, reason: string): void {
 }
 
 describe('sign-in with OIDC', () => {
+  it('is offered to the sign-in page by name, before anyone is signed in', async () => {
+    const res = await t.app.server.inject({ method: 'GET', url: '/api/session/options' });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.json()).toEqual({ sso: { name: 'Example SSO', loginPath: '/auth/oidc/login' } });
+  });
+
   it('sends the browser to the provider with PKCE, state and nonce, bound by a cookie', async () => {
     const { login, state, authorize: url } = await start(t, '/projects/demo?tab=flags');
     expect(`${url.origin}${url.pathname}`).toBe(`${idp.issuer}/authorize`);
@@ -641,6 +648,8 @@ describe('without OIDC configured', () => {
     try {
       const res = await plain.app.server.inject({ method: 'GET', url: '/auth/oidc/login' });
       expect(res.statusCode).toBe(404);
+      const options = await plain.app.server.inject({ method: 'GET', url: '/api/session/options' });
+      expect(options.json()).toEqual({ sso: null });
     } finally {
       await plain.close();
     }

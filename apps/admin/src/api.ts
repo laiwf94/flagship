@@ -511,6 +511,8 @@ export const api = {
   signIn: (email: string, password: string) =>
     request<{ user: User; csrfToken: string }>('POST', '/api/session', { email, password }),
   signOut: () => request<undefined>('DELETE', '/api/session'),
+  signInOptions: () =>
+    request<{ sso: { name: string; loginPath: string } | null }>('GET', '/api/session/options'),
   projects: () => request<{ projects: Project[] }>('GET', '/api/projects'),
 
   flags: (project: string, params: Record<string, string | undefined>) => {

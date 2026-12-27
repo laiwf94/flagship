@@ -1296,6 +1296,15 @@ Every refusal redirects to `/sign-in?sso_error=<reason>` (`state`, `denied`, `fa
 `flagship_oidc_sign_ins_total{result}`. The routes sit outside `/api` because they answer with
 redirects, not JSON, and they are not registered at all without the settings.
 
+**The sign-in page.** `GET /api/session/options` is public and answers
+`{"sso": {"name": "<FLAGSHIP_OIDC_NAME>", "loginPath": "/auth/oidc/login"}}`, or `{"sso": null}`
+without the settings, with `Cache-Control: no-store`. The admin UI's sign-in page reads it and,
+under the password form, links **Sign in with &lt;name&gt;** to the login path with its own
+`?next=` (already checked to be a same-site path), as a full page load because the answer is a
+redirect. Each `sso_error` reason has a sentence for the person signing in, with an unknown one
+read as `failed`. If the options can't be read, the page offers passwords alone, which always
+work.
+
 **Discovery and keys.** The provider's `/.well-known/openid-configuration` is fetched on first
 use, so startup never waits on it, and kept for an hour. Its `issuer` must equal the configured
 one exactly, it must offer S256 if it lists PKCE methods, and its endpoints must be HTTPS unless
@@ -1325,6 +1334,14 @@ its audience (Dex's cross-client trust: refused on `azp`), expiry at the edge of
 claims changed under Dex's signature, a re-signed token under Dex's `kid`, an HMAC token keyed
 with Dex's public key, and `none`. Restarting Dex rotates its keys: the new `kid` is fetched,
 and tokens under the dropped key stop verifying.
+
+The Playwright run starts Dex beside the built server (`e2e/global-setup.ts`; `Dex.start` takes
+the server's callback as an extra redirect URI) and `e2e/sso.spec.ts` signs in from the page in
+Chromium: a deep link sends the browser to sign in, the button goes through Dex with S256, a
+state and a nonce, and the browser lands back on the deep link as Dex's user with the role its
+`authors` group maps to. Signing out and in again finds the same user. The same email can't sign
+in with a password, and a callback this browser didn't start lands on the page with its
+explanation and no session. axe checks the page with the button.
 
 **Users and roles.** A user is found by provider and subject (`users.oidc_issuer`,
 `users.oidc_subject`, unique together). Failing that, an existing password account with the
@@ -1746,6 +1763,14 @@ the end of the log with and without the head moved back, a relinked chain with t
 hash rewritten to match) and check verify names the first broken entry; property tests over random
 chains check that any changed field, removal or move is reported at the first line it affects and
 never before, and that a relinked chain passes exactly when no checkpoint covers the changed entry.
+
+Against the Docker stack, `examples/audit.sh` (the end of `examples/demo.sh`) does the same from
+outside. `docker-compose.yml` gives both instances a demo-only signing key, and the script holds
+its public half. It waits for today's checkpoint, restarting the first instance if a fresh stack
+was empty at its first housekeeping turn. Then it exports with an `audit:read` token and verifies
+with the pinned key. It also checks that three tampered copies exit 1 with the expected break:
+an edited reason (the entry's own hash), a removed entry (the gap), and an edited first entry with
+every later hash and the header's head recomputed (only the signed checkpoint disagrees).
 
 Keys are PEM files or the raw 32-byte key in base64; pass several after a rotation. Without a
 key the chain and the checkpoints' hashes are still checked, and the result says the signatures

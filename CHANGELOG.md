@@ -4,6 +4,47 @@ Notable changes to flagship. Each entry links the roadmap issue it belongs to.
 
 ## Unreleased
 
+### Identity and access ([#34](https://github.com/laiwf94/flagship/issues/34), 2026-12-28 to 2027-01-03)
+
+Migrations 024 (`oidc_logins` and the provider and subject on `users`), 025 (`project_roles`),
+026 (`environments.write_role`) and 027 (the audit chain: `chain_seq`, `chain_prev` and
+`chain_hash` on `audit_log`, `audit_chain` and `audit_checkpoints`). New server settings:
+`FLAGSHIP_OIDC_ISSUER`, `FLAGSHIP_OIDC_CLIENT_ID`, `FLAGSHIP_OIDC_CLIENT_SECRET`,
+`FLAGSHIP_OIDC_REDIRECT_URL`, `FLAGSHIP_OIDC_SCOPES` (`openid email profile`),
+`FLAGSHIP_OIDC_GROUPS_CLAIM` (`groups`), `FLAGSHIP_OIDC_ROLE_MAP`, `FLAGSHIP_OIDC_DEFAULT_ROLE`
+(`none`), `FLAGSHIP_OIDC_NAME` (`Single sign-on`), `FLAGSHIP_OIDC_ALLOW_HTTP` (false) and
+`FLAGSHIP_AUDIT_SIGNING_KEY`. Single sign-on and checkpoints are off until set.
+
+#### Added
+
+- OIDC single sign-on written against `node:crypto`: the authorization code flow with PKCE
+  (S256), a state bound to the browser by a cookie, and a nonce; ID tokens (RS256 and ES256)
+  verified against a JWKS cached for its max-age and fetched again on rotation; groups mapped
+  to roles on every sign-in. Tested against a scriptable provider and against Dex in
+  Testcontainers with forged, expired and wrong-audience tokens.
+- The sign-in page offers **Sign in with** the provider's name when single sign-on is set,
+  from the new public `GET /api/session/options`, and explains each refusal it is sent back
+  with. Playwright signs in through Dex from the page.
+- Roles per project (`/api/projects/:p/members`): a grant can only add to a user's role
+  everywhere. Every `/api` request is decided by one pure policy function, with a registry
+  test over every route.
+- Environment write roles (`PUT .../environments/:e/write-role`): below the role, editors
+  propose change requests and only holders approve and apply. The admin UI has a Settings
+  control for it, and offers propose-only editing below it.
+- A tamper-evident audit log. Entries are hash-chained in commit order, and with a signing key
+  the head is signed with Ed25519 once a UTC day. `GET /api/audit/chain` and
+  `GET /api/audit/checkpoints` serve the chain and its checkpoints to admins (tokens with
+  `audit:read`). `flagship audit export` writes JSON lines, `flagship audit verify`
+  names the first broken link, and `flagship audit keygen` makes a key pair.
+- `examples/audit.sh`, run at the end of `examples/demo.sh`, verifies an export from the Docker
+  stack against the demo key's public half. It then shows verify failing on an edited entry, a
+  removed entry, and an edited entry with the whole chain rehashed.
+
+#### Fixed
+
+- The event bus sorted transaction ids as text, so it delivered events again once the ids
+  gained a digit ([#104](https://github.com/laiwf94/flagship/issues/104)).
+
 ### Operability ([#33](https://github.com/laiwf94/flagship/issues/33), 2026-12-21 to 2026-12-27)
 
 Migrations 022 (`sdk_instances`) and 023 (monthly partitions for `exposure_counts`,

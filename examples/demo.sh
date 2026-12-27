@@ -27,6 +27,10 @@
 # machine, and examples/observability.sh follows one change's trace from the
 # API call on A through B's fan-out to the app that received it, then stops
 # that app and waits for it to show as stale.
+# Last of all, examples/audit.sh exports the audit chain everything above wrote,
+# verifies it against the public half of the stack's demo signing key, and then
+# shows verify failing on copies with an edited entry, a removed entry, and an
+# edited entry whose whole chain was rehashed to hide it.
 # Needs Docker, Node 22, pnpm and Go 1.22 or later. Leaves the stack running;
 # stop it with
 #   docker compose --profile multi --profile relay down -v
@@ -644,6 +648,8 @@ FLAGSHIP_URL=$A FLAGSHIP_URL_B=$B FLAGSHIP_ADMIN_PASSWORD=$PASSWORD bash example
   fail "the Go, edge and React examples did not follow the rollout"
 FLAGSHIP_URL=$A FLAGSHIP_URL_B=$B FLAGSHIP_ADMIN_PASSWORD=$PASSWORD bash examples/relay.sh ||
   fail "apps did not keep evaluating through the relay with A down"
+FLAGSHIP_URL=$A FLAGSHIP_ADMIN_PASSWORD=$PASSWORD bash examples/audit.sh ||
+  fail "the audit export did not verify, or a tampered copy did"
 
 echo "the collector received $(wc -l <"$FLAGSHIP_SPANS") spans from both instances during the demo"
 step "Done. Admin UI: $A or $B (admin@example.com / $PASSWORD)"

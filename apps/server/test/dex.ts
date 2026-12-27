@@ -44,7 +44,7 @@ async function freePort(): Promise<number> {
   });
 }
 
-function config(issuer: string): string {
+function config(issuer: string, redirects: string[]): string {
   // JSON is YAML, and needs no YAML writer.
   return JSON.stringify({
     issuer,
@@ -57,7 +57,7 @@ function config(issuer: string): string {
       {
         ...FLAGSHIP_CLIENT,
         name: 'Flagship',
-        redirectURIs: [DEX_REDIRECT],
+        redirectURIs: [DEX_REDIRECT, ...redirects],
         trustedPeers: [OTHER_CLIENT.id],
       },
       { ...OTHER_CLIENT, name: 'Other app', redirectURIs: [DEX_REDIRECT] },
@@ -85,12 +85,15 @@ export class Dex {
   /**
    * The issuer is in Dex's config, so it must be known before the container
    * starts: a free loopback port is chosen first and mapped as is.
+   * `redirects` are more callback URLs FLAGSHIP_CLIENT may use, such as a
+   * running server's for a browser test.
    */
-  static async start(): Promise<Dex> {
+  static async start(options: { redirects?: string[] } = {}): Promise<Dex> {
     const port = await freePort();
     const issuer = `http://127.0.0.1:${port}/dex`;
+    const content = config(issuer, options.redirects ?? []);
     const container = await new GenericContainer(DEX_IMAGE)
-      .withCopyContentToContainer([{ content: config(issuer), target: '/etc/dex/config.yaml' }])
+      .withCopyContentToContainer([{ content, target: '/etc/dex/config.yaml' }])
       .withCommand(['dex', 'serve', '/etc/dex/config.yaml'])
       .withExposedPorts({ container: 5556, host: port })
       .withWaitStrategy(Wait.forHttp('/dex/.well-known/openid-configuration', 5556))

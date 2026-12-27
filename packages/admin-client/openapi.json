@@ -2793,6 +2793,22 @@
         "x-flagship-role": "viewer"
       }
     },
+    "/session/options": {
+      "get": {
+        "operationId": "getSignInOptions",
+        "summary": "How people can sign in: single sign-on when it is configured, besides passwords",
+        "tags": ["session"],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        },
+        "security": [],
+        "x-flagship-role": "none"
+      }
+    },
     "/session/password": {
       "put": {
         "operationId": "changePassword",
