@@ -7,9 +7,11 @@ import {
   BrowserClient,
   SDK_VERSION,
   browserRuntime,
+  contextKey,
   createClient,
   heartbeatInterval,
   type Context,
+  type ContextAttributes,
 } from './client.js';
 
 type Flags = Record<
@@ -53,7 +55,9 @@ interface Beat {
  * requests count only evaluations and events.
  */
 function fakeServer(
-  answer: (ctx: Context) => { version: number; flags: Flags; checksum?: string } | 'fail' | number,
+  answer: (
+    ctx: ContextAttributes,
+  ) => { version: number; flags: Flags; checksum?: string } | 'fail' | number,
 ) {
   const events: unknown[] = [];
   const bodies: Record<string, unknown[]>[] = [];
@@ -75,7 +79,7 @@ function fakeServer(
       return new Response('{}', { status: 202 });
     }
     if (hold) await new Promise<void>((r) => pending.push(r));
-    const a = answer(body.context as Context);
+    const a = answer(body.context as ContextAttributes);
     if (a === 'fail') throw new TypeError('network down');
     if (typeof a === 'number') return new Response('{}', { status: a });
     return new Response(JSON.stringify(a), { status: 200 });
@@ -324,6 +328,36 @@ describe('BrowserClient', () => {
     c.boolVariation('exp', false);
     await c.flush();
     expect(server.bodies.slice(1).flatMap((b) => b.exposures ?? [])).toEqual([]);
+  });
+
+  it('identifies a multi-kind context in events by its canonical key', async () => {
+    const server = fakeServer(() => ({ version: 1, flags: splitFlags('on') }));
+    const c = make(server, {
+      context: { kind: 'multi', user: { key: 'alice' }, device: { key: 'd%1' } },
+    });
+    await c.ready();
+    c.boolVariation('exp', false);
+    expect(c.track('purchase')).toBe(true);
+    await c.identify({ kind: 'multi', user: { key: '' } });
+    expect(c.track('purchase')).toBe(false);
+    await c.flush();
+    const sent = server.bodies.flatMap((b) => [
+      ...((b.exposures ?? []) as { key: string }[]),
+      ...((b.conversions ?? []) as { key: string }[]),
+    ]);
+    expect(sent.map((e) => e.key)).toEqual(['device:d%251:user:alice', 'device:d%251:user:alice']);
+  });
+
+  it('computes the canonical key as the core does', () => {
+    expect(contextKey({ key: 'alice' })).toBe('alice');
+    expect(contextKey({ key: 'alice', kind: 'multi' })).toBe('alice');
+    expect(contextKey({ kind: 'multi', user: { key: 'alice' } })).toBe('alice');
+    expect(contextKey({ kind: 'multi', user: { key: 'u:1' }, organization: { key: 'acme' } })).toBe(
+      'organization:acme:user:u%3A1',
+    );
+    expect(contextKey({ key: '' })).toBeUndefined();
+    expect(contextKey({ kind: 'multi' })).toBeUndefined();
+    expect(contextKey({ kind: 'multi', user: { key: '' } })).toBeUndefined();
   });
 
   it('keeps events through a 429, refuses invalid conversions and bounds the buffer', async () => {

@@ -91,6 +91,24 @@ describe('bootstrap', () => {
     });
   });
 
+  it('matches values made for a multi-kind context by its canonical key', async () => {
+    const s = server({ version: 3, flags: boot.flags });
+    const context = { kind: 'multi' as const, user: { key: 'u1' }, organization: { key: 'acme' } };
+    const c = make({
+      context,
+      bootstrap: { ...boot, contextKey: 'organization:acme:user:u1' },
+      fetch: s.fetch,
+    });
+    expect(await c.ready(0)).toBe(true);
+    const other = make({
+      context,
+      bootstrap: { ...boot, contextKey: 'u1' },
+      fetch: s.fetch,
+    });
+    expect(await other.ready(0)).toBe(false);
+    s.release();
+  });
+
   it('copies the values, so later edits by the caller do not leak in', () => {
     const s = server({ version: 3, flags: {} });
     const flags = { list: { value: [1, 2], variant: 'a', reason: 'DEFAULT' } };

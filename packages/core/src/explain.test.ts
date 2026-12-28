@@ -2,35 +2,26 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { rulesetArb } from '../test/arbitraries.js';
+import { anyContextArb, rulesetArb } from '../test/arbitraries.js';
 import { booleanFlag, ruleset, segment } from '../test/fixtures.js';
 import { bucketOf } from './bucket.js';
 import { evaluate, explain } from './evaluate.js';
-import { ROLLOUT_TOTAL, type Context, type Ruleset } from './model.js';
-
-const contextArb: fc.Arbitrary<Context> = fc.record(
-  {
-    key: fc.constantFrom('alice', 'bob', 'carol', 'dave', 'erin', 'frank', 'zed'),
-    country: fc.constantFrom('us', 'de', 'jp', 'xx'),
-    plan: fc.constantFrom('free', 'pro', 'acme'),
-    age: fc.integer({ min: -1, max: 101 }),
-    version: fc.tuple(fc.nat(3), fc.nat(3), fc.nat(3)).map(([a, b, c]) => `${a}.${b}.${c}`),
-    email: fc.constantFrom('alice@acme.com', 'zed@example.org', 'test@acme.com'),
-    groups: fc.uniqueArray(fc.constantFrom('beta', 'staff', 'acme'), { maxLength: 3 }),
-  },
-  { requiredKeys: ['key'] },
-);
+import { ROLLOUT_TOTAL, type Ruleset } from './model.js';
 
 describe('explain', () => {
   it('returns exactly what evaluate returns, on random valid rulesets', () => {
     fc.assert(
-      fc.property(rulesetArb, fc.array(contextArb, { minLength: 1, maxLength: 4 }), (rs, ctxs) => {
-        for (const ctx of ctxs) {
-          for (const key of Object.keys(rs.flags)) {
-            expect(explain(rs, key, ctx).evaluation).toEqual(evaluate(rs, key, ctx));
+      fc.property(
+        rulesetArb,
+        fc.array(anyContextArb, { minLength: 1, maxLength: 4 }),
+        (rs, ctxs) => {
+          for (const ctx of ctxs) {
+            for (const key of Object.keys(rs.flags)) {
+              expect(explain(rs, key, ctx).evaluation).toEqual(evaluate(rs, key, ctx));
+            }
           }
-        }
-      }),
+        },
+      ),
       { numRuns: 500 },
     );
   });

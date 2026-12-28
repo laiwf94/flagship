@@ -4,6 +4,8 @@ import type { ProjectExport } from '@flagship/admin-client';
 import {
   ROLLOUT_TOTAL,
   evaluateAll,
+  isEvaluableContext,
+  isMultiContext,
   explain,
   validateRuleset,
   type ClauseTrace,
@@ -20,7 +22,8 @@ import { serveText } from './flags.js';
 /**
  * The context from --context and --key and --attr. An --attr value is read as
  * JSON when it parses (age=30 is a number, beta=true a boolean, tags=["a"] an
- * array) and as a string otherwise; --context is exact.
+ * array) and as a string otherwise; --context is exact. --context can be a
+ * multi-kind context; --key and --attr then set attributes of its user.
  */
 export async function contextFrom(ctx: Context, values: Values): Promise<Record<string, unknown>> {
   let context: Record<string, unknown> = {};
@@ -32,6 +35,14 @@ export async function contextFrom(ctx: Context, values: Values): Promise<Record<
     }
     context = { ...(v as Record<string, unknown>) };
   }
+  const multi = isMultiContext(context);
+  const user = (): Record<string, unknown> => {
+    if (!multi) return context;
+    const found = context.user;
+    const copy = typeof found === 'object' && found !== null ? { ...found } : {};
+    context.user = copy;
+    return copy;
+  };
   for (const pair of strs(values, 'attr')) {
     const eq = pair.indexOf('=');
     if (eq <= 0) throw new UsageError(`--attr takes name=value, not "${pair}"`);
@@ -43,11 +54,16 @@ export async function contextFrom(ctx: Context, values: Values): Promise<Record<
     } catch {
       // Not JSON: keep the string.
     }
-    context[name] = value;
+    user()[name] = value;
   }
   const key = str(values, 'key');
-  if (key !== undefined) context.key = key;
-  if (typeof context.key !== 'string' || context.key === '') {
+  if (key !== undefined) user().key = key;
+  if (multi && !isEvaluableContext(context)) {
+    throw new UsageError(
+      'a multi-kind context needs 1 to 10 kinds named like "organization", each with a non-empty "key"',
+    );
+  }
+  if (!multi && (typeof context.key !== 'string' || context.key === '')) {
     throw new UsageError('the context needs a key: pass --key KEY or include "key" in --context');
   }
   return context;
@@ -94,17 +110,25 @@ function clauseLine(c: ClauseTrace): string {
       .join(', ');
     return `      ${mark}  ${not}in segment ${segments}`;
   }
-  return `      ${mark}  ${c.clause.attribute} ${not}${c.clause.operator} ${c.clause.values
+  const kind =
+    c.clause.contextKind !== undefined && c.clause.contextKind !== 'user'
+      ? `${c.clause.contextKind}.`
+      : '';
+  return `      ${mark}  ${kind}${c.clause.attribute} ${not}${c.clause.operator} ${c.clause.values
     .map((v) => compact(v))
     .join(', ')}`;
 }
 
 function bucketLine(step: Extract<TraceStep, { step: 'rule' | 'fallthrough' }>): string[] {
   if (step.bucket === undefined) return [];
-  const pct = ((step.bucket.bucket / ROLLOUT_TOTAL) * 100).toFixed(3);
-  return [
-    `      bucket ${step.bucket.bucket} of ${ROLLOUT_TOTAL} (${pct}%) by ${step.bucket.bucketBy} = ${compact(step.bucket.value)}`,
-  ];
+  const { bucket, bucketBy, contextKind, value } = step.bucket;
+  const pct = ((bucket / ROLLOUT_TOTAL) * 100).toFixed(3);
+  const by = contextKind === undefined ? bucketBy : `${contextKind}.${bucketBy}`;
+  const of =
+    contextKind !== undefined && value === ''
+      ? `(no ${contextKind} in the context: the last bucket)`
+      : `= ${compact(value)}`;
+  return [`      bucket ${bucket} of ${ROLLOUT_TOTAL} (${pct}%) by ${by} ${of}`];
 }
 
 export function traceText(ruleset: Ruleset, flagKey: string, x: Explanation): string[] {

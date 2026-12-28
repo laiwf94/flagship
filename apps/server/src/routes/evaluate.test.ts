@@ -135,6 +135,49 @@ describe('POST /sdk/v1/evaluate', () => {
     expect(anon.statusCode).toBe(401);
   });
 
+  it('validates multi-kind contexts and says which kind is wrong', async () => {
+    const ok = await evaluate(clientKey, {
+      context: { kind: 'multi', user: { key: 'bob' }, organization: { key: 'acme', seats: 40 } },
+    });
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(Object.keys(ok.json().flags)).toEqual(['web-banner']);
+    const details = async (context: unknown) => {
+      const res = await evaluate(clientKey, { context });
+      expect(res.statusCode).toBe(400);
+      return res.json<{ error: { details: { path: string; message: string }[] } }>().error.details;
+    };
+    expect(
+      await details({ kind: 'multi', user: { key: 'bob' }, organization: { seats: 4 } }),
+    ).toEqual([
+      {
+        path: 'context.organization.key',
+        message: 'key is required and must be a non-empty string',
+      },
+    ]);
+    expect(await details({ kind: 'multi' })).toEqual([
+      { path: 'context', message: 'a multi-kind context holds 1 to 10 kinds' },
+    ]);
+    expect(await details({ kind: 'multi', Org: { key: 'acme' } })).toMatchObject([
+      { path: 'context.Org' },
+    ]);
+    expect(await details({ kind: 'multi', user: { key: 'bob', nested: { x: 1 } } })).toMatchObject([
+      { path: 'context.user.nested' },
+    ]);
+  });
+
+  it('never logs a multi-kind context', async () => {
+    await evaluate(clientKey, {
+      context: {
+        kind: 'multi',
+        user: { key: 'dana-private-id' },
+        organization: { key: 'org-private' },
+      },
+    });
+    const logs = t.logs.join('');
+    expect(logs).not.toContain('dana-private-id');
+    expect(logs).not.toContain('org-private');
+  });
+
   it('never logs the context', async () => {
     await evaluate(clientKey, {
       context: { key: 'carol-private-id', email: 'carol@private.example' },

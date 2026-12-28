@@ -84,6 +84,10 @@ type vectors struct {
 			}
 		}
 	}
+	ContextKeys []struct {
+		Context any
+		Key     *string
+	}
 }
 
 // mismatches stops a subtest after a screenful of differences.
@@ -287,6 +291,21 @@ func TestVectors(t *testing.T) {
 					got.ErrorCode != w.ErrorCode || got.Message != w.Message || !reflect.DeepEqual(got.Value, w.Value) {
 					m.report("%s for %v\n got %+v\nwant %+v", c.Flag, c.Context, got, w)
 				}
+			}
+		}
+	})
+
+	t.Run("contextKeys", func(t *testing.T) {
+		m := &mismatches{t: t}
+		for _, c := range v.ContextKeys {
+			ctx, _ := c.Context.(map[string]any)
+			got := CanonicalContextKey(Context(ctx))
+			want := ""
+			if c.Key != nil {
+				want = *c.Key
+			}
+			if got != want {
+				m.report("%v: got %q, want %q", c.Context, got, want)
 			}
 		}
 	})

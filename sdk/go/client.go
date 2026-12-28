@@ -1162,7 +1162,7 @@ func (c *Client) recordExposure(flag, variant string, reason Reason, ctx Context
 	if reason != ReasonSplit {
 		return
 	}
-	key, _ := ctx["key"].(string)
+	key := CanonicalContextKey(ctx)
 	k := exposureKey{flag, key}
 	if !validContextKey(key) || c.seen.has(k) {
 		return
@@ -1191,7 +1191,7 @@ func (c *Client) TrackValue(event string, ctx Context, value float64) bool {
 }
 
 func (c *Client) track(event string, ctx Context, value *float64) bool {
-	key, _ := ctx["key"].(string)
+	key := CanonicalContextKey(ctx)
 	if !isKey(event) || !validContextKey(key) {
 		c.cfg.Logger.Warn("Track ignored an invalid event", "event", event)
 		return false

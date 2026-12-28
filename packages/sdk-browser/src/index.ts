@@ -1,8 +1,9 @@
-export { BrowserClient, SDK_VERSION, createClient } from './client.js';
+export { BrowserClient, SDK_VERSION, contextKey, createClient } from './client.js';
 export type {
   Bootstrap,
   BrowserClientOptions,
   Context,
+  ContextAttributes,
   Detail,
   ErrorCode,
   Evaluated,

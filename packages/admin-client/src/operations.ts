@@ -235,6 +235,7 @@ export type RolloutPlan = {
       };
   variant: Key;
   baseline: Key;
+  contextKind?: string;
   bucketBy?: string;
   steps: {
     weight: number;
@@ -260,6 +261,7 @@ export type Rule = {
         negate?: boolean;
       }
     | {
+        contextKind?: string;
         attribute: string;
         operator:
           | 'equals'
@@ -298,6 +300,7 @@ export type ScheduledChange = {
 export type SegmentRule = {
   id: Key;
   clauses: {
+    contextKind?: string;
     attribute: string;
     operator:
       | 'equals'
@@ -331,6 +334,7 @@ export type Serve =
     }
   | {
       rollout: {
+        contextKind?: string;
         bucketBy?: string;
         variants: {
           variant: Key;

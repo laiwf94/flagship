@@ -8,6 +8,7 @@
 // inside variant values; these keep them, as JSON.parse made them).
 
 import { ATTRIBUTE_OPERATORS, FLAG_TYPES, LIMITS, ROLLOUT_TOTAL, isKey, own } from './limits.js';
+import { isContextKind } from './context.js';
 import type { Flag, Ruleset, Segment } from './model.js';
 import {
   flagIssues,
@@ -119,7 +120,10 @@ class Shape {
   }
 
   rollout(v: unknown, path: Path): boolean {
-    if (!this.object(v, path, ['variants'], ['bucketBy'])) return false;
+    if (!this.object(v, path, ['variants'], ['contextKind', 'bucketBy'])) return false;
+    const contextKind = this.optional(v, 'contextKind', () =>
+      this.contextKind(v.contextKind, [...path, 'contextKind']),
+    );
     const bucketBy = this.optional(v, 'bucketBy', () =>
       this.attribute(v.bucketBy, [...path, 'bucketBy']),
     );
@@ -135,7 +139,7 @@ class Shape {
           this.int(w.weight, [...p, 'weight'], 0, ROLLOUT_TOTAL),
         ),
     );
-    if (!bucketBy || !variants) return false;
+    if (!contextKind || !bucketBy || !variants) return false;
     const sum = (v.variants as { weight: number }[]).reduce((s, w) => s + w.weight, 0);
     if (sum !== ROLLOUT_TOTAL) {
       return this.add([...path, 'variants'], `weights must add up to ${ROLLOUT_TOTAL} (100%)`);
@@ -143,11 +147,17 @@ class Shape {
     return true;
   }
 
+  contextKind(v: unknown, path: Path): boolean {
+    return isContextKind(v) || this.add(path, 'must be a context kind');
+  }
+
   attributeClause(v: unknown, path: Path): boolean {
-    if (!this.object(v, path, ['attribute', 'operator', 'values'], ['negate', 'zone'])) {
-      return false;
-    }
+    const optional = ['contextKind', 'negate', 'zone'];
+    if (!this.object(v, path, ['attribute', 'operator', 'values'], optional)) return false;
     return all(
+      this.optional(v, 'contextKind', () =>
+        this.contextKind(v.contextKind, [...path, 'contextKind']),
+      ),
       this.attribute(v.attribute, [...path, 'attribute']),
       (ATTRIBUTE_OPERATORS as readonly unknown[]).includes(v.operator) ||
         this.add([...path, 'operator'], 'is not a known operator'),

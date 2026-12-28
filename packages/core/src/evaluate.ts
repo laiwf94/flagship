@@ -1,4 +1,5 @@
-import { bucketOf, bucketValue, pickVariant } from './bucket.js';
+import { bucketFor, bucketValue, MISSING_KIND_BUCKET, bucketOf, pickVariant } from './bucket.js';
+import { contextOfKind, DEFAULT_CONTEXT_KIND, isEvaluableContext } from './context.js';
 import { LIMITS, own } from './limits.js';
 import type { Clause, Context, Flag, Ruleset, Segment, Serve } from './model.js';
 import { matchAttributeClause } from './operators.js';
@@ -32,11 +33,18 @@ function indexOf(segment: Segment): SegmentIndex {
   return index;
 }
 
-/** Exclusion wins over inclusion and over rules: it is the explicit "never this person". */
+/**
+ * Exclusion wins over inclusion and over rules: it is the explicit "never
+ * this person". The lists hold user keys; a context without a user is on
+ * neither, and only the rules, whose clauses name their own kinds, can match it.
+ */
 export function inSegment(segment: Segment, context: Context): boolean {
   const index = indexOf(segment);
-  if (index.excluded.has(context.key)) return false;
-  if (index.included.has(context.key)) return true;
+  const key = contextOfKind(context, DEFAULT_CONTEXT_KIND)?.key;
+  if (key !== undefined) {
+    if (index.excluded.has(key)) return false;
+    if (index.included.has(key)) return true;
+  }
   return segment.rules.some((rule) => rule.clauses.every((c) => matchAttributeClause(c, context)));
 }
 
@@ -48,6 +56,10 @@ function matchClause(ruleset: Ruleset, clause: Clause, context: Context): boolea
   });
   return clause.negate === true ? !hit : hit;
 }
+
+const INVALID_CONTEXT =
+  'context must be an object with a non-empty string "key", or a multi-kind context ' +
+  '({ "kind": "multi", "user": { "key": ... }, ... }) whose every kind has one';
 
 function error(errorCode: ErrorCode, message: string): Evaluation {
   return { reason: 'ERROR', errorCode, message };
@@ -70,8 +82,7 @@ function serveVariant(
 
 function resolveServe(flag: Flag, serve: Serve, context: Context): string | undefined {
   if ('variant' in serve) return serve.variant;
-  const bucket = bucketOf(flag.salt, bucketValue(context, serve.rollout.bucketBy));
-  return pickVariant(serve.rollout, bucket);
+  return pickVariant(serve.rollout, bucketFor(flag.salt, context, serve.rollout));
 }
 
 function evaluateFlag(
@@ -113,16 +124,6 @@ function evaluateFlag(
   return serveVariant(flag, resolveServe(flag, flag.fallthrough, context), reason);
 }
 
-function isContext(context: unknown): context is Context {
-  return (
-    typeof context === 'object' &&
-    context !== null &&
-    !Array.isArray(context) &&
-    typeof (context as { key?: unknown }).key === 'string' &&
-    (context as { key: string }).key.length > 0
-  );
-}
-
 /**
  * Evaluates one flag for one context. Never throws: problems come back as
  * reason "ERROR" so the caller can fall back to its own default.
@@ -133,9 +134,7 @@ function isContext(context: unknown): context is Context {
 export function evaluate(ruleset: Ruleset, flagKey: string, context: unknown): Evaluation {
   const flag = own(ruleset.flags, flagKey);
   if (flag === undefined) return error('FLAG_NOT_FOUND', `no flag "${flagKey}"`);
-  if (!isContext(context)) {
-    return error('INVALID_CONTEXT', 'context must be an object with a non-empty string "key"');
-  }
+  if (!isEvaluableContext(context)) return error('INVALID_CONTEXT', INVALID_CONTEXT);
   return evaluateFlag(ruleset, flag, context, [flag.key]);
 }
 
@@ -162,8 +161,14 @@ export interface ClauseTrace {
 
 /** Where a percentage split put the context. */
 export interface BucketTrace {
-  /** The string the context was bucketed by: its key, or the bucketBy attribute. */
+  /** The kind of context bucketed, when the split names one. */
+  contextKind?: string;
+  /** What the context was bucketed by: "key", or the bucketBy attribute. */
   bucketBy: string;
+  /**
+   * The string hashed: the key, or the bucketBy attribute's value. Empty when
+   * the context has no context of the split's kind and got the last bucket.
+   */
   value: string;
   /** 0 to ROLLOUT_TOTAL - 1. */
   bucket: number;
@@ -219,12 +224,14 @@ function traceClause(ruleset: Ruleset, clause: Clause, context: Context): Clause
 
 function traceBucket(flag: Flag, serve: Serve, context: Context): BucketTrace | undefined {
   if ('variant' in serve) return undefined;
-  const value = bucketValue(context, serve.rollout.bucketBy);
-  return {
-    bucketBy: serve.rollout.bucketBy ?? 'key',
-    value,
-    bucket: bucketOf(flag.salt, value),
+  const { bucketBy, contextKind } = serve.rollout;
+  const value = bucketValue(context, bucketBy, contextKind);
+  const trace: BucketTrace = {
+    bucketBy: bucketBy ?? 'key',
+    value: value ?? '',
+    bucket: value === undefined ? MISSING_KIND_BUCKET : bucketOf(flag.salt, value),
   };
+  return contextKind === undefined ? trace : { contextKind, ...trace };
 }
 
 /**
@@ -238,14 +245,8 @@ export function explain(ruleset: Ruleset, flagKey: string, context: unknown): Ex
   const flag = own(ruleset.flags, flagKey);
   if (flag === undefined)
     return { evaluation: error('FLAG_NOT_FOUND', `no flag "${flagKey}"`), trace };
-  if (!isContext(context)) {
-    return {
-      evaluation: error(
-        'INVALID_CONTEXT',
-        'context must be an object with a non-empty string "key"',
-      ),
-      trace,
-    };
+  if (!isEvaluableContext(context)) {
+    return { evaluation: error('INVALID_CONTEXT', INVALID_CONTEXT), trace };
   }
   const done = (evaluation: Evaluation): Explanation => ({ evaluation, trace });
 

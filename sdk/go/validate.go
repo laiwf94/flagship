@@ -205,10 +205,13 @@ func (s *shape) serve(v any, p path) bool {
 }
 
 func (s *shape) rollout(v any, p path) bool {
-	o, ok := s.object(v, p, []string{"variants"}, "bucketBy")
+	o, ok := s.object(v, p, []string{"variants"}, "contextKind", "bucketBy")
 	if !ok {
 		return false
 	}
+	contextKind := s.optional(o, "contextKind", func() bool {
+		return s.contextKind(o.vals["contextKind"], p.with("contextKind"))
+	})
 	bucketBy := s.optional(o, "bucketBy", func() bool {
 		return s.attribute(o.vals["bucketBy"], p.with("bucketBy"))
 	})
@@ -219,7 +222,7 @@ func (s *shape) rollout(v any, p path) bool {
 			s.integer(w.vals["weight"], q.with("weight"), 0, RolloutTotal),
 		)
 	})
-	if !bucketBy || !variants {
+	if !contextKind || !bucketBy || !variants {
 		return false
 	}
 	sum := 0.0
@@ -232,13 +235,22 @@ func (s *shape) rollout(v any, p path) bool {
 	return true
 }
 
+func (s *shape) contextKind(v any, p path) bool {
+	x, ok := v.(string)
+	if !ok || !isContextKind(x) {
+		return s.add(p, "must be a context kind")
+	}
+	return true
+}
+
 func (s *shape) attributeClause(v any, p path) bool {
-	o, ok := s.object(v, p, []string{"attribute", "operator", "values"}, "negate", "zone")
+	o, ok := s.object(v, p, []string{"attribute", "operator", "values"}, "contextKind", "negate", "zone")
 	if !ok {
 		return false
 	}
 	op, _ := o.vals["operator"].(string)
 	return all(
+		s.optional(o, "contextKind", func() bool { return s.contextKind(o.vals["contextKind"], p.with("contextKind")) }),
 		s.attribute(o.vals["attribute"], p.with("attribute")),
 		isAttributeOperator(op) || s.add(p.with("operator"), "is not a known operator"),
 		s.array(o.vals["values"], p.with("values"), 1, maxValuesPerClause, func(x any, q path) bool {
@@ -439,7 +451,7 @@ func toStrings(list []any) []string {
 func toServe(v any) Serve {
 	o := v.(*jsObject)
 	if r, ok := o.vals["rollout"].(*jsObject); ok {
-		ro := &Rollout{BucketBy: getString(r, "bucketBy")}
+		ro := &Rollout{ContextKind: getString(r, "contextKind"), BucketBy: getString(r, "bucketBy")}
 		for _, w := range getList(r, "variants") {
 			wo := w.(*jsObject)
 			ro.Variants = append(ro.Variants, WeightedVariant{getString(wo, "variant"), int(getInt(wo, "weight"))})
@@ -457,6 +469,7 @@ func toClause(v any) Clause {
 		return c
 	}
 	c.Attribute = getString(o, "attribute")
+	c.ContextKind = getString(o, "contextKind")
 	if z, ok := o.vals["zone"].(*jsObject); ok {
 		c.Zone = &ClauseZone{Name: getString(z, "name"), Rule: getString(z, "rule")}
 	}

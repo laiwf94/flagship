@@ -1,0 +1,960 @@
+{
+  "name": "contexts",
+  "description": "Multi-kind contexts: clauses, rollouts and segment lists that name a context kind, flat contexts read as the user kind, and a flat context with an attribute named kind.",
+  "ruleset": {
+    "environment": "conformance",
+    "version": 1,
+    "flags": {
+      "org-plan": {
+        "key": "org-plan",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "enterprise",
+            "clauses": [
+              {
+                "contextKind": "organization",
+                "attribute": "plan",
+                "operator": "in",
+                "values": ["enterprise"]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "org-plan",
+        "clientSide": true,
+        "version": 1
+      },
+      "user-country": {
+        "key": "user-country",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "germany",
+            "clauses": [
+              {
+                "attribute": "country",
+                "operator": "equals",
+                "values": ["de"]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "user-country",
+        "clientSide": true,
+        "version": 1
+      },
+      "user-and-org": {
+        "key": "user-and-org",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "both",
+            "clauses": [
+              {
+                "contextKind": "user",
+                "attribute": "role",
+                "operator": "equals",
+                "values": ["admin"]
+              },
+              {
+                "contextKind": "organization",
+                "attribute": "seats",
+                "operator": "gte",
+                "values": [100]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "user-and-org",
+        "clientSide": true,
+        "version": 1
+      },
+      "flat-kind-attribute": {
+        "key": "flat-kind-attribute",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "premium",
+            "clauses": [
+              {
+                "attribute": "kind",
+                "operator": "equals",
+                "values": ["multi"]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "flat-kind-attribute",
+        "clientSide": true,
+        "version": 1
+      },
+      "not-ios": {
+        "key": "not-ios",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "not-ios",
+            "clauses": [
+              {
+                "contextKind": "device",
+                "attribute": "os",
+                "operator": "equals",
+                "values": ["ios"],
+                "negate": true
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "not-ios",
+        "clientSide": true,
+        "version": 1
+      },
+      "org-key": {
+        "key": "org-key",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "acme",
+            "clauses": [
+              {
+                "contextKind": "organization",
+                "attribute": "key",
+                "operator": "equals",
+                "values": ["acme"]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "org-key",
+        "clientSide": true,
+        "version": 1
+      },
+      "org-rollout": {
+        "key": "org-rollout",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [],
+        "fallthrough": {
+          "rollout": {
+            "contextKind": "organization",
+            "variants": [
+              {
+                "variant": "on",
+                "weight": 50000
+              },
+              {
+                "variant": "off",
+                "weight": 50000
+              }
+            ]
+          }
+        },
+        "salt": "org-rollout",
+        "clientSide": true,
+        "version": 1
+      },
+      "user-rollout": {
+        "key": "user-rollout",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [],
+        "fallthrough": {
+          "rollout": {
+            "variants": [
+              {
+                "variant": "on",
+                "weight": 50000
+              },
+              {
+                "variant": "off",
+                "weight": 50000
+              }
+            ]
+          }
+        },
+        "salt": "user-rollout",
+        "clientSide": true,
+        "version": 1
+      },
+      "org-region-rollout": {
+        "key": "org-region-rollout",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [],
+        "fallthrough": {
+          "rollout": {
+            "contextKind": "organization",
+            "bucketBy": "region",
+            "variants": [
+              {
+                "variant": "on",
+                "weight": 50000
+              },
+              {
+                "variant": "off",
+                "weight": 50000
+              }
+            ]
+          }
+        },
+        "salt": "org-region-rollout",
+        "clientSide": true,
+        "version": 1
+      },
+      "org-segment": {
+        "key": "org-segment",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "enterprise-orgs",
+            "clauses": [
+              {
+                "operator": "inSegment",
+                "segments": ["enterprise-orgs"]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "org-segment",
+        "clientSide": true,
+        "version": 1
+      }
+    },
+    "segments": {
+      "enterprise-orgs": {
+        "key": "enterprise-orgs",
+        "included": ["u9"],
+        "excluded": ["u1"],
+        "rules": [
+          {
+            "id": "enterprise",
+            "clauses": [
+              {
+                "contextKind": "organization",
+                "attribute": "plan",
+                "operator": "equals",
+                "values": ["enterprise"]
+              }
+            ]
+          }
+        ],
+        "version": 1
+      }
+    }
+  },
+  "tests": [
+    {
+      "name": "an organization attribute matches through the organization kind",
+      "flag": "org-plan",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1"
+        },
+        "organization": {
+          "key": "acme",
+          "plan": "enterprise"
+        }
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a single organization context is a multi-kind context with one kind",
+      "flag": "org-plan",
+      "context": {
+        "kind": "multi",
+        "organization": {
+          "key": "acme",
+          "plan": "enterprise"
+        }
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a user attribute of the same name does not match an organization clause",
+      "flag": "org-plan",
+      "context": {
+        "key": "u1",
+        "plan": "enterprise"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a context without the clause kind does not match",
+      "flag": "org-plan",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1",
+          "plan": "enterprise"
+        }
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a clause without a kind reads the user of a multi-kind context",
+      "flag": "user-country",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1",
+          "country": "de"
+        },
+        "organization": {
+          "key": "acme",
+          "country": "fr"
+        }
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a clause without a kind reads a flat context as before",
+      "flag": "user-country",
+      "context": {
+        "key": "u1",
+        "country": "de"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a clause without a kind does not read another kind",
+      "flag": "user-country",
+      "context": {
+        "kind": "multi",
+        "organization": {
+          "key": "acme",
+          "country": "de"
+        }
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "clauses on two kinds both match",
+      "flag": "user-and-org",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1",
+          "role": "admin"
+        },
+        "organization": {
+          "key": "acme",
+          "seats": 250
+        }
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "clauses on two kinds, one fails",
+      "flag": "user-and-org",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1",
+          "role": "admin"
+        },
+        "organization": {
+          "key": "acme",
+          "seats": 20
+        }
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a flat context keeps an attribute named kind, even \"multi\"",
+      "flag": "flat-kind-attribute",
+      "context": {
+        "key": "u1",
+        "kind": "multi"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a negated clause on a missing kind does not match",
+      "flag": "not-ios",
+      "context": {
+        "key": "u1"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a negated clause on a present kind matches as usual",
+      "flag": "not-ios",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1"
+        },
+        "device": {
+          "key": "d1",
+          "os": "android"
+        }
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a negated clause on a present kind fails as usual",
+      "flag": "not-ios",
+      "context": {
+        "kind": "multi",
+        "device": {
+          "key": "d1",
+          "os": "ios"
+        }
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "key is an attribute of each kind",
+      "flag": "org-key",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "acme"
+        },
+        "organization": {
+          "key": "acme"
+        }
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "key of the user kind does not stand for the organization key",
+      "flag": "org-key",
+      "context": {
+        "key": "acme"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a rollout by organization hashes the organization key: u1 of acme",
+      "flag": "org-rollout",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1"
+        },
+        "organization": {
+          "key": "acme"
+        }
+      },
+      "expect": {
+        "reason": "SPLIT",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a rollout by organization hashes the organization key: u2 of acme",
+      "flag": "org-rollout",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u2"
+        },
+        "organization": {
+          "key": "acme"
+        }
+      },
+      "expect": {
+        "reason": "SPLIT",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a rollout by organization hashes the organization key: u3 of initech",
+      "flag": "org-rollout",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u3"
+        },
+        "organization": {
+          "key": "initech"
+        }
+      },
+      "expect": {
+        "reason": "SPLIT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a rollout by organization hashes the organization key: u1 of initech",
+      "flag": "org-rollout",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1"
+        },
+        "organization": {
+          "key": "initech"
+        }
+      },
+      "expect": {
+        "reason": "SPLIT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a rollout by organization gives a context without one the last variant",
+      "flag": "org-rollout",
+      "context": {
+        "key": "acme"
+      },
+      "expect": {
+        "reason": "SPLIT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a rollout without a kind hashes the user key of a multi-kind context",
+      "flag": "user-rollout",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u2"
+        },
+        "organization": {
+          "key": "acme"
+        }
+      },
+      "expect": {
+        "reason": "SPLIT",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a rollout without a kind hashes the user key of a flat context the same way",
+      "flag": "user-rollout",
+      "context": {
+        "key": "u2"
+      },
+      "expect": {
+        "reason": "SPLIT",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a rollout without a kind gives a context with no user the last variant",
+      "flag": "user-rollout",
+      "context": {
+        "kind": "multi",
+        "organization": {
+          "key": "acme"
+        }
+      },
+      "expect": {
+        "reason": "SPLIT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "bucketBy reads the attribute of the rollout kind: eu",
+      "flag": "org-region-rollout",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1",
+          "region": "us"
+        },
+        "organization": {
+          "key": "acme",
+          "region": "eu"
+        }
+      },
+      "expect": {
+        "reason": "SPLIT",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "bucketBy reads the attribute of the rollout kind: us",
+      "flag": "org-region-rollout",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1",
+          "region": "eu"
+        },
+        "organization": {
+          "key": "acme",
+          "region": "us"
+        }
+      },
+      "expect": {
+        "reason": "SPLIT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "bucketBy falls back to the key of the rollout kind",
+      "flag": "org-region-rollout",
+      "context": {
+        "kind": "multi",
+        "organization": {
+          "key": "initech"
+        }
+      },
+      "expect": {
+        "reason": "SPLIT",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "segment rules read the kind their clauses name",
+      "flag": "org-segment",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u2"
+        },
+        "organization": {
+          "key": "acme",
+          "plan": "enterprise"
+        }
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "segment rules match a context with no user",
+      "flag": "org-segment",
+      "context": {
+        "kind": "multi",
+        "organization": {
+          "key": "acme",
+          "plan": "enterprise"
+        }
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "segment rules on the organization kind do not read the user",
+      "flag": "org-segment",
+      "context": {
+        "key": "acme",
+        "plan": "enterprise"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a segment excludes by user key, over rules on another kind",
+      "flag": "org-segment",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1"
+        },
+        "organization": {
+          "key": "acme",
+          "plan": "enterprise"
+        }
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a segment includes by user key in a multi-kind context",
+      "flag": "org-segment",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u9"
+        },
+        "organization": {
+          "key": "acme",
+          "plan": "free"
+        }
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a segment list does not hold keys of other kinds",
+      "flag": "org-segment",
+      "context": {
+        "kind": "multi",
+        "organization": {
+          "key": "u9",
+          "plan": "free"
+        }
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "kind \"multi\" with a key is a flat context",
+      "flag": "user-country",
+      "context": {
+        "kind": "multi",
+        "key": "u1",
+        "country": "de"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    }
+  ]
+}

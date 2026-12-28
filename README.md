@@ -41,6 +41,13 @@ time windows in any IANA time zone (`inWindow`, such as weekdays 09:00 to 17:00 
 regular expressions. A linear-time engine runs the patterns, so a bad one can't hang an SDK.
 Rules can also point at reusable segments, which have include and exclude lists.
 
+A context can hold several kinds, each with its own key and attributes, such as
+`{ kind: 'multi', user: { key: 'u-42' }, organization: { key: 'acme', plan: 'enterprise' } }`.
+A clause or a rollout names the kind it reads (`contextKind: 'organization'`), so a rule can
+target enterprise companies and a rollout can keep every user of a company together. Flat
+contexts are users, and rules that name no kind read the user, so existing contexts and rules
+mean what they did.
+
 Percentage rollouts use consistent hashing. The same user gets the same variant on every
 server, and raising the percentage never moves anyone out. You can bucket by user, or by any
 attribute such as an organisation. Each flag also has a kill switch, prerequisites on other

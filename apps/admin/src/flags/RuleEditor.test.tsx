@@ -56,3 +56,21 @@ describe('ClauseRow with a date operator', () => {
     });
   });
 });
+
+describe('ClauseRow with a context kind', () => {
+  it('keeps the kind when the attribute or the operator changes', () => {
+    const onChange = row({
+      contextKind: 'organization',
+      attribute: 'plan',
+      operator: 'equals',
+      values: ['enterprise'],
+    });
+    fireEvent.change(screen.getByLabelText('Operator'), { target: { value: 'in' } });
+    expect(onChange).toHaveBeenLastCalledWith({
+      contextKind: 'organization',
+      attribute: 'plan',
+      operator: 'in',
+      values: ['enterprise'],
+    });
+  });
+});

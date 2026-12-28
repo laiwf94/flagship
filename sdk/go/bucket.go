@@ -94,27 +94,44 @@ func bucketOf(salt, value string) int {
 	return int(murmur3(0, salt, ":", value) % RolloutTotal)
 }
 
-// bucketValue is the string a context is bucketed by: the bucketBy
-// attribute when it is a non-empty string or a finite number (written as
-// JavaScript writes it), otherwise the context key.
-func bucketValue(ctx Context, key, bucketBy string) string {
-	if bucketBy == "" || bucketBy == "key" {
-		return key
-	}
-	v, ok := ctx[bucketBy]
+// bucketValue is the string a context is bucketed by: the key of the
+// rollout's context kind, or its bucketBy attribute when that is a non-empty
+// string or a finite number (written as JavaScript writes it). It returns
+// false when the context holds no context of that kind.
+func bucketValue(ec *evalContext, kind, bucketBy string) (string, bool) {
+	attrs, key, ok := ec.of(kind)
 	if !ok {
-		return key
+		return "", false
+	}
+	if bucketBy == "" || bucketBy == "key" {
+		return key, true
+	}
+	v, ok := attrs[bucketBy]
+	if !ok {
+		return key, true
 	}
 	if s, ok := v.(string); ok {
 		if s != "" {
-			return s
+			return s, true
 		}
-		return key
+		return key, true
 	}
 	if n, ok := toNumber(v); ok && !math.IsInf(n, 0) && !math.IsNaN(n) {
-		return jsNumberString(n)
+		return jsNumberString(n), true
 	}
-	return key
+	return key, true
+}
+
+// missingKindBucket is the bucket of a context without the rollout's kind:
+// the last, so it gets the last variant until the rollout reaches 100%.
+const missingKindBucket = RolloutTotal - 1
+
+func bucketFor(salt string, ec *evalContext, r *Rollout) int {
+	v, ok := bucketValue(ec, r.ContextKind, r.BucketBy)
+	if !ok {
+		return missingKindBucket
+	}
+	return bucketOf(salt, v)
 }
 
 // pickVariant walks the cumulative weights in declared order, so raising the

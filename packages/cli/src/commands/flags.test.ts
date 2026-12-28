@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { fakeServer, json } from '../../test/fake-server.js';
 import { harness } from '../../test/memory-io.js';
+import { targetingLines } from './flags.js';
 
 const variants = [
   { key: 'on', value: true },
@@ -184,5 +185,65 @@ describe('flag target', () => {
     ]);
     expect(r.status).toBe(2);
     expect(r.stderr).toContain('flag "checkout" has no environment "staging"; it has production');
+  });
+});
+
+describe('targetingLines', () => {
+  it('names the kind a clause reads and a split hashes, unless it is the user', () => {
+    const lines = targetingLines({
+      enabled: true,
+      offVariant: 'off',
+      prerequisites: [],
+      rules: [
+        {
+          id: 'big',
+          clauses: [
+            { contextKind: 'organization', attribute: 'seats', operator: 'gte', values: [100] },
+            { contextKind: 'user', attribute: 'role', operator: 'equals', values: ['admin'] },
+          ],
+          serve: {
+            rollout: {
+              contextKind: 'organization',
+              bucketBy: 'region',
+              variants: [
+                { variant: 'on', weight: 10_000 },
+                { variant: 'off', weight: 90_000 },
+              ],
+            },
+          },
+        },
+      ],
+      fallthrough: {
+        rollout: {
+          contextKind: 'user',
+          variants: [
+            { variant: 'on', weight: 50_000 },
+            { variant: 'off', weight: 50_000 },
+          ],
+        },
+      },
+    });
+    expect(lines).toEqual([
+      '  on',
+      '  rule big: if organization.seats gte 100 and role equals "admin" then on 10% / off 90% by organization region',
+      '  default: on 50% / off 50%',
+    ]);
+    expect(
+      targetingLines({
+        enabled: true,
+        offVariant: 'off',
+        prerequisites: [],
+        rules: [],
+        fallthrough: {
+          rollout: {
+            contextKind: 'organization',
+            variants: [
+              { variant: 'on', weight: 1_000 },
+              { variant: 'off', weight: 99_000 },
+            ],
+          },
+        },
+      }),
+    ).toEqual(['  on', '  default: on 1% / off 99% by organization']);
   });
 });

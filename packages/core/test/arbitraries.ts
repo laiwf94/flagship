@@ -4,6 +4,7 @@ import {
   type AttributeClause,
   type Clause,
   type Context,
+  type ContextAttributes,
   type Flag,
   type Prerequisite,
   type Ruleset,
@@ -72,54 +73,66 @@ export const WINDOW_ZONES = [
   'Africa/Casablanca',
 ] as const;
 
-export const attributeClause: fc.Arbitrary<AttributeClause> = fc.oneof(
-  fc.record({
-    attribute: fc.constantFrom('country', 'plan', 'groups'),
-    operator: fc.constantFrom('equals', 'contains', 'startsWith', 'endsWith'),
-    values: word.map((w) => [w]),
-    negate: fc.boolean(),
-  }),
-  fc.record({
-    attribute: fc.constantFrom('country', 'plan', 'groups'),
-    operator: fc.constant('in'),
-    values: fc.uniqueArray(word, { minLength: 1, maxLength: 4 }),
-    negate: fc.boolean(),
-  }),
-  fc.record({
-    attribute: fc.constant('age'),
-    operator: fc.constantFrom('lt', 'lte', 'gt', 'gte'),
-    values: fc.integer({ min: 0, max: 100 }).map((n) => [n]),
-    negate: fc.boolean(),
-  }),
-  fc.record({
-    attribute: fc.constant('version'),
-    operator: fc.constantFrom('semverEq', 'semverLt', 'semverGt'),
-    values: fc.tuple(fc.nat(3), fc.nat(3), fc.nat(3)).map(([a, b, c]) => [`${a}.${b}.${c}`]),
-    negate: fc.boolean(),
-  }),
-  fc.record({
-    attribute: fc.constant('email'),
-    operator: fc.constant('matches'),
-    values: fc.constantFrom('@acme\\.com$', '^[a-m]', 'test').map((p) => [p]),
-    negate: fc.boolean(),
-  }),
-  fc.record({
-    attribute: fc.constant('signedUp'),
-    operator: fc.constantFrom('before', 'after'),
-    values: timestampArb.map((t) => [t]),
-    negate: fc.boolean(),
-  }),
-  fc.record({
-    attribute: fc.constant('signedUp'),
-    operator: fc.constant('inWindow'),
-    values: fc.array(windowArb, { minLength: 1, maxLength: 3 }),
-    negate: fc.boolean(),
-    zone: fc.constantFrom(...WINDOW_ZONES).map((name) => {
-      const zone = clauseZone(name);
-      if (zone === undefined) throw new Error(`no zone ${name}`);
-      return zone;
+/**
+ * Adds a `contextKind` to some generated values: none (the user kind), "user"
+ * written out, or "organization".
+ */
+export function withKind<T extends object>(arb: fc.Arbitrary<T>): fc.Arbitrary<T> {
+  return fc
+    .tuple(arb, fc.constantFrom(undefined, undefined, 'user', 'organization'))
+    .map(([value, contextKind]) => (contextKind === undefined ? value : { contextKind, ...value }));
+}
+
+export const attributeClause: fc.Arbitrary<AttributeClause> = withKind(
+  fc.oneof(
+    fc.record({
+      attribute: fc.constantFrom('country', 'plan', 'groups'),
+      operator: fc.constantFrom('equals', 'contains', 'startsWith', 'endsWith'),
+      values: word.map((w) => [w]),
+      negate: fc.boolean(),
     }),
-  }),
+    fc.record({
+      attribute: fc.constantFrom('country', 'plan', 'groups'),
+      operator: fc.constant('in'),
+      values: fc.uniqueArray(word, { minLength: 1, maxLength: 4 }),
+      negate: fc.boolean(),
+    }),
+    fc.record({
+      attribute: fc.constant('age'),
+      operator: fc.constantFrom('lt', 'lte', 'gt', 'gte'),
+      values: fc.integer({ min: 0, max: 100 }).map((n) => [n]),
+      negate: fc.boolean(),
+    }),
+    fc.record({
+      attribute: fc.constant('version'),
+      operator: fc.constantFrom('semverEq', 'semverLt', 'semverGt'),
+      values: fc.tuple(fc.nat(3), fc.nat(3), fc.nat(3)).map(([a, b, c]) => [`${a}.${b}.${c}`]),
+      negate: fc.boolean(),
+    }),
+    fc.record({
+      attribute: fc.constant('email'),
+      operator: fc.constant('matches'),
+      values: fc.constantFrom('@acme\\.com$', '^[a-m]', 'test').map((p) => [p]),
+      negate: fc.boolean(),
+    }),
+    fc.record({
+      attribute: fc.constant('signedUp'),
+      operator: fc.constantFrom('before', 'after'),
+      values: timestampArb.map((t) => [t]),
+      negate: fc.boolean(),
+    }),
+    fc.record({
+      attribute: fc.constant('signedUp'),
+      operator: fc.constant('inWindow'),
+      values: fc.array(windowArb, { minLength: 1, maxLength: 3 }),
+      negate: fc.boolean(),
+      zone: fc.constantFrom(...WINDOW_ZONES).map((name) => {
+        const zone = clauseZone(name);
+        if (zone === undefined) throw new Error(`no zone ${name}`);
+        return zone;
+      }),
+    }),
+  ),
 );
 
 function serve(variants: readonly string[]): fc.Arbitrary<Serve> {
@@ -132,15 +145,16 @@ function serve(variants: readonly string[]): fc.Arbitrary<Serve> {
     .map((cuts) => {
       const points = [0, ...cuts.sort((a, b) => a - b), ROLLOUT_TOTAL];
       return {
-        rollout: {
-          variants: variants.map((variant, i) => ({
-            variant,
-            weight: (points[i + 1] ?? 0) - (points[i] ?? 0),
-          })),
-        },
+        variants: variants.map((variant, i) => ({
+          variant,
+          weight: (points[i + 1] ?? 0) - (points[i] ?? 0),
+        })),
       };
     });
-  return fc.oneof(fixed, rollout);
+  return fc.oneof(
+    fixed,
+    withKind(rollout).map((r) => ({ rollout: r })),
+  );
 }
 
 const segmentArb = (key: string): fc.Arbitrary<Segment> =>
@@ -252,7 +266,7 @@ export const rulesetArb: fc.Arbitrary<Ruleset> = fc
   });
 
 /** Contexts that hit the attributes, members and segment rules the arbitraries above use. */
-export const contextArb: fc.Arbitrary<Context> = fc.record(
+export const contextArb: fc.Arbitrary<ContextAttributes> = fc.record(
   {
     key: fc.constantFrom('alice', 'bob', 'carol', 'dave', 'erin', 'frank', 'zed'),
     country: fc.constantFrom('us', 'de', 'jp', 'xx'),
@@ -267,4 +281,20 @@ export const contextArb: fc.Arbitrary<Context> = fc.record(
     ),
   },
   { requiredKeys: ['key'] },
+);
+
+/**
+ * Flat contexts and multi-kind ones holding a user, an organization or both,
+ * whose attributes and keys hit the same clauses and segment members.
+ */
+export const anyContextArb: fc.Arbitrary<Context> = fc.oneof(
+  contextArb,
+  fc
+    .tuple(fc.option(contextArb, { nil: undefined }), contextArb)
+    .map(([user, organization]) =>
+      user === undefined
+        ? { kind: 'multi' as const, organization }
+        : { kind: 'multi' as const, user, organization },
+    ),
+  contextArb.map((user) => ({ kind: 'multi' as const, user })),
 );

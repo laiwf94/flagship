@@ -39,14 +39,16 @@ the UI import them.
 
 A **context** is whoever a flag is evaluated for: `{ "key": "user-42", "country": "de",
 "groups": ["beta"] }`. Attributes are flat: strings, numbers, booleans, null or lists
-of those.
+of those. A context can also hold several kinds, such as a user, their organization and
+their device, each with its own key and attributes (see [Context kinds](#context-kinds)).
 
 ## How a flag is evaluated
 
 `evaluate(ruleset, flagKey, context)` never throws. In order:
 
-1. Unknown flag or a context without a string `key`: reason `ERROR` with a code; the
-   caller uses its own default.
+1. Unknown flag, or a context that is neither a flat context with a non-empty string `key`
+   nor a valid multi-kind context: reason `ERROR` with a code; the caller uses its own
+   default.
 2. Kill switch off: `offVariant`, reason `DISABLED`.
 3. Each prerequisite is evaluated recursively. It is met only if that flag is **on** and
    serves the required variant; a disabled flag whose off variant happens to match does
@@ -56,6 +58,68 @@ of those.
 5. The default rule: `DEFAULT` for a fixed variant, `SPLIT` for a rollout.
 
 Reason names follow the OpenFeature specification so the provider can pass them through.
+
+## Context kinds
+
+Real products target more than people: a rule may be about the company a user belongs to, a
+rollout may need everyone in one company to get the same variant, and a device has attributes
+of its own. A context can hold several **kinds**, each with its own key and attributes:
+
+```json
+{
+  "kind": "multi",
+  "user": { "key": "user-42", "role": "admin" },
+  "organization": { "key": "acme", "plan": "enterprise", "seats": 250 },
+  "device": { "key": "d-9", "os": "ios" }
+}
+```
+
+A context is multi-kind exactly when its `kind` is `"multi"` and it has no `key`. Every context
+that worked before has a string `key`, so it is read as it always was: a flat context is a
+context of kind `user`, and one that sends an attribute named `kind`, even `"multi"`, keeps it
+as an attribute. A single context of another kind is a multi-kind context with one kind. Kind
+names are lower-case letters, digits, `_` and `-`, start with a letter, are at most 64
+characters and are not `kind`, `key` or `multi`; a context holds 1 to 10 kinds, each with a
+non-empty string key. Anything else is `INVALID_CONTEXT`, and the evaluate endpoint answers
+`400` with the path of the problem (`context.organization.key`).
+
+Rules and rollouts name the kind they read, and default to `user`, so every existing ruleset
+means what it meant:
+
+```text
+clause   { "contextKind": "organization", "attribute": "plan", "operator": "in", "values": ["enterprise"] }
+rollout  { "contextKind": "organization", "variants": [{ "variant": "on", "weight": 10000 }, ...] }
+```
+
+- An attribute clause reads the attribute from its kind. `key` is an attribute of every kind,
+  so `organization.key equals acme` is a clause like any other. A context without the kind is
+  missing the attribute, and a missing attribute never matches, negated or not: "device os is
+  not ios" says nothing about a context with no device.
+- A rollout hashes the key of its kind, or its `bucketBy` attribute of that kind, so a rollout
+  by `organization` keeps every user of a company together. A context without the kind gets
+  the last bucket (99,999), so it lands on the last variant with any weight: with
+  `[on: p, off: 100% - p]` it stays off until the rollout reaches 100%, and raising `p` never
+  moves it before then. A rollout plan names its kind once and writes it into every step.
+- Segment include and exclude lists hold user keys. Segment rules are attribute clauses and
+  name their own kinds, so a segment of "enterprise organizations" is a segment rule on
+  `organization.plan`.
+
+Exposure and conversion events identify a context by one string, so experiment results can
+match a conversion with the exposure of the same context. For a flat context, and for a
+multi-kind context that holds only a user, it is the user key, as it always was. Otherwise it
+is the kinds in sorted order as `kind:key`, with `%` and `:` in keys escaped as `%25` and
+`%3A`, joined by `:`: `organization:acme:user:user-42`. Every SDK computes it the same way
+(`canonicalContextKey` in `packages/core/src/context.ts`, `CanonicalContextKey` in Go,
+`contextKey` in the browser SDK), and a page bootstrapped by the Node SDK carries it as its
+`contextKey`.
+
+The kinds are read in `packages/core/src/context.ts`, which has no zod, so the edge SDK
+carries it: 475 bytes gzipped, from 18,887 to 19,362 bytes of its 20 KB budget. The Go SDK reads
+a context once per evaluation into the kind lookups the clauses use (`sdk/go/context.go`). The
+`contexts` conformance case covers clauses, rollouts and segment rules by kind through every
+SDK and the evaluate endpoint, and the Go port is checked against generated rulesets with
+clauses and splits by kind, generated multi-kind contexts, odd ones evaluation refuses, and
+canonical keys.
 
 ## Targeting rules
 
@@ -157,7 +221,8 @@ bucket = murmur3_x86_32(utf8(salt + ":" + value)) mod 100,000
 ```
 
 `value` is the context key, or the attribute named by `bucketBy` (for example `org`, so
-everyone in a company gets the same variant). A missing `bucketBy` attribute falls back
+everyone in a company gets the same variant), of the rollout's context kind (`user` unless it
+names another; see [Context kinds](#context-kinds)). A missing `bucketBy` attribute falls back
 to the key rather than to a fixed bucket. A fixed bucket would put every context without
 the attribute into the first variant.
 

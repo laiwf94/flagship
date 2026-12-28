@@ -112,7 +112,12 @@ export function ClauseRow({
                 : clause.operator === 'inSegment'
                   ? ['']
                   : clause.values;
-            onChange({ attribute, operator: next, values, ...n });
+            // The kind the clause reads stays when only the operator changes.
+            const contextKind =
+              clause.operator !== 'inSegment' && clause.contextKind !== undefined
+                ? { contextKind: clause.contextKind }
+                : {};
+            onChange({ ...contextKind, attribute, operator: next, values, ...n });
           }
         }}
       >

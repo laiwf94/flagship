@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -1459,5 +1460,46 @@ func TestHeartbeatInterval(t *testing.T) {
 		if got := heartbeatInterval(tc.in, 5*time.Second); got != tc.want {
 			t.Errorf("heartbeatInterval(%v) = %v, want %v", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestEventsIdentifyMultiKindContextsByCanonicalKey(t *testing.T) {
+	s := newFakeServer(t)
+	f := newFixture(1, map[string]string{"s": splitFlag("s")})
+	c := start(t, testConfig(s))
+	s.nextStream(t).send(f.put())
+	ready(t, c)
+	both := Context{
+		"kind":         "multi",
+		"user":         map[string]any{"key": "u:1"},
+		"organization": Context{"key": "acme"},
+	}
+	c.StringVariation("s", both, "")
+	c.StringVariation("s", Context{"kind": "multi", "user": Context{"key": "user-1"}}, "")
+	c.StringVariation("s", user, "") // the same context as the one before
+	if !c.Track("purchase", both) {
+		t.Fatal("track refused a multi-kind context")
+	}
+	if c.Track("purchase", Context{"kind": "multi", "user": Context{"key": ""}}) {
+		t.Fatal("track took a context with an empty key")
+	}
+	c.Flush(context.Background())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.events) != 1 {
+		t.Fatalf("%d requests", len(s.events))
+	}
+	b := s.events[0]
+	var keys []string
+	for _, e := range b.Exposures {
+		keys = append(keys, e.Key)
+	}
+	sort.Strings(keys) // exposures come in no set order
+	for _, e := range b.Conversions {
+		keys = append(keys, e.Key)
+	}
+	want := []string{"organization:acme:user:u%3A1", "user-1", "organization:acme:user:u%3A1"}
+	if !reflect.DeepEqual(keys, want) {
+		t.Fatalf("keys %q, want %q", keys, want)
 	}
 }

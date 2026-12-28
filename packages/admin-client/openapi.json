@@ -3448,6 +3448,12 @@
           },
           "variant": { "$ref": "#/components/schemas/Key" },
           "baseline": { "$ref": "#/components/schemas/Key" },
+          "contextKind": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_-]*$"
+          },
           "bucketBy": {
             "type": "string",
             "minLength": 1,
@@ -3527,6 +3533,12 @@
                 {
                   "type": "object",
                   "properties": {
+                    "contextKind": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64,
+                      "pattern": "^[a-z][a-z0-9_-]*$"
+                    },
                     "attribute": {
                       "type": "string",
                       "minLength": 1,
@@ -3612,6 +3624,12 @@
             "items": {
               "type": "object",
               "properties": {
+                "contextKind": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[a-z][a-z0-9_-]*$"
+                },
                 "attribute": {
                   "type": "string",
                   "minLength": 1,
@@ -3684,6 +3702,12 @@
               "rollout": {
                 "type": "object",
                 "properties": {
+                  "contextKind": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z][a-z0-9_-]*$"
+                  },
                   "bucketBy": {
                     "type": "string",
                     "minLength": 1,

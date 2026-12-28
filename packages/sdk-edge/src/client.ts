@@ -1,4 +1,5 @@
 import {
+  canonicalContextKey,
   RulesetDigest,
   applyRulesetDelta,
   evaluate,
@@ -935,17 +936,9 @@ export class FlagScope {
     const o = this.client.options;
     if (o.sendExposures) {
       this.buffer.count(flagKey, e.variant);
-      if (
-        e.reason === 'SPLIT' &&
-        validContextKey(context.key) &&
-        this.client.firstSighting(flagKey, context.key)
-      ) {
-        this.buffer.firstExposure({
-          flag: flagKey,
-          variant: e.variant,
-          key: context.key,
-          at: o.now(),
-        });
+      const key = e.reason === 'SPLIT' ? canonicalContextKey(context) : undefined;
+      if (validContextKey(key) && this.client.firstSighting(flagKey, key)) {
+        this.buffer.firstExposure({ flag: flagKey, variant: e.variant, key, at: o.now() });
       }
     }
     const d: Detail<T> = { value: e.value as T, variant: e.variant, reason: e.reason };
@@ -1005,7 +998,8 @@ export class FlagScope {
    */
   track(event: string, context: Context, value?: number): boolean {
     const o = this.client.options;
-    if (!isKey(event) || !validContextKey(context.key)) {
+    const key = canonicalContextKey(context);
+    if (!isKey(event) || !validContextKey(key)) {
       o.logger.warn('track() ignored an invalid event', { event });
       return false;
     }
@@ -1016,7 +1010,7 @@ export class FlagScope {
     const c: EventBatch['conversions'][number] = {
       id: crypto.randomUUID(),
       event,
-      key: context.key,
+      key,
       at: o.now(),
     };
     if (value !== undefined) c.value = value;

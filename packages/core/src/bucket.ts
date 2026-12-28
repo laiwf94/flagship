@@ -1,5 +1,6 @@
 import { murmur3 } from './hash.js';
 import { ROLLOUT_TOTAL, own } from './limits.js';
+import { contextOfKind, DEFAULT_CONTEXT_KIND } from './context.js';
 import type { Context, Rollout } from './model.js';
 
 /**
@@ -14,15 +15,43 @@ export function bucketOf(salt: string, value: string): number {
 }
 
 /**
- * The string a context is bucketed by. A missing or non-scalar `bucketBy`
- * attribute falls back to the context key, so the result is still stable.
+ * The string a context is bucketed by: the key of the rollout's context kind
+ * ("user" when it names none), or its `bucketBy` attribute. A missing or
+ * non-scalar `bucketBy` attribute falls back to that key, so the result is
+ * still stable. Undefined when the context holds no context of that kind
+ * (see bucketFor).
  */
-export function bucketValue(context: Context, bucketBy: string | undefined): string {
-  if (bucketBy === undefined || bucketBy === 'key') return context.key;
-  const v = own(context, bucketBy);
+export function bucketValue(
+  context: Context,
+  bucketBy: string | undefined,
+  contextKind: string = DEFAULT_CONTEXT_KIND,
+): string | undefined {
+  const attributes = contextOfKind(context, contextKind);
+  if (attributes === undefined) return undefined;
+  if (bucketBy === undefined || bucketBy === 'key') return attributes.key;
+  const v = own(attributes, bucketBy);
   if (typeof v === 'string' && v.length > 0) return v;
   if (typeof v === 'number' && Number.isFinite(v)) return String(v);
-  return context.key;
+  return attributes.key;
+}
+
+/** The bucket a context without the rollout's kind gets: the last one. */
+export const MISSING_KIND_BUCKET = ROLLOUT_TOTAL - 1;
+
+/**
+ * The bucket a rollout puts a context in under a flag's salt. A context
+ * without the rollout's kind, such as a user with no organization in a
+ * rollout by organization, gets the last bucket: it lands on the last
+ * variant, so with [on: p, off: 100% - p] it stays off until the rollout
+ * reaches 100%, and raising p never moves it before then.
+ */
+export function bucketFor(
+  salt: string,
+  context: Context,
+  rollout: Pick<Rollout, 'bucketBy' | 'contextKind'>,
+): number {
+  const value = bucketValue(context, rollout.bucketBy, rollout.contextKind);
+  return value === undefined ? MISSING_KIND_BUCKET : bucketOf(salt, value);
 }
 
 /**

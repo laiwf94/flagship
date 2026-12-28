@@ -670,6 +670,29 @@ describe('FlagshipClient connections', () => {
     expect(a?.id).not.toBe(b?.id);
   });
 
+  it('identifies a multi-kind context in exposures and conversions by its canonical key', async () => {
+    const { stub, client } = await setup(ruleset(split('exp')));
+    await client.ready();
+    const both = { kind: 'multi' as const, user: { key: 'u1' }, organization: { key: 'acme' } };
+    const userOnly = { kind: 'multi' as const, user: { key: 'alice' } };
+    client.boolVariation('exp', both, false);
+    client.boolVariation('exp', userOnly, false);
+    client.boolVariation('exp', alice, false); // the same context as userOnly: reported once
+    expect(client.track('purchase', both, 3)).toBe(true);
+    expect(client.track('purchase', { kind: 'multi', organization: { key: '' } })).toBe(false);
+    expect(client.bootstrap(both)?.contextKey).toBe('organization:acme:user:u1');
+    await client.flush();
+    const sent = stub.bodies.flatMap((b) => [
+      ...((b.exposures ?? []) as { key: string }[]),
+      ...((b.conversions ?? []) as { key: string }[]),
+    ]);
+    expect(sent.map((e) => e.key)).toEqual([
+      'organization:acme:user:u1',
+      'alice',
+      'organization:acme:user:u1',
+    ]);
+  });
+
   it('refuses invalid conversions and bounds the event buffer', async () => {
     const { stub, client } = await setup(ruleset(split('exp')), { maxEvents: 2 });
     await client.ready();

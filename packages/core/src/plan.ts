@@ -1,3 +1,4 @@
+import { DEFAULT_CONTEXT_KIND } from './context.js';
 import {
   ROLLOUT_TOTAL,
   type Flag,
@@ -33,6 +34,7 @@ export function stepServe(plan: RolloutPlan, index: number): Serve {
   if (step.weight === ROLLOUT_TOTAL) return { variant: plan.variant };
   return {
     rollout: {
+      ...(plan.contextKind === undefined ? {} : { contextKind: plan.contextKind }),
       ...(plan.bucketBy === undefined ? {} : { bucketBy: plan.bucketBy }),
       variants: [
         { variant: plan.variant, weight: step.weight },
@@ -65,7 +67,8 @@ export function withServeAt(
 
 /**
  * Whether two serves bucket every context the same way. A missing `bucketBy`
- * and `bucketBy: "key"` are the same; weights compare in declared order,
+ * and `bucketBy: "key"` are the same, as are a missing `contextKind` and
+ * "user"; weights compare in declared order,
  * because the order decides which bucket ranges each variant takes.
  */
 export function sameServe(a: Serve, b: Serve): boolean {
@@ -73,7 +76,8 @@ export function sameServe(a: Serve, b: Serve): boolean {
     return 'variant' in a && 'variant' in b && a.variant === b.variant;
   }
   const by = (s: typeof a.rollout) => s.bucketBy ?? 'key';
-  if (by(a.rollout) !== by(b.rollout)) return false;
+  const kind = (s: typeof a.rollout) => s.contextKind ?? DEFAULT_CONTEXT_KIND;
+  if (by(a.rollout) !== by(b.rollout) || kind(a.rollout) !== kind(b.rollout)) return false;
   const av = a.rollout.variants;
   const bv = b.rollout.variants;
   return (

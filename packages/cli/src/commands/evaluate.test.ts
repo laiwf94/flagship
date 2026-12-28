@@ -284,4 +284,85 @@ describe('flagship eval', () => {
     ]);
     expect(r.json().context).toEqual({ key: 'b', n: 1, id: '007', tags: ['x'], eq: 'a=b' });
   });
+
+  it('evaluates a multi-kind context, with --key and --attr setting its user', async () => {
+    const { cli, dir } = setup();
+    const byOrg: Ruleset = {
+      environment: 'production',
+      version: 1,
+      segments: {},
+      flags: {
+        seats: {
+          key: 'seats',
+          type: 'boolean',
+          variants: [
+            { key: 'on', value: true },
+            { key: 'off', value: false },
+          ],
+          enabled: true,
+          offVariant: 'off',
+          prerequisites: [],
+          rules: [
+            {
+              id: 'big',
+              clauses: [
+                { contextKind: 'organization', attribute: 'seats', operator: 'gte', values: [100] },
+              ],
+              serve: { variant: 'on' },
+            },
+          ],
+          fallthrough: {
+            rollout: {
+              contextKind: 'organization',
+              variants: [
+                { variant: 'on', weight: 50_000 },
+                { variant: 'off', weight: 50_000 },
+              ],
+            },
+          },
+          salt: 'seats',
+          clientSide: false,
+          version: 1,
+        },
+      },
+    };
+    writeFileSync(join(dir, 'by-org.json'), JSON.stringify(byOrg));
+    const org = '{"kind":"multi","organization":{"key":"acme","seats":5}}';
+    const r = await cli([
+      'eval',
+      'seats',
+      '--ruleset',
+      'by-org.json',
+      '--context',
+      org,
+      '--key',
+      'u1',
+      '--attr',
+      'role=admin',
+    ]);
+    expect(r.status, r.stderr).toBe(0);
+    const bucket = bucketOf('seats', 'acme');
+    expect(r.stdout).toContain(
+      '  in by-org.json for {"kind":"multi","organization":{"key":"acme","seats":5},"user":{"role":"admin","key":"u1"}}',
+    );
+    expect(r.stdout).toContain('      no   organization.seats gte 100');
+    expect(r.stdout).toContain('  3. default rule: serves on 50% / off 50% by organization');
+    expect(r.stdout).toContain(
+      `      bucket ${bucket} of 100000 (${(bucket / 1000).toFixed(3)}%) by organization.key = "acme"`,
+    );
+    const none = await cli(['eval', 'seats', '--ruleset', 'by-org.json', '--key', 'u1']);
+    expect(none.stdout).toContain(
+      '      bucket 99999 of 100000 (99.999%) by organization.key (no organization in the context: the last bucket)',
+    );
+    const bad = await cli([
+      'eval',
+      'seats',
+      '--ruleset',
+      'by-org.json',
+      '--context',
+      '{"kind":"multi","organization":{"seats":5}}',
+    ]);
+    expect(bad.status).toBe(2);
+    expect(bad.stderr).toContain('a multi-kind context needs 1 to 10 kinds');
+  });
 });

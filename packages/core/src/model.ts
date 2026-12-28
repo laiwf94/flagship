@@ -7,6 +7,7 @@ import {
   LIMITS,
   ROLLOUT_TOTAL,
 } from './limits.js';
+import { isContextKind, isMultiContext, type Context } from './context.js';
 
 export {
   ATTRIBUTE_OPERATORS,
@@ -29,6 +30,19 @@ export const attributeNameSchema = z
   .max(LIMITS.attributeNameLength)
   .regex(/^[A-Za-z_][A-Za-z0-9_.-]*$/, 'must be a plain attribute name such as "country"');
 
+/**
+ * The kind of context a clause, rollout or segment list reads: "user" when
+ * it names none, which is the kind every flat context has (see context.ts).
+ */
+export const contextKindSchema = z
+  .string()
+  .min(1)
+  .max(LIMITS.contextKindLength)
+  .regex(/^[a-z][a-z0-9_-]*$/, 'must be a context kind such as "organization"')
+  .refine((v) => !['kind', 'key', 'multi'].includes(v), {
+    message: 'cannot be "kind", "key" or "multi"',
+  });
+
 export const clauseValueSchema = z.union([
   z.string().max(LIMITS.clauseValueLength),
   z.number(),
@@ -48,6 +62,8 @@ export const clauseZoneSchema = z.strictObject({
 export type ClauseZone = z.infer<typeof clauseZoneSchema>;
 
 export const attributeClauseSchema = z.strictObject({
+  /** The kind of context whose attribute is read; "user" when absent. */
+  contextKind: contextKindSchema.optional(),
   attribute: attributeNameSchema,
   operator: z.enum(ATTRIBUTE_OPERATORS),
   values: z.array(clauseValueSchema).min(1).max(LIMITS.valuesPerClause),
@@ -74,6 +90,8 @@ export const weightedVariantSchema = z.strictObject({
 
 export const rolloutSchema = z
   .strictObject({
+    /** The kind of context whose key, or bucketBy attribute, is hashed; "user" when absent. */
+    contextKind: contextKindSchema.optional(),
     bucketBy: attributeNameSchema.optional(),
     variants: z.array(weightedVariantSchema).min(1).max(LIMITS.variantsPerFlag),
   })
@@ -145,6 +163,7 @@ export const rolloutPlanSchema = z
     target: rolloutTargetSchema,
     variant: keySchema,
     baseline: keySchema,
+    contextKind: contextKindSchema.optional(),
     bucketBy: attributeNameSchema.optional(),
     steps: z.array(rolloutStepSchema).min(1).max(LIMITS.rolloutSteps),
     guards: z.array(rolloutGuardSchema).max(LIMITS.rolloutGuards).optional(),
@@ -266,13 +285,9 @@ const contextValueSchema = z.union([
     .array(z.union([z.string().max(LIMITS.contextStringLength), z.number(), z.boolean()]))
     .max(LIMITS.contextArrayLength),
 ]);
-export type ContextValue = z.infer<typeof contextValueSchema>;
 
-/**
- * The attributes of whoever a flag is evaluated for. `key` identifies them and
- * is what percentage rollouts hash by default.
- */
-export const contextSchema = z
+/** The attributes of one kind of context. `key` identifies it within its kind. */
+export const contextAttributesSchema = z
   .record(attributeNameSchema, contextValueSchema)
   .refine((c) => typeof c.key === 'string' && c.key.length > 0, {
     message: 'key is required and must be a non-empty string',
@@ -281,4 +296,54 @@ export const contextSchema = z
   .refine((c) => Object.keys(c).length <= LIMITS.contextAttributes, {
     message: `at most ${LIMITS.contextAttributes} attributes`,
   });
-export type Context = { key: string } & Record<string, ContextValue>;
+
+/**
+ * A multi-kind context: `kind` "multi" and one field per kind, such as
+ * `{ "kind": "multi", "user": { "key": "u1" }, "organization": { "key": "acme" } }`.
+ */
+export const multiContextSchema = z
+  .object({ kind: z.literal('multi') })
+  .catchall(contextAttributesSchema)
+  .superRefine((c, ctx) => {
+    const kinds = Object.keys(c).filter((k) => k !== 'kind');
+    for (const k of kinds) {
+      if (!isContextKind(k)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [k],
+          message:
+            'must be a context kind: lower-case letters, digits, "_" and "-", and not "key" or "multi"',
+        });
+      }
+    }
+    if (kinds.length < 1 || kinds.length > LIMITS.contextKinds) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [],
+        message: `a multi-kind context holds 1 to ${LIMITS.contextKinds} kinds`,
+      });
+    }
+  });
+
+/**
+ * Whoever a flag is evaluated for. The flat form is a context of kind
+ * "user", whose `key` identifies them and is what percentage rollouts hash
+ * by default; the multi-kind form holds several kinds (see context.ts).
+ */
+export const contextSchema = z.unknown().transform((value, ctx): Context => {
+  const schema = isMultiContext(value) ? multiContextSchema : contextAttributesSchema;
+  const parsed = schema.safeParse(value);
+  if (parsed.success) return parsed.data as Context;
+  for (const issue of parsed.error.issues) {
+    ctx.addIssue({ code: 'custom', path: issue.path, message: issue.message });
+  }
+  return z.NEVER;
+});
+
+export type {
+  Context,
+  ContextAttributes,
+  ContextScalar,
+  ContextValue,
+  MultiContext,
+} from './context.js';

@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { readFileSync, statSync, type Stats } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import {
+  canonicalContextKey,
   RulesetDigest,
   applyRulesetDelta,
   evaluate,
@@ -412,7 +413,9 @@ export class FlagshipClient extends EventEmitter<Events> {
     const e = evaluate(this.ruleset, flagKey, context);
     if (e.reason === 'ERROR') return { value: fallback, reason: 'ERROR', errorCode: e.errorCode };
     this.recordExposure(flagKey, e.variant);
-    if (e.reason === 'SPLIT') this.recordFirstExposure(flagKey, e.variant, context.key);
+    if (e.reason === 'SPLIT') {
+      this.recordFirstExposure(flagKey, e.variant, canonicalContextKey(context));
+    }
     const d: Detail<T> = { value: e.value as T, variant: e.variant, reason: e.reason };
     if (e.ruleId !== undefined) d.ruleId = e.ruleId;
     return d;
@@ -486,7 +489,8 @@ export class FlagshipClient extends EventEmitter<Events> {
       this.o.logger.warn('track() records nothing offline', { event });
       return false;
     }
-    if (!keySchema.safeParse(event).success || !validContextKey(context.key)) {
+    const key = canonicalContextKey(context);
+    if (!keySchema.safeParse(event).success || !validContextKey(key)) {
       this.o.logger.warn('track() ignored an invalid event', { event });
       return false;
     }
@@ -498,7 +502,7 @@ export class FlagshipClient extends EventEmitter<Events> {
       this.droppedEvents++;
       return false;
     }
-    const c: Conversion = { id: randomUUID(), event, key: context.key, at: Date.now() };
+    const c: Conversion = { id: randomUUID(), event, key, at: Date.now() };
     if (value !== undefined) c.value = value;
     this.conversions.push(c);
     return true;
@@ -528,7 +532,11 @@ export class FlagshipClient extends EventEmitter<Events> {
         configurable: true,
       });
     }
-    return { version: this.ruleset.version, contextKey: context.key, flags };
+    return {
+      version: this.ruleset.version,
+      contextKey: canonicalContextKey(context) ?? '',
+      flags,
+    };
   }
 
   /** Keys of the flags in the current ruleset. */
@@ -995,7 +1003,7 @@ export class FlagshipClient extends EventEmitter<Events> {
     else this.droppedExposures++;
   }
 
-  private recordFirstExposure(flag: string, variant: string, contextKey: string): void {
+  private recordFirstExposure(flag: string, variant: string, contextKey: string | undefined): void {
     if (!this.o.sendExposures || this.offline || this.state === 'closed') return;
     const key = `${flag}\u0000${contextKey}`;
     if (this.seen.has(key) || !validContextKey(contextKey)) return;

@@ -100,17 +100,23 @@ export function targetingIn(flag: FlagView, environment: string): EnvTargeting {
 export function serveText(serve: Flag['fallthrough']): string {
   if ('variant' in serve) return serve.variant;
   const parts = serve.rollout.variants.map((v) => `${v.variant} ${v.weight / 1000}%`);
+  const { bucketBy, contextKind } = serve.rollout;
+  const kind = contextKind !== undefined && contextKind !== 'user' ? contextKind : undefined;
+  const attribute = bucketBy !== undefined && bucketBy !== 'key' ? bucketBy : undefined;
   const by =
-    serve.rollout.bucketBy && serve.rollout.bucketBy !== 'key'
-      ? ` by ${serve.rollout.bucketBy}`
-      : '';
+    kind !== undefined
+      ? ` by ${kind}${attribute === undefined ? '' : ` ${attribute}`}`
+      : attribute !== undefined
+        ? ` by ${attribute}`
+        : '';
   return `${parts.join(' / ')}${by}`;
 }
 
 function clauseText(c: Flag['rules'][number]['clauses'][number]): string {
   const not = c.negate === true ? 'not ' : '';
   if (c.operator === 'inSegment') return `${not}in segment ${c.segments.join(' or ')}`;
-  return `${c.attribute} ${not}${c.operator} ${c.values.map((v) => compact(v)).join(', ')}`;
+  const kind = c.contextKind !== undefined && c.contextKind !== 'user' ? `${c.contextKind}.` : '';
+  return `${kind}${c.attribute} ${not}${c.operator} ${c.values.map((v) => compact(v)).join(', ')}`;
 }
 
 export function targetingLines(t: Omit<EnvTargeting, 'version' | 'updatedAt'>): string[] {

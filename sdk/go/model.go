@@ -68,12 +68,14 @@ type Rule struct {
 // Clause is either an attribute test or, with Operator "inSegment", a
 // segment membership test.
 type Clause struct {
-	Operator  string
-	Attribute string        // attribute clauses only
-	Values    []ClauseValue // attribute clauses only
-	Segments  []string      // inSegment clauses only
-	Negate    bool
-	Zone      *ClauseZone // inWindow clauses only
+	// ContextKind is the kind of context whose attribute is read; "" is "user".
+	ContextKind string
+	Operator    string
+	Attribute   string        // attribute clauses only
+	Values      []ClauseValue // attribute clauses only
+	Segments    []string      // inSegment clauses only
+	Negate      bool
+	Zone        *ClauseZone // inWindow clauses only
 
 	// patterns[i] is Values[i] compiled, for "matches" clauses.
 	patterns []*compiledPattern
@@ -113,6 +115,8 @@ type Serve struct {
 
 // Rollout splits contexts between variants by weight out of RolloutTotal.
 type Rollout struct {
+	// ContextKind is the kind of context hashed; "" is "user".
+	ContextKind string
 	// BucketBy is the attribute contexts are hashed by; "" means the key.
 	BucketBy string
 	Variants []WeightedVariant
@@ -143,10 +147,12 @@ type SegmentRule struct {
 	Clauses []Clause
 }
 
-// Context holds the attributes of whoever a flag is evaluated for. "key"
-// must be a non-empty string: it identifies them and is what percentage
-// rollouts hash by default. Values may be strings, numbers, booleans, nil or
-// slices of those ([]any, []string, []float64, []int, []bool).
+// Context holds the attributes of whoever a flag is evaluated for. In the
+// flat form, a context of kind "user", "key" must be a non-empty string: it
+// identifies them and is what percentage rollouts hash by default. Values
+// may be strings, numbers, booleans, nil or slices of those ([]any,
+// []string, []float64, []int, []bool). A multi-kind context holds several
+// kinds instead (see context.go).
 type Context map[string]any
 
 func (s *Segment) index() {

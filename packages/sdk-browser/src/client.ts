@@ -6,11 +6,19 @@ export const SDK_VERSION = '0.1.0';
 /** Shortest and longest heartbeat interval the client keeps, whatever the server asks. */
 const HEARTBEAT_BOUNDS_MS = { min: 10_000, max: 3_600_000 };
 
-/** Attributes of the current user. `key` identifies them. */
-export type Context = { key: string } & Record<
+/** Attributes of one kind of context. `key` identifies it within its kind. */
+export type ContextAttributes = { key: string } & Record<
   string,
   string | number | boolean | null | (string | number | boolean)[]
 >;
+
+/**
+ * Whoever values are evaluated for: the attributes of a user, or a
+ * multi-kind context such as
+ * `{ kind: 'multi', user: { key: 'u1' }, organization: { key: 'acme' } }`.
+ */
+export type Context =
+  ContextAttributes | ({ kind: 'multi' } & Record<string, ContextAttributes | 'multi'>);
 
 export type Value = null | boolean | number | string | Value[] | { [k: string]: Value };
 
@@ -243,7 +251,7 @@ export class BrowserClient {
     }
     if (options.bootstrap !== undefined) {
       const b = checkBootstrap(options.bootstrap);
-      if (b.contextKey === undefined || b.contextKey === this.context.key) {
+      if (b.contextKey === undefined || b.contextKey === contextKey(this.context)) {
         this.flags = b.flags;
         this.version = b.version;
         this.loaded = true;
@@ -391,14 +399,16 @@ export class BrowserClient {
    * the buffer is full, or the client is closed.
    */
   track(event: string, value?: number): boolean {
-    if (this.closed || this.offline || !EVENT_KEY.test(event) || !validContextKey(this.context.key))
+    const key = contextKey(this.context);
+    if (this.closed || this.offline || !EVENT_KEY.test(event) || !validContextKey(key)) {
       return false;
+    }
     if (value !== undefined && !(Number.isFinite(value) && Math.abs(value) <= 1e15)) return false;
     if (this.firstExposures.size + this.conversions.length >= this.o.maxEvents) {
       this.droppedEvents++;
       return false;
     }
-    const c: Conversion = { id: eventId(), event, key: this.context.key, at: Date.now() };
+    const c: Conversion = { id: eventId(), event, key, at: Date.now() };
     if (value !== undefined) c.value = value;
     this.conversions.push(c);
     return true;
@@ -548,9 +558,9 @@ export class BrowserClient {
   }
 
   private recordFirst(flag: string, variant: string): void {
-    const contextKey = this.context.key;
-    if (!this.o.sendExposures || this.closed || !validContextKey(contextKey)) return;
-    const key = `${flag}\u0000${contextKey}`;
+    const who = contextKey(this.context);
+    if (!this.o.sendExposures || this.closed || !validContextKey(who)) return;
+    const key = `${flag}\u0000${who}`;
     if (this.seen.has(key)) return;
     if (this.firstExposures.size + this.conversions.length >= this.o.maxEvents) {
       this.droppedEvents++;
@@ -562,7 +572,7 @@ export class BrowserClient {
       if (oldest.done !== true) this.seen.delete(oldest.value);
     }
     this.seen.add(key);
-    this.firstExposures.set(key, { flag, variant, key: contextKey, at: Date.now() });
+    this.firstExposures.set(key, { flag, variant, key: who, at: Date.now() });
   }
 
   private take(): EventBatch {
@@ -901,7 +911,31 @@ function isJson(v: unknown, depth: number): v is Value {
 const SEEN_LIMIT = 1000;
 
 /** The server takes context keys of 1 to 1,024 characters. */
-function validContextKey(key: unknown): boolean {
+/**
+ * The string events identify a context by, as canonicalContextKey in
+ * @flagship/core computes it: a user's key, or for any other multi-kind
+ * context its kinds in sorted order as `kind:key` (with "%" and ":" in keys
+ * escaped) joined by ":". Undefined for a context the server would refuse.
+ */
+export function contextKey(context: Context): string | undefined {
+  if (context.kind !== 'multi' || Object.hasOwn(context, 'key')) {
+    return typeof context.key === 'string' && context.key !== '' ? context.key : undefined;
+  }
+  const kinds = Object.keys(context)
+    .filter((k) => k !== 'kind')
+    .sort();
+  const parts: string[] = [];
+  for (const kind of kinds) {
+    const key = (context[kind] as Partial<ContextAttributes> | null)?.key;
+    if (typeof key !== 'string' || key === '') return undefined;
+    parts.push(`${kind}:${key.replaceAll('%', '%25').replaceAll(':', '%3A')}`);
+  }
+  if (parts.length === 0) return undefined;
+  if (kinds.length === 1 && kinds[0] === 'user') return (context.user as ContextAttributes).key;
+  return parts.join(':');
+}
+
+function validContextKey(key: unknown): key is string {
   return typeof key === 'string' && key.length > 0 && key.length <= 1024;
 }
 

@@ -1,3 +1,4 @@
+import { contextOfKind, DEFAULT_CONTEXT_KIND } from './context.js';
 import { own, type AttributeOperator } from './limits.js';
 import type { AttributeClause, ClauseValue, Context, ContextValue } from './model.js';
 import { matchesPattern, patternProblem } from './regex.js';
@@ -97,10 +98,14 @@ function matchWindow(c: CompiledWindows, actual: Scalar): boolean {
  * True when any value of the attribute matches any value of the clause. A
  * list attribute such as `groups: ["beta", "staff"]` matches if any element
  * does. A missing or null attribute never matches, negated or not: "country is
- * not US" says nothing about someone whose country we don't know.
+ * not US" says nothing about someone whose country we don't know. The
+ * attribute is read from the clause's context kind, and a context without
+ * that kind is missing the attribute the same way.
  */
 export function matchAttributeClause(clause: AttributeClause, context: Context): boolean {
-  const actual = own(context, clause.attribute);
+  const attributes = contextOfKind(context, clause.contextKind ?? DEFAULT_CONTEXT_KIND);
+  if (attributes === undefined) return false;
+  const actual = own(attributes, clause.attribute);
   if (actual === undefined || actual === null) return false;
   const items: Scalar[] = Array.isArray(actual) ? actual : [actual];
   let hit: boolean;

@@ -3,6 +3,7 @@
 // SDK). evaluator.test.ts fails if anything reachable from here imports zod.
 
 export * from './limits.js';
+export * from './context.js';
 export * from './shape.js';
 export { formatPath, type ValidationIssue, type ValidationResult } from './semantics.js';
 export * from './hash.js';
@@ -21,8 +22,6 @@ export type {
   Clause,
   ClauseZone,
   ClauseValue,
-  Context,
-  ContextValue,
   Flag,
   Prerequisite,
   Rollout,

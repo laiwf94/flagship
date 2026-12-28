@@ -268,19 +268,26 @@ func FuzzParseSegment(f *testing.F) {
 		if err != nil {
 			return
 		}
+		member := func(key string) *evalContext {
+			ec, ok := readContext(Context{"key": key})
+			if !ok {
+				t.Fatalf("%q: no context for member %q", data, key)
+			}
+			return &ec
+		}
 		for _, key := range seg.Included {
-			if !seg.isExcluded(key) && !inSegment(seg, Context{"key": key}, key) {
+			if !seg.isExcluded(key) && !inSegment(seg, member(key)) {
 				t.Fatalf("%q: included key %q is not in the segment", data, key)
 			}
 		}
 		for _, key := range seg.Excluded {
-			if inSegment(seg, Context{"key": key}, key) {
+			if inSegment(seg, member(key)) {
 				t.Fatalf("%q: excluded key %q is in the segment", data, key)
 			}
 		}
 		for _, ctx := range fuzzContexts {
-			if key, ok := ctx["key"].(string); ok {
-				inSegment(seg, ctx, key)
+			if ec, ok := readContext(ctx); ok {
+				inSegment(seg, &ec)
 			}
 		}
 	})

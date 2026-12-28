@@ -553,6 +553,25 @@ describe('request scopes', () => {
     expect(server.events[1]).toEqual({ events: [expect.objectContaining({ count: 1 })] });
   });
 
+  it('identify a multi-kind context in events by its canonical key', async () => {
+    const server = new FakeServer(ruleset([split('experiment')]));
+    const c = client(server, { now: clock().now });
+    const ctx = new Ctx();
+    const both = { kind: 'multi' as const, organization: { key: 'acme' }, user: { key: 'u:1' } };
+    await c.run(ctx, (flags) => {
+      flags.boolVariation('experiment', both, false);
+      expect(flags.track('purchase', both)).toBe(true);
+      expect(flags.track('purchase', { kind: 'multi', user: { key: '' } })).toBe(false);
+    });
+    await ctx.settle();
+    const body = server.events[0] as {
+      exposures: { key: string }[];
+      conversions: { key: string }[];
+    };
+    expect(body.exposures.map((e) => e.key)).toEqual(['organization:acme:user:u%3A1']);
+    expect(body.conversions.map((e) => e.key)).toEqual(['organization:acme:user:u%3A1']);
+  });
+
   it('send nothing for a request that evaluated nothing', async () => {
     const server = new FakeServer(ruleset([flag('checkout')]));
     const c = client(server);

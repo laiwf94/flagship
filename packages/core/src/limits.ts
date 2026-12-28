@@ -29,6 +29,9 @@ export const LIMITS = {
   /** A zone rule with its changes: Casablanca's Ramadan changes up to 2087 take about 2,500. */
   zoneRuleLength: 8192,
   contextAttributes: 100,
+  /** Kinds in one multi-kind context, such as user, organization and device. */
+  contextKinds: 10,
+  contextKindLength: 64,
   contextStringLength: 1024,
   contextArrayLength: 100,
   flagsPerRuleset: 5000,

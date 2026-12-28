@@ -210,9 +210,15 @@ func (c *Clause) matchesAny(item any) bool {
 // matchAttribute is true when any value of the attribute matches any value
 // of the clause; a list attribute matches if any element does. A missing or
 // null attribute never matches, negated or not: "country is not US" says
-// nothing about someone whose country is unknown.
-func (c *Clause) matchAttribute(ctx Context) bool {
-	actual, ok := ctx[c.Attribute]
+// nothing about someone whose country is unknown. The attribute is read
+// from the clause's context kind; a context without it is missing the
+// attribute the same way.
+func (c *Clause) matchAttribute(ec *evalContext) bool {
+	attrs, _, ok := ec.of(c.ContextKind)
+	if !ok {
+		return false
+	}
+	actual, ok := attrs[c.Attribute]
 	if !ok || actual == nil {
 		return false
 	}

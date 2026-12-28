@@ -17,6 +17,7 @@ import { booleanFlag, ruleset, segment } from '../test/fixtures.js';
 import { mutate, mutation, type Json } from '../test/mutations.js';
 import { bucketOf } from './bucket.js';
 import { evaluate } from './evaluate.js';
+import { canonicalContextKey } from './context.js';
 import { murmur3 } from './hash.js';
 import { LIMITS } from './limits.js';
 import type { Ruleset } from './model.js';
@@ -528,7 +529,11 @@ const evaluationRuleset: fc.Arbitrary<Ruleset> = fc
     const json = JSON.stringify(r, (k, v: unknown) => {
       if (k === 'rollout' && typeof v === 'object' && v !== null) {
         const pick = picks[n++ % picks.length];
-        return n % 3 === 0 ? v : { bucketBy: pick, ...v };
+        if (n % 3 === 0) return v;
+        // Some splits by organization, the kind the contexts below add.
+        return n % 5 === 0
+          ? { contextKind: 'organization', bucketBy: pick, ...v }
+          : { bucketBy: pick, ...v };
       }
       return v;
     });
@@ -536,7 +541,7 @@ const evaluationRuleset: fc.Arbitrary<Ruleset> = fc
   });
 
 const word = fc.constantFrom('us', 'de', 'jp', 'free', 'pro', 'beta', 'staff', 'acme');
-const contextArb = fc
+const flatContextArb = fc
   .oneof(
     { weight: 20, arbitrary: fc.constant(null) },
     {
@@ -578,6 +583,65 @@ const contextArb = fc
         ),
   );
 
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Multi-kind forms evaluation refuses, and ones that look multi-kind but are flat. */
+const oddMultiContexts: unknown[] = [
+  { kind: 'multi' },
+  { kind: 'multi', organization: {} },
+  { kind: 'multi', organization: { key: '' } },
+  { kind: 'multi', organization: { key: 7 } },
+  { kind: 'multi', organization: 'acme' },
+  { kind: 'multi', organization: ['acme'] },
+  { kind: 'multi', organization: null },
+  { kind: 'multi', Organization: { key: 'acme' } },
+  { kind: 'multi', '1org': { key: 'acme' } },
+  { kind: 'multi', kind2: { key: 'a' }, 'org.x': { key: 'b' } },
+  JSON.parse('{"kind":"multi","__proto__":{"key":"a"}}'),
+  { kind: 'multi', key: 'alice', country: 'de' },
+  { kind: 'Multi', user: { key: 'alice' } },
+  { kind: 'premium', key: 'alice', plan: 'pro' },
+  Object.fromEntries([
+    ['kind', 'multi'],
+    ...Array.from({ length: 11 }, (_, i) => [`k${i}`, { key: `x${i}` }]),
+  ]),
+  Object.fromEntries([
+    ['kind', 'multi'],
+    ...Array.from({ length: 10 }, (_, i) => [`k${i}`, { key: `x:%${i}` }]),
+  ]),
+];
+
+/** Flat contexts, multi-kind contexts built from them, and odd multi-kind forms. */
+const contextArb = fc.oneof(
+  { weight: 6, arbitrary: flatContextArb },
+  {
+    weight: 4,
+    arbitrary: fc
+      .tuple(
+        flatContextArb,
+        flatContextArb,
+        flatContextArb,
+        fc.constantFrom('user', 'organization', 'both', 'device'),
+      )
+      .map(([a, b, c, which]) => {
+        if (!isRecord(a) || !isRecord(b) || !isRecord(c)) return a;
+        if (which === 'user') return { kind: 'multi', user: a };
+        if (which === 'organization') return { kind: 'multi', organization: b };
+        if (which === 'device') return { kind: 'multi', device: c, organization: b, user: a };
+        return { kind: 'multi', organization: b, user: a };
+      }),
+  },
+  { weight: 1, arbitrary: fc.constantFrom(...oddMultiContexts) },
+);
+
+function contextKeyVectors() {
+  return sample(contextArb, 1500, 17).map((c) => {
+    const context = JSON.parse(JSON.stringify(c)) as unknown;
+    return { context, key: canonicalContextKey(context) ?? null };
+  });
+}
+
 function evaluationVectors() {
   const rulesets = sample(evaluationRuleset, 250, 15);
   const contexts = sample(contextArb, rulesets.length * 12, 16);
@@ -607,6 +671,7 @@ describe('the Go SDK in sdk/go', () => {
         patterns: patternVectors(),
         validation: validationVectors(),
         evaluations: evaluationVectors(),
+        contextKeys: contextKeyVectors(),
       };
       // The generators must reach the interesting outcomes, or the comparison proves little.
       expect(vectors.semver.filter((v) => v.parsed !== null).length).toBeGreaterThan(1000);
@@ -626,6 +691,10 @@ describe('the Go SDK in sdk/go', () => {
         1500,
       );
       expect(vectors.validation.filter((v) => v.issues === null).length).toBeGreaterThan(500);
+      expect(vectors.contextKeys.filter((v) => v.key === null).length).toBeGreaterThan(50);
+      expect(
+        vectors.contextKeys.filter((v) => v.key?.includes(':') === true).length,
+      ).toBeGreaterThan(300);
       expect(vectors.validation.filter((v) => v.issues !== null).length).toBeGreaterThan(1000);
       const reasons = new Set(
         vectors.evaluations.flatMap((e) =>

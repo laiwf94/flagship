@@ -10,6 +10,7 @@ import {
   type AttributeClause,
   type Clause,
   type Context,
+  type ContextAttributes,
   type Flag,
   type Ruleset,
   type Serve,
@@ -274,7 +275,8 @@ function reference(rs: Ruleset, key: string, ctx: Context): string {
   }
   const serve = (s: Serve): string => {
     if ('variant' in s) return s.variant;
-    const b = bucketOf(flag.salt, ctx.key);
+    const who = referenceKind(ctx, s.rollout.contextKind);
+    const b = who === undefined ? ROLLOUT_TOTAL - 1 : bucketOf(flag.salt, who.key);
     let acc = 0;
     for (const v of s.rollout.variants) {
       acc += v.weight;
@@ -293,8 +295,9 @@ function referenceClause(rs: Ruleset, c: Clause, ctx: Context): boolean {
     const hit = c.segments.some((k) => {
       const s = own(rs.segments, k);
       if (s === undefined) return false;
-      if (s.excluded.includes(ctx.key)) return false;
-      if (s.included.includes(ctx.key)) return true;
+      const key = referenceKind(ctx)?.key;
+      if (key !== undefined && s.excluded.includes(key)) return false;
+      if (key !== undefined && s.included.includes(key)) return true;
       return s.rules.some((r) => r.clauses.every((cl) => referenceClause(rs, cl, ctx)));
     });
     return c.negate === true ? !hit : hit;
@@ -302,8 +305,19 @@ function referenceClause(rs: Ruleset, c: Clause, ctx: Context): boolean {
   return referenceAttribute(c, ctx);
 }
 
+/** The attributes of one kind: a flat context is the user; a multi-kind one lists its kinds. */
+function referenceKind(ctx: Context, kind = 'user'): ContextAttributes | undefined {
+  if ('key' in ctx && typeof ctx.key === 'string') {
+    return kind === 'user' ? (ctx as ContextAttributes) : undefined;
+  }
+  const found = (ctx as Record<string, unknown>)[kind];
+  return typeof found === 'object' && found !== null ? (found as ContextAttributes) : undefined;
+}
+
 function referenceAttribute(c: AttributeClause, ctx: Context): boolean {
-  const raw = own(ctx, c.attribute);
+  const who = referenceKind(ctx, c.contextKind);
+  if (who === undefined) return false;
+  const raw = own(who, c.attribute);
   if (raw === undefined || raw === null) return false;
   const values = Array.isArray(raw) ? raw : [raw];
   const instant = (x: unknown) =>
@@ -390,7 +404,7 @@ function referenceWindow(text: string, zone: string, millis: number): boolean {
   return (listed.has(day) && minute >= start) || (listed.has((day + 6) % 7) && minute < end);
 }
 
-const contextArb: fc.Arbitrary<Context> = fc.record(
+const flatContextArb: fc.Arbitrary<ContextAttributes> = fc.record(
   {
     key: fc.constantFrom('alice', 'bob', 'carol', 'dave', 'erin', 'frank', 'zed'),
     country: fc.constantFrom('us', 'de', 'jp', 'xx'),
@@ -405,6 +419,18 @@ const contextArb: fc.Arbitrary<Context> = fc.record(
     ),
   },
   { requiredKeys: ['key'] },
+);
+
+/** Flat contexts, and multi-kind ones with a user, an organization or both. */
+const contextArb: fc.Arbitrary<Context> = fc.oneof(
+  flatContextArb,
+  fc
+    .tuple(fc.option(flatContextArb, { nil: undefined }), flatContextArb)
+    .map(([user, organization]) =>
+      user === undefined
+        ? { kind: 'multi' as const, organization }
+        : { kind: 'multi' as const, user, organization },
+    ),
 );
 
 describe('evaluate against the reference model', () => {
