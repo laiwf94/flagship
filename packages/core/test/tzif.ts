@@ -154,26 +154,30 @@ export function zoneinfoVersion(dir: string): string | undefined {
   return /^# version (\S+)/.exec(readFileSync(file, 'utf8'))?.[1];
 }
 
-/** Every zone and link tzdata.zi names, with its rule, sorted by name. */
-export function buildZoneTable(dir: string): ZoneTable {
+/**
+ * Every zone and link name tzdata.zi lists, sorted, each with the TZif file
+ * it reads. Some systems install the backward-compatible link names
+ * separately (Debian's tzdata-legacy), so a link is read through its target.
+ */
+export function zoneinfoFiles(dir: string): [name: string, file: string][] {
   const zi = readFileSync(join(dir, 'tzdata.zi'), 'utf8');
-  const version = zoneinfoVersion(dir);
-  if (version === undefined) throw new Error(`no version in ${dir}/tzdata.zi`);
-  const names: string[] = [];
-  // Some systems install the backward-compatible link names separately
-  // (Debian's tzdata-legacy), so a link is read through its target.
-  const targets = new Map<string, string>();
+  const out: [string, string][] = [];
   for (const line of zi.split('\n')) {
     const f = line.split(' ');
-    if (f[0] === 'Z' && f[1] !== undefined) names.push(f[1]);
+    if (f[0] === 'Z' && f[1] !== undefined) out.push([f[1], join(dir, f[1])]);
     if (f[0] === 'L' && f[1] !== undefined && f[2] !== undefined) {
-      names.push(f[2]);
-      targets.set(f[2], f[1]);
+      out.push([f[2], join(dir, f[1])]);
     }
   }
-  names.sort();
-  const zones = names.map((name): [string, string] => {
-    const z = readTzif(readFileSync(join(dir, targets.get(name) ?? name)));
+  return out.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/** Every zone and link tzdata.zi names, with its rule, sorted by name. */
+export function buildZoneTable(dir: string): ZoneTable {
+  const version = zoneinfoVersion(dir);
+  if (version === undefined) throw new Error(`no version in ${dir}/tzdata.zi`);
+  const zones = zoneinfoFiles(dir).map(([name, file]): [string, string] => {
+    const z = readTzif(readFileSync(file));
     const rule = zoneRuleOf(z);
     verifyZoneRule(name, z, rule);
     return [name, rule];

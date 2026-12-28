@@ -107,6 +107,17 @@ describe('zoneOffset', () => {
     expect(zoneOffset(sydney, at('2027-10-02T16:00:00Z'))).toBe(39_600);
   });
 
+  it('reads negative daylight saving time as tzdata writes Dublin in vanguard form', () => {
+    // Irish Standard Time is the summer time; winter is GMT as daylight time.
+    const vanguard = zone('IST-1GMT0,M10.5.0,M3.5.0/1');
+    const rearguard = zone('GMT0IST,M3.5.0/1,M10.5.0');
+    for (let t = at('2020-01-01T00:00:00Z'); t < at('2040-01-01T00:00:00Z'); t += 3_600 * 7) {
+      expect(zoneOffset(vanguard, t)).toBe(zoneOffset(rearguard, t));
+    }
+    expect(zoneOffset(vanguard, at('2027-03-28T00:59:59Z'))).toBe(0);
+    expect(zoneOffset(vanguard, at('2027-03-28T01:00:00Z'))).toBe(3600);
+  });
+
   it('reads transition times outside 0 to 24 hours', () => {
     // Greenland: from the Saturday before the last Sunday of March at 23:00.
     const nuuk = zone('<-02>2<-01>,M3.5.0/-1,M10.5.0/0');

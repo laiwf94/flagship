@@ -1,7 +1,15 @@
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { format, resolveConfig } from 'prettier';
 import { describe, expect, it } from 'vitest';
-import { buildZoneTable, zoneinfoVersion, zoneTableSource } from '../test/tzif.js';
+import {
+  buildZoneTable,
+  readTzif,
+  verifyZoneRule,
+  zoneinfoFiles,
+  zoneinfoVersion,
+  zoneTableSource,
+} from '../test/tzif.js';
 import { LIMITS } from './limits.js';
 import { parseZoneRule, zoneOffset } from './window.js';
 import { TZDATA_VERSION, ZONE_TABLE } from './zones.data.js';
@@ -83,15 +91,25 @@ describe('the generated zone table', () => {
     },
   );
 
+  // tzdata compiles to the same offsets in different forms (Europe/Dublin
+  // with negative daylight saving time or not, MET as a zone or a link), so
+  // the check is on offsets, not on the text of the rules. `pnpm zones`
+  // rewrites the table from the machine's zoneinfo first.
   it.runIf(update || zoneinfoVersion(ZONEINFO) === TZDATA_VERSION)(
-    `is what ${ZONEINFO} generates, and every rule gives its offsets from 2020 to 2040`,
-    () => {
-      const source = zoneTableSource(buildZoneTable(ZONEINFO));
-      const file = join(import.meta.dirname, 'zones.data.ts');
-      if (update) writeFileSync(file, source);
-      expect(source).toBe(
-        zoneTableSource({ version: TZDATA_VERSION, zones: ZONE_TABLE.map(([n, r]) => [n, r]) }),
-      );
+    `gives the offsets of every zone in ${ZONEINFO} from 2020 to 2040`,
+    async () => {
+      if (update) {
+        const file = join(import.meta.dirname, 'zones.data.ts');
+        const source = zoneTableSource(buildZoneTable(ZONEINFO));
+        const options = { ...(await resolveConfig(file)), filepath: file };
+        writeFileSync(file, await format(source, options));
+        return;
+      }
+      const files = zoneinfoFiles(ZONEINFO);
+      expect(files.map(([name]) => name)).toEqual(zoneNames());
+      for (const [name, file] of files) {
+        verifyZoneRule(name, readTzif(readFileSync(file)), zoneRule(name) ?? '');
+      }
     },
     120_000,
   );
