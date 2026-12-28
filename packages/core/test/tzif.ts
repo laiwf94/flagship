@@ -160,14 +160,20 @@ export function buildZoneTable(dir: string): ZoneTable {
   const version = zoneinfoVersion(dir);
   if (version === undefined) throw new Error(`no version in ${dir}/tzdata.zi`);
   const names: string[] = [];
+  // Some systems install the backward-compatible link names separately
+  // (Debian's tzdata-legacy), so a link is read through its target.
+  const targets = new Map<string, string>();
   for (const line of zi.split('\n')) {
     const f = line.split(' ');
     if (f[0] === 'Z' && f[1] !== undefined) names.push(f[1]);
-    if (f[0] === 'L' && f[2] !== undefined) names.push(f[2]);
+    if (f[0] === 'L' && f[1] !== undefined && f[2] !== undefined) {
+      names.push(f[2]);
+      targets.set(f[2], f[1]);
+    }
   }
   names.sort();
   const zones = names.map((name): [string, string] => {
-    const z = readTzif(readFileSync(join(dir, name)));
+    const z = readTzif(readFileSync(join(dir, targets.get(name) ?? name)));
     const rule = zoneRuleOf(z);
     verifyZoneRule(name, z, rule);
     return [name, rule];

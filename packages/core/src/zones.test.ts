@@ -36,45 +36,52 @@ describe('the generated zone table', () => {
     expect(clauseZone('Nowhere')).toBeUndefined();
   });
 
-  it("agrees with this runtime's Intl time zones from 2021 to 2030", () => {
-    // Intl's ICU data is its own tzdata release (2026e in Node 22.23), so a
-    // zone whose rules changed between the two releases differs: in 2026f
-    // Cuba stays on daylight time from March 2026 to November 2027.
-    const supported = new Set(Intl.supportedValuesOf('timeZone'));
-    const differing: string[] = [];
-    let compared = 0;
-    for (const [name, rule] of ZONE_TABLE) {
-      if (!supported.has(name)) continue;
-      const zone = parseZoneRule(rule);
-      if (zone === undefined) throw new Error(name);
-      const format = new Intl.DateTimeFormat('en-US', {
-        timeZone: name,
-        timeZoneName: 'longOffset',
-      });
-      for (
-        let t = Date.UTC(2021, 0, 1) / 1000;
-        t < Date.UTC(2031, 0, 1) / 1000;
-        t += 86_400 * 3 + 3_600 * 5
-      ) {
-        const part =
-          format.formatToParts(t * 1000).find((p) => p.type === 'timeZoneName')?.value ?? '';
-        const m = /^GMT(?:([+-])(\d\d):(\d\d)(?::(\d\d))?)?$/.exec(part);
-        if (m === null) throw new Error(`${name}: ${part}`);
-        const intl =
-          m[1] === undefined
-            ? 0
-            : (m[1] === '-' ? -1 : 1) *
-              (Number(m[2]) * 3600 + Number(m[3]) * 60 + Number(m[4] ?? 0));
-        compared++;
-        if (zoneOffset(zone, t) !== intl) {
-          differing.push(name);
-          break;
-        }
-      }
-    }
-    expect(compared).toBeGreaterThan(400 * 1000);
-    expect(differing).toEqual(['America/Havana']);
+  // Intl's ICU data is its own tzdata release (2026e in Node 22.23), so a
+  // zone whose rules changed between the two releases differs: in 2026f
+  // Cuba stays on daylight time from March 2026 to November 2027. The zones
+  // are compared in groups so each test stays well inside its time limit.
+  const supported = new Set(Intl.supportedValuesOf('timeZone'));
+  const compared = ZONE_TABLE.filter(([name]) => supported.has(name));
+  const GROUPS = 8;
+  it('compares most zones with Intl', () => {
+    expect(compared.length).toBeGreaterThan(400);
   });
+  it.each(Array.from({ length: GROUPS }, (_, i) => i))(
+    "agrees with this runtime's Intl time zones from 2021 to 2030 (group %i)",
+    (group) => {
+      const differing: string[] = [];
+      compared.forEach(([name, rule], i) => {
+        if (i % GROUPS !== group) return;
+        const zone = parseZoneRule(rule);
+        if (zone === undefined) throw new Error(name);
+        const format = new Intl.DateTimeFormat('en-US', {
+          timeZone: name,
+          timeZoneName: 'longOffset',
+        });
+        const from = Date.UTC(2021, 0, 1) / 1000;
+        const to = Date.UTC(2031, 0, 1) / 1000;
+        for (let t = from; t < to; t += 86_400 * 3 + 3_600 * 5) {
+          const part =
+            format.formatToParts(t * 1000).find((p) => p.type === 'timeZoneName')?.value ?? '';
+          const m = /^GMT(?:([+-])(\d\d):(\d\d)(?::(\d\d))?)?$/.exec(part);
+          if (m === null) throw new Error(`${name}: ${part}`);
+          const intl =
+            m[1] === undefined
+              ? 0
+              : (m[1] === '-' ? -1 : 1) *
+                (Number(m[2]) * 3600 + Number(m[3]) * 60 + Number(m[4] ?? 0));
+          if (zoneOffset(zone, t) !== intl) {
+            differing.push(name);
+            break;
+          }
+        }
+      });
+      const expected = compared
+        .filter(([name], i) => i % GROUPS === group && name === 'America/Havana')
+        .map(([name]) => name);
+      expect(differing).toEqual(expected);
+    },
+  );
 
   it.runIf(update || zoneinfoVersion(ZONEINFO) === TZDATA_VERSION)(
     `is what ${ZONEINFO} generates, and every rule gives its offsets from 2020 to 2040`,
