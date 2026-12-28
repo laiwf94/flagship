@@ -276,9 +276,14 @@ export type Rule = {
           | 'semverLt'
           | 'semverGt'
           | 'before'
-          | 'after';
+          | 'after'
+          | 'inWindow';
         values: (string | number | boolean)[];
         negate?: boolean;
+        zone?: {
+          name: string;
+          rule: string;
+        };
       }
   )[];
   serve: Serve;
@@ -309,9 +314,14 @@ export type SegmentRule = {
       | 'semverLt'
       | 'semverGt'
       | 'before'
-      | 'after';
+      | 'after'
+      | 'inWindow';
     values: (string | number | boolean)[];
     negate?: boolean;
+    zone?: {
+      name: string;
+      rule: string;
+    };
   }[];
 };
 

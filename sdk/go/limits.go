@@ -32,6 +32,8 @@ const (
 	maxRegexInputLength    = 1024
 	maxFlagsPerRuleset     = 5000
 	maxSegmentsPerRuleset  = 1000
+	maxZoneNameLength      = 64
+	maxZoneRuleLength      = 8192
 )
 
 // RolloutTotal is the sum of a rollout's weights: 1 unit is 0.001%.
@@ -43,7 +45,7 @@ const maxSafeInteger = 9007199254740991
 var attributeOperators = [...]string{
 	"equals", "in", "contains", "startsWith", "endsWith", "matches",
 	"lt", "lte", "gt", "gte", "semverEq", "semverLt", "semverGt",
-	"before", "after",
+	"before", "after", "inWindow",
 }
 
 var flagTypes = [...]string{"boolean", "string", "number", "json"}

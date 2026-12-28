@@ -43,6 +43,19 @@ type vectors struct {
 		Input  string
 		Millis *float64
 	}
+	Zones []struct {
+		Rule    string
+		Offsets [][2]int64
+	}
+	Windows []struct {
+		Text   string
+		Window *struct {
+			Days       int
+			Start, End int64
+		}
+		Rule   string
+		Inside [][2]any
+	}
 	Patterns []struct {
 		Pattern string
 		Problem *string
@@ -138,6 +151,46 @@ func TestVectors(t *testing.T) {
 				m.report("parseTimestamp(%q) ok = %v, want %v", c.Input, ok, c.Millis != nil)
 			case ok && got != *c.Millis:
 				m.report("parseTimestamp(%q) = %v, want %v", c.Input, got, *c.Millis)
+			}
+		}
+	})
+
+	t.Run("zones", func(t *testing.T) {
+		m := &mismatches{t: t}
+		for _, c := range v.Zones {
+			zone, ok := parseZoneRule(c.Rule)
+			if ok != (c.Offsets != nil) {
+				m.report("parseZoneRule(%q) ok = %v, want %v", c.Rule, ok, c.Offsets != nil)
+				continue
+			}
+			for _, o := range c.Offsets {
+				if got := zone.offset(o[0]); got != o[1] {
+					m.report("offset of %q at %d = %d, want %d", c.Rule, o[0], got, o[1])
+				}
+			}
+		}
+	})
+
+	t.Run("windows", func(t *testing.T) {
+		m := &mismatches{t: t}
+		for _, c := range v.Windows {
+			w, ok := parseWindow(c.Text)
+			if ok != (c.Window != nil) {
+				m.report("parseWindow(%q) ok = %v, want %v", c.Text, ok, c.Window != nil)
+				continue
+			}
+			if !ok {
+				continue
+			}
+			if w.days != c.Window.Days || w.start != c.Window.Start || w.end != c.Window.End {
+				m.report("parseWindow(%q) = %+v, want %+v", c.Text, w, *c.Window)
+			}
+			zone, _ := parseZoneRule(c.Rule)
+			for _, in := range c.Inside {
+				ms := in[0].(float64)
+				if got := w.contains(zone, ms); got != in[1].(bool) {
+					m.report("%q in %q at %v = %v, want %v", c.Text, c.Rule, ms, got, in[1])
+				}
 			}
 		}
 	})

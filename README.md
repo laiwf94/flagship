@@ -36,7 +36,8 @@ if (
 
 A flag has boolean, string, number or JSON variants and is configured separately in each
 environment. Targeting rules look at attributes of the context: equality and lists, string
-tests, number and semantic-version comparisons, RFC 3339 dates (`before` and `after`), and
+tests, number and semantic-version comparisons, RFC 3339 dates (`before` and `after`), weekly
+time windows in any IANA time zone (`inWindow`, such as weekdays 09:00 to 17:00 in Berlin), and
 regular expressions. A linear-time engine runs the patterns, so a bad one can't hang an SDK.
 Rules can also point at reusable segments, which have include and exclude lists.
 

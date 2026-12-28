@@ -1,0 +1,91 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { buildZoneTable, zoneinfoVersion, zoneTableSource } from '../test/tzif.js';
+import { LIMITS } from './limits.js';
+import { parseZoneRule, zoneOffset } from './window.js';
+import { TZDATA_VERSION, ZONE_TABLE } from './zones.data.js';
+import { clauseZone, zoneNames, zoneRule } from './zones.js';
+
+const ZONEINFO = process.env.FLAGSHIP_ZONEINFO ?? '/usr/share/zoneinfo';
+const update = process.env.FLAGSHIP_UPDATE_ZONES === '1';
+
+describe('the generated zone table', () => {
+  it('names every tzdata zone and link once, sorted, each with a rule that parses', () => {
+    const names = zoneNames();
+    expect(names.length).toBe(598);
+    expect([...names].sort()).toEqual(names);
+    expect(new Set(names).size).toBe(names.length);
+    for (const [name, rule] of ZONE_TABLE) {
+      expect(name.length).toBeLessThanOrEqual(LIMITS.zoneNameLength);
+      expect(rule.length).toBeLessThanOrEqual(LIMITS.zoneRuleLength);
+      expect(parseZoneRule(rule), name).toBeDefined();
+    }
+  });
+
+  it('looks zones up by name', () => {
+    expect(zoneRule('Europe/Berlin')).toBe('CET-1CEST,M3.5.0,M10.5.0/3');
+    expect(zoneRule('Asia/Kolkata')).toBe('IST-5:30');
+    expect(zoneRule('UTC')).toBe('UTC0');
+    expect(zoneRule('Mars/Olympus_Mons')).toBeUndefined();
+    expect(zoneRule('toString')).toBeUndefined();
+    expect(clauseZone('America/New_York')).toEqual({
+      name: 'America/New_York',
+      rule: 'EST5EDT,M3.2.0,M11.1.0',
+    });
+    expect(clauseZone('Nowhere')).toBeUndefined();
+  });
+
+  it("agrees with this runtime's Intl time zones from 2021 to 2030", () => {
+    // Intl's ICU data is its own tzdata release (2026e in Node 22.23), so a
+    // zone whose rules changed between the two releases differs: in 2026f
+    // Cuba stays on daylight time from March 2026 to November 2027.
+    const supported = new Set(Intl.supportedValuesOf('timeZone'));
+    const differing: string[] = [];
+    let compared = 0;
+    for (const [name, rule] of ZONE_TABLE) {
+      if (!supported.has(name)) continue;
+      const zone = parseZoneRule(rule);
+      if (zone === undefined) throw new Error(name);
+      const format = new Intl.DateTimeFormat('en-US', {
+        timeZone: name,
+        timeZoneName: 'longOffset',
+      });
+      for (
+        let t = Date.UTC(2021, 0, 1) / 1000;
+        t < Date.UTC(2031, 0, 1) / 1000;
+        t += 86_400 * 3 + 3_600 * 5
+      ) {
+        const part =
+          format.formatToParts(t * 1000).find((p) => p.type === 'timeZoneName')?.value ?? '';
+        const m = /^GMT(?:([+-])(\d\d):(\d\d)(?::(\d\d))?)?$/.exec(part);
+        if (m === null) throw new Error(`${name}: ${part}`);
+        const intl =
+          m[1] === undefined
+            ? 0
+            : (m[1] === '-' ? -1 : 1) *
+              (Number(m[2]) * 3600 + Number(m[3]) * 60 + Number(m[4] ?? 0));
+        compared++;
+        if (zoneOffset(zone, t) !== intl) {
+          differing.push(name);
+          break;
+        }
+      }
+    }
+    expect(compared).toBeGreaterThan(400 * 1000);
+    expect(differing).toEqual(['America/Havana']);
+  });
+
+  it.runIf(update || zoneinfoVersion(ZONEINFO) === TZDATA_VERSION)(
+    `is what ${ZONEINFO} generates, and every rule gives its offsets from 2020 to 2040`,
+    () => {
+      const source = zoneTableSource(buildZoneTable(ZONEINFO));
+      const file = join(import.meta.dirname, 'zones.data.ts');
+      if (update) writeFileSync(file, source);
+      expect(source).toBe(
+        zoneTableSource({ version: TZDATA_VERSION, zones: ZONE_TABLE.map(([n, r]) => [n, r]) }),
+      );
+    },
+    120_000,
+  );
+});

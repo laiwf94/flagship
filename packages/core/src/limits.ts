@@ -25,6 +25,9 @@ export const LIMITS = {
   descriptionLength: 500,
   regexPatternLength: 256,
   regexInputLength: 1024,
+  zoneNameLength: 64,
+  /** A zone rule with its changes: Casablanca's Ramadan changes up to 2087 take about 2,500. */
+  zoneRuleLength: 8192,
   contextAttributes: 100,
   contextStringLength: 1024,
   contextArrayLength: 100,
@@ -62,6 +65,7 @@ export const ATTRIBUTE_OPERATORS = [
   'semverGt',
   'before',
   'after',
+  'inWindow',
 ] as const;
 export type AttributeOperator = (typeof ATTRIBUTE_OPERATORS)[number];
 

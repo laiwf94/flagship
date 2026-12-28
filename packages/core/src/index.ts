@@ -6,6 +6,7 @@ export * from './checksum.js';
 export * from './bucket.js';
 export * from './semver.js';
 export * from './time.js';
+export * from './window.js';
 export * from './regex.js';
 export * from './operators.js';
 export * from './evaluate.js';

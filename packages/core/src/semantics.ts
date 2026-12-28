@@ -2,7 +2,7 @@
 // types, references between flags and segments, prerequisite cycles. Shared
 // by validate.ts (shape checked with zod) and shape.ts (shape checked by hand).
 
-import { clauseValueProblems } from './operators.js';
+import { clauseValueProblems, clauseZoneProblem } from './operators.js';
 import { LIMITS, own } from './limits.js';
 import type { Clause, Flag, Ruleset, Segment, Serve } from './model.js';
 
@@ -86,6 +86,8 @@ function checkClauses(clauses: readonly Clause[], path: Path, issues: Issues): v
     for (const [i, message] of clauseValueProblems(clause)) {
       issues.add([...path, c, 'values', ...(i === undefined ? [] : [i])], message);
     }
+    const zone = clauseZoneProblem(clause);
+    if (zone !== undefined) issues.add([...path, c, ...zone[0]], zone[1]);
   });
 }
 

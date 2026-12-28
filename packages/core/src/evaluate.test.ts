@@ -1,6 +1,6 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { rulesetArb } from '../test/arbitraries.js';
+import { rulesetArb, timestampArb } from '../test/arbitraries.js';
 import { booleanFlag, ruleset, segment } from '../test/fixtures.js';
 import { bucketOf } from './bucket.js';
 import { evaluate, evaluateAll, inSegment, type Evaluation } from './evaluate.js';
@@ -348,10 +348,46 @@ function referenceAttribute(c: AttributeClause, ctx: Context): boolean {
         return typeof e === 'string' && instant(a) < Date.parse(e);
       case 'after':
         return typeof e === 'string' && instant(a) > Date.parse(e);
+      case 'inWindow':
+        return (
+          typeof e === 'string' &&
+          c.zone !== undefined &&
+          referenceWindow(e, c.zone.name, instant(a))
+        );
     }
   };
   const hit = values.some((a) => c.values.some((e) => one(a, e)));
   return c.negate === true ? !hit : hit;
+}
+
+/** Window membership from Intl's local weekday and time in the named zone. */
+function referenceWindow(text: string, zone: string, millis: number): boolean {
+  if (Number.isNaN(millis)) return false;
+  const names = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+  const [days = '', times = ''] = text.split(' ');
+  const listed = new Set<number>();
+  for (const item of days.split(',')) {
+    const [from = '', to = from] = item.split('-');
+    for (let d = names.indexOf(from); ; d = (d + 1) % 7) {
+      listed.add(d);
+      if (d === names.indexOf(to)) break;
+    }
+  }
+  const [start = 0, end = 0] = times
+    .split('-')
+    .map((t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3)));
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: zone,
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(millis);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  const day = names.indexOf(get('weekday').toLowerCase());
+  const minute = Number(get('hour')) * 60 + Number(get('minute'));
+  if (start < end) return listed.has(day) && minute >= start && minute < end;
+  return (listed.has(day) && minute >= start) || (listed.has((day + 6) % 7) && minute < end);
 }
 
 const contextArb: fc.Arbitrary<Context> = fc.record(
@@ -363,6 +399,10 @@ const contextArb: fc.Arbitrary<Context> = fc.record(
     version: fc.tuple(fc.nat(3), fc.nat(3), fc.nat(3)).map(([a, b, c]) => `${a}.${b}.${c}`),
     email: fc.constantFrom('alice@acme.com', 'zed@example.org', 'test@acme.com'),
     groups: fc.uniqueArray(fc.constantFrom('beta', 'staff', 'acme'), { maxLength: 3 }),
+    signedUp: fc.oneof(
+      timestampArb,
+      fc.integer({ min: Date.UTC(2026, 11, 28), max: Date.UTC(2027, 0, 5) }),
+    ),
   },
   { requiredKeys: ['key'] },
 );

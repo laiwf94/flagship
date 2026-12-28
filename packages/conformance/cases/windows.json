@@ -1,0 +1,909 @@
+{
+  "name": "windows",
+  "description": "The inWindow operator: weekly windows in the clause's time zone, across daylight saving changes in both directions, windows past midnight, half-hour and 45-minute offsets, offset changes the POSIX rule does not describe (Havana), negation, lists and segment rules.",
+  "ruleset": {
+    "environment": "conformance",
+    "version": 1,
+    "flags": {
+      "office-hours": {
+        "key": "office-hours",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "attribute": "now",
+                "operator": "inWindow",
+                "values": ["mon-fri 09:00-17:00"],
+                "zone": {
+                  "name": "Europe/Berlin",
+                  "rule": "CET-1CEST,M3.5.0,M10.5.0/3"
+                }
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "office-hours",
+        "clientSide": true,
+        "version": 1
+      },
+      "not-office-hours": {
+        "key": "not-office-hours",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "attribute": "now",
+                "operator": "inWindow",
+                "values": ["mon-fri 09:00-17:00"],
+                "negate": true,
+                "zone": {
+                  "name": "Europe/Berlin",
+                  "rule": "CET-1CEST,M3.5.0,M10.5.0/3"
+                }
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "not-office-hours",
+        "clientSide": true,
+        "version": 1
+      },
+      "night-shift": {
+        "key": "night-shift",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "attribute": "now",
+                "operator": "inWindow",
+                "values": ["fri,sat 22:00-02:00"],
+                "zone": {
+                  "name": "America/New_York",
+                  "rule": "EST5EDT,M3.2.0,M11.1.0"
+                }
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "night-shift",
+        "clientSide": true,
+        "version": 1
+      },
+      "chatham-monday": {
+        "key": "chatham-monday",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "attribute": "now",
+                "operator": "inWindow",
+                "values": ["mon 00:00-01:00"],
+                "zone": {
+                  "name": "Pacific/Chatham",
+                  "rule": "<+1245>-12:45<+1345>,M9.5.0/2:45,M4.1.0/3:45"
+                }
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "chatham-monday",
+        "clientSide": true,
+        "version": 1
+      },
+      "havana-lunch": {
+        "key": "havana-lunch",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "attribute": "now",
+                "operator": "inWindow",
+                "values": ["mon-sun 12:00-13:00"],
+                "zone": {
+                  "name": "America/Havana",
+                  "rule": "CST5CDT,M3.2.0/0,M11.1.0/1;1772946000=-14400,1825563600"
+                }
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "havana-lunch",
+        "clientSide": true,
+        "version": 1
+      },
+      "two-windows": {
+        "key": "two-windows",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "attribute": "now",
+                "operator": "inWindow",
+                "values": ["mon 09:00-10:00", "wed-thu 23:00-24:00"],
+                "zone": {
+                  "name": "UTC",
+                  "rule": "UTC0"
+                }
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "two-windows",
+        "clientSide": true,
+        "version": 1
+      },
+      "weekend-promo": {
+        "key": "weekend-promo",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "r",
+            "clauses": [
+              {
+                "operator": "inSegment",
+                "segments": ["weekend"]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "weekend-promo",
+        "clientSide": true,
+        "version": 1
+      }
+    },
+    "segments": {
+      "weekend": {
+        "key": "weekend",
+        "included": [],
+        "excluded": [],
+        "rules": [
+          {
+            "id": "w",
+            "clauses": [
+              {
+                "attribute": "now",
+                "operator": "inWindow",
+                "values": ["sat-sun 00:00-24:00"],
+                "zone": {
+                  "name": "Asia/Kolkata",
+                  "rule": "IST-5:30"
+                }
+              }
+            ]
+          }
+        ],
+        "version": 1
+      }
+    }
+  },
+  "tests": [
+    {
+      "name": "office-hours #1: Monday 09:00 in Berlin, winter",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-04T08:00:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "office-hours #2: one millisecond before",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-04T07:59:59.999Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "office-hours #3: 17:00 ends the window",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-04T16:00:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "office-hours #4: any offset",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-04T09:30:00+01:00"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "office-hours #5: milliseconds since the epoch",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice",
+        "now": 1799078399000
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "office-hours #6: 09:00 in summer is 07:00 UTC",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-07-05T07:00:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "office-hours #7: 17:00 in summer",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-07-05T15:00:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "office-hours #8: the Monday after clocks go forward, 08:59",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-03-29T06:59:59Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "office-hours #9: the Monday after clocks go forward, 09:00",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-03-29T07:00:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "office-hours #10: Saturday",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-09T10:00:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "office-hours #11: a date is not an instant",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-04"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "office-hours #12: missing attribute",
+      "flag": "office-hours",
+      "context": {
+        "key": "alice"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "not-office-hours #1: Saturday",
+      "flag": "not-office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-09T10:00:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "not-office-hours #2: Monday 09:00",
+      "flag": "not-office-hours",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-04T08:00:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "not-office-hours #3: not an instant: the negation matches",
+      "flag": "not-office-hours",
+      "context": {
+        "key": "alice",
+        "now": "soon"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "not-office-hours #4: missing attribute: no match, negated or not",
+      "flag": "not-office-hours",
+      "context": {
+        "key": "alice"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "night-shift #1: Friday 21:59 in New York",
+      "flag": "night-shift",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-09T02:59:59Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "night-shift #2: Friday 22:00",
+      "flag": "night-shift",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-09T03:00:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "night-shift #3: past midnight into Saturday",
+      "flag": "night-shift",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-09T06:59:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "night-shift #4: Saturday 02:00",
+      "flag": "night-shift",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-09T07:00:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "night-shift #5: Saturday night into Sunday",
+      "flag": "night-shift",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-10T06:30:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "night-shift #6: Sunday night is not listed",
+      "flag": "night-shift",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-11T06:30:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "night-shift #7: 01:59 before clocks go forward",
+      "flag": "night-shift",
+      "context": {
+        "key": "alice",
+        "now": "2027-03-14T06:59:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "night-shift #8: clocks go forward to 03:00",
+      "flag": "night-shift",
+      "context": {
+        "key": "alice",
+        "now": "2027-03-14T07:00:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "night-shift #9: 01:30 daylight time",
+      "flag": "night-shift",
+      "context": {
+        "key": "alice",
+        "now": "2027-11-07T05:30:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "night-shift #10: 01:30 again, standard time",
+      "flag": "night-shift",
+      "context": {
+        "key": "alice",
+        "now": "2027-11-07T06:30:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "night-shift #11: 02:00 standard time",
+      "flag": "night-shift",
+      "context": {
+        "key": "alice",
+        "now": "2027-11-07T07:00:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "chatham-monday #1: Sunday 23:59:59 at +13:45",
+      "flag": "chatham-monday",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-03T10:14:59Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "chatham-monday #2: Monday 00:00 at +13:45",
+      "flag": "chatham-monday",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-03T10:15:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "chatham-monday #3: Monday 01:00",
+      "flag": "chatham-monday",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-03T11:15:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "chatham-monday #4: Monday 00:00 at +12:45 in winter",
+      "flag": "chatham-monday",
+      "context": {
+        "key": "alice",
+        "now": "2027-07-04T11:15:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "havana-lunch #1: 12:30 on daylight time kept through the winter of 2026",
+      "flag": "havana-lunch",
+      "context": {
+        "key": "alice",
+        "now": "2026-12-01T16:30:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "havana-lunch #2: 13:30",
+      "flag": "havana-lunch",
+      "context": {
+        "key": "alice",
+        "now": "2026-12-01T17:30:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "havana-lunch #3: 12:30 on standard time in December 2027",
+      "flag": "havana-lunch",
+      "context": {
+        "key": "alice",
+        "now": "2027-12-01T17:30:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "havana-lunch #4: 11:30",
+      "flag": "havana-lunch",
+      "context": {
+        "key": "alice",
+        "now": "2027-12-01T16:30:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "havana-lunch #5: 12:30 under the yearly rule",
+      "flag": "havana-lunch",
+      "context": {
+        "key": "alice",
+        "now": "2028-07-01T16:30:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "two-windows #1: the first window",
+      "flag": "two-windows",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-04T09:59:59Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "two-windows #2: the second window, Wednesday",
+      "flag": "two-windows",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-06T23:30:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "two-windows #3: the second window, Thursday, up to 24:00",
+      "flag": "two-windows",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-07T23:59:59.999Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "two-windows #4: 24:00 ends it",
+      "flag": "two-windows",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-08T00:00:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "two-windows #5: a list matches if any instant does",
+      "flag": "two-windows",
+      "context": {
+        "key": "alice",
+        "now": ["2027-01-05T12:00:00Z", "2027-01-04T09:15:00Z"]
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "weekend-promo #1: Friday 23:59:59 in Kolkata",
+      "flag": "weekend-promo",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-08T18:29:59Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "weekend-promo #2: Saturday 00:00 in Kolkata",
+      "flag": "weekend-promo",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-08T18:30:00Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "weekend-promo #3: Sunday 23:59:59",
+      "flag": "weekend-promo",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-10T18:29:59Z"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "weekend-promo #4: Monday",
+      "flag": "weekend-promo",
+      "context": {
+        "key": "alice",
+        "now": "2027-01-10T18:30:00Z"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    }
+  ]
+}

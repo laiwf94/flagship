@@ -88,6 +88,9 @@ func checkClauses(clauses []Clause, p path, is *issues) {
 				is.add(p.with(c, "values", problem.index), problem.message)
 			}
 		}
+		if sub, message, ok := clauseZoneProblem(clause); ok {
+			is.add(p.with(append([]any{c}, sub...)...), message)
+		}
 	}
 }
 

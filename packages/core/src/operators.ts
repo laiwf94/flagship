@@ -3,6 +3,7 @@ import type { AttributeClause, ClauseValue, Context, ContextValue } from './mode
 import { matchesPattern, patternProblem } from './regex.js';
 import { compareSemver, parseSemver } from './semver.js';
 import { instantOf, parseTimestamp } from './time.js';
+import { inWindow, parseWindow, parseZoneRule, type Window, type ZoneRule } from './window.js';
 
 type Scalar = Exclude<ContextValue, null | unknown[]>;
 
@@ -57,7 +58,39 @@ function matchOne(op: AttributeOperator, actual: Scalar, expected: ClauseValue):
       if (a === undefined || b === undefined) return false;
       return op === 'before' ? a < b : a > b;
     }
+    case 'inWindow':
+      // Matched with the clause's zone in matchWindowClause.
+      return false;
   }
+}
+
+interface CompiledWindows {
+  zone: ZoneRule | undefined;
+  windows: (Window | undefined)[];
+}
+
+/** Window clauses parsed the first time each clause object is evaluated. */
+const compiled = new WeakMap<AttributeClause, CompiledWindows>();
+
+function compileWindows(clause: AttributeClause): CompiledWindows {
+  let c = compiled.get(clause);
+  if (c === undefined) {
+    const rule = clause.zone?.rule;
+    c = {
+      zone: rule === undefined ? undefined : parseZoneRule(rule),
+      windows: clause.values.map((v) => (typeof v === 'string' ? parseWindow(v) : undefined)),
+    };
+    compiled.set(clause, c);
+  }
+  return c;
+}
+
+function matchWindow(c: CompiledWindows, actual: Scalar): boolean {
+  if (c.zone === undefined) return false;
+  const at = instantOf(actual);
+  if (at === undefined) return false;
+  const zone = c.zone;
+  return c.windows.some((w) => w !== undefined && inWindow(w, zone, at));
 }
 
 /**
@@ -70,7 +103,13 @@ export function matchAttributeClause(clause: AttributeClause, context: Context):
   const actual = own(context, clause.attribute);
   if (actual === undefined || actual === null) return false;
   const items: Scalar[] = Array.isArray(actual) ? actual : [actual];
-  const hit = items.some((item) => clause.values.some((v) => matchOne(clause.operator, item, v)));
+  let hit: boolean;
+  if (clause.operator === 'inWindow') {
+    const c = compileWindows(clause);
+    hit = items.some((item) => matchWindow(c, item));
+  } else {
+    hit = items.some((item) => clause.values.some((v) => matchOne(clause.operator, item, v)));
+  }
   return clause.negate === true ? !hit : hit;
 }
 
@@ -132,6 +171,32 @@ export function clauseValueProblems(clause: AttributeClause): [number | undefine
         }
       });
       break;
+    case 'inWindow':
+      values.forEach((v, i) => {
+        if (typeof v !== 'string' || parseWindow(v) === undefined) {
+          out.push([i, 'must be a window such as "mon-fri 09:00-17:00"']);
+        }
+      });
+      break;
   }
   return out;
+}
+
+/**
+ * The problem with a clause's zone, as [path under the clause, message]:
+ * an inWindow clause needs one with a rule parseZoneRule reads, and no other
+ * operator takes one.
+ */
+export function clauseZoneProblem(clause: AttributeClause): [string[], string] | undefined {
+  if (clause.operator !== 'inWindow') {
+    return clause.zone === undefined ? undefined : [['zone'], 'is only used by "inWindow"'];
+  }
+  if (clause.zone === undefined) return [['zone'], 'is required by "inWindow"'];
+  if (parseZoneRule(clause.zone.rule) === undefined) {
+    return [
+      ['zone', 'rule'],
+      'must be a POSIX TZ rule such as "CET-1CEST,M3.5.0,M10.5.0/3", optionally followed by ";" and offset changes',
+    ];
+  }
+  return undefined;
 }

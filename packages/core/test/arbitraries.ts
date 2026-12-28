@@ -11,6 +11,7 @@ import {
   type Serve,
   type Variant,
 } from '../src/model.js';
+import { clauseZone } from '../src/zones.js';
 
 export const ATTRIBUTES = ['country', 'plan', 'age', 'version', 'email', 'groups'] as const;
 
@@ -32,6 +33,44 @@ export const timestampArb: fc.Arbitrary<string> = fc
         : `${offset < 0 ? '-' : '+'}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
     return `${local.slice(0, fraction ? 23 : 19)}${zone}`;
   });
+
+const weekday = fc.constantFrom('sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat');
+const clock = fc
+  .integer({ min: 0, max: 1440 })
+  .map((m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`);
+
+/** Valid inWindow values: weekdays and ranges, then a start and a different end. */
+export const windowArb: fc.Arbitrary<string> = fc
+  .tuple(
+    fc.array(
+      fc.oneof(
+        weekday,
+        fc.tuple(weekday, weekday).map(([a, b]) => `${a}-${b}`),
+      ),
+      {
+        minLength: 1,
+        maxLength: 3,
+      },
+    ),
+    clock.filter((c) => c !== '24:00'),
+    clock,
+  )
+  .filter(([, start, end]) => start !== end)
+  .map(([days, start, end]) => `${days.join(',')} ${start}-${end}`);
+
+/**
+ * Zones whose rules this runtime's Intl data agrees with around 2027, so the
+ * reference model in evaluate.test.ts can check windows against Intl.
+ */
+export const WINDOW_ZONES = [
+  'Europe/Berlin',
+  'America/New_York',
+  'Australia/Sydney',
+  'Asia/Kolkata',
+  'Pacific/Chatham',
+  'America/Sao_Paulo',
+  'Africa/Casablanca',
+] as const;
 
 export const attributeClause: fc.Arbitrary<AttributeClause> = fc.oneof(
   fc.record({
@@ -69,6 +108,17 @@ export const attributeClause: fc.Arbitrary<AttributeClause> = fc.oneof(
     operator: fc.constantFrom('before', 'after'),
     values: timestampArb.map((t) => [t]),
     negate: fc.boolean(),
+  }),
+  fc.record({
+    attribute: fc.constant('signedUp'),
+    operator: fc.constant('inWindow'),
+    values: fc.array(windowArb, { minLength: 1, maxLength: 3 }),
+    negate: fc.boolean(),
+    zone: fc.constantFrom(...WINDOW_ZONES).map((name) => {
+      const zone = clauseZone(name);
+      if (zone === undefined) throw new Error(`no zone ${name}`);
+      return zone;
+    }),
   }),
 );
 

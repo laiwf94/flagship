@@ -3550,7 +3550,8 @@
                         "semverLt",
                         "semverGt",
                         "before",
-                        "after"
+                        "after",
+                        "inWindow"
                       ]
                     },
                     "values": {
@@ -3565,7 +3566,16 @@
                         ]
                       }
                     },
-                    "negate": { "type": "boolean" }
+                    "negate": { "type": "boolean" },
+                    "zone": {
+                      "type": "object",
+                      "properties": {
+                        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "rule": { "type": "string", "minLength": 1, "maxLength": 8192 }
+                      },
+                      "required": ["name", "rule"],
+                      "additionalProperties": false
+                    }
                   },
                   "required": ["attribute", "operator", "values"],
                   "additionalProperties": false
@@ -3625,7 +3635,8 @@
                     "semverLt",
                     "semverGt",
                     "before",
-                    "after"
+                    "after",
+                    "inWindow"
                   ]
                 },
                 "values": {
@@ -3640,7 +3651,16 @@
                     ]
                   }
                 },
-                "negate": { "type": "boolean" }
+                "negate": { "type": "boolean" },
+                "zone": {
+                  "type": "object",
+                  "properties": {
+                    "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "rule": { "type": "string", "minLength": 1, "maxLength": 8192 }
+                  },
+                  "required": ["name", "rule"],
+                  "additionalProperties": false
+                }
               },
               "required": ["attribute", "operator", "values"],
               "additionalProperties": false

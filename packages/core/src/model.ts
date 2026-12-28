@@ -36,11 +36,24 @@ export const clauseValueSchema = z.union([
 ]);
 export type ClauseValue = z.infer<typeof clauseValueSchema>;
 
+/**
+ * The time zone an inWindow clause reads local time in: its IANA name, and
+ * its rules, which travel with the clause so that no SDK needs a zone
+ * database (see window.ts; zoneRule in zones.ts gives the rule for a name).
+ */
+export const clauseZoneSchema = z.strictObject({
+  name: z.string().min(1).max(LIMITS.zoneNameLength),
+  rule: z.string().min(1).max(LIMITS.zoneRuleLength),
+});
+export type ClauseZone = z.infer<typeof clauseZoneSchema>;
+
 export const attributeClauseSchema = z.strictObject({
   attribute: attributeNameSchema,
   operator: z.enum(ATTRIBUTE_OPERATORS),
   values: z.array(clauseValueSchema).min(1).max(LIMITS.valuesPerClause),
   negate: z.boolean().optional(),
+  /** Only on inWindow clauses, where it is required. */
+  zone: clauseZoneSchema.optional(),
 });
 export type AttributeClause = z.infer<typeof attributeClauseSchema>;
 

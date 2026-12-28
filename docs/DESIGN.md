@@ -67,6 +67,7 @@ Reason names follow the OpenFeature specification so the provider can pass them 
 | `lt`, `lte`, `gt`, `gte`             | number comparisons                                                                                                                   |
 | `semverEq`, `semverLt`, `semverGt`   | Semantic Versioning 2.0.0 precedence, pre-releases included; `2` and `2.1` are read as `2.0.0` and `2.1.0`, a leading `v` is ignored |
 | `before`, `after`                    | the attribute's instant is strictly earlier / later than the value's (see [Dates](#dates))                                           |
+| `inWindow`                           | the attribute's instant falls in a weekly window in the clause's time zone (see [Recurring windows](#recurring-windows))             |
 | `inSegment`                          | the context is in any of the listed segments                                                                                         |
 
 A list attribute matches if any element does. A **missing or null attribute never
@@ -97,6 +98,54 @@ space between date and time; an optional fraction of 1 to 9 digits, cut to milli
 timestamp: a clause value that isn't one is rejected on write, and an attribute that isn't
 one is no match. The instant is computed in integers from the civil date, so both SDKs get
 the same number for the year 0000 as for 2027.
+
+### Recurring windows
+
+`inWindow` matches an instant (the same attribute values as `before` and `after`) that falls in
+any of the clause's weekly windows, read on the wall clock of the clause's time zone:
+
+```json
+{
+  "attribute": "now",
+  "operator": "inWindow",
+  "values": ["mon-fri 09:00-17:00", "sat 10:00-14:00"],
+  "zone": { "name": "Europe/Berlin", "rule": "CET-1CEST,M3.5.0,M10.5.0/3" }
+}
+```
+
+A window is lower-case weekdays and ranges (`mon-fri`, `fri-mon` wraps), a space, and a start
+and an end as `hh:mm`. One that ends before it starts runs past midnight and belongs to the
+day it starts on, so `fri,sat 22:00-02:00` covers Friday and Saturday nights. `24:00` is only
+an end. Local time is the zone's clock at that instant, so in the hour clocks go back a
+window is checked twice and in the hour they skip it is never checked, which is what someone
+reading a wall clock in that city would see.
+
+**Zone rules travel with the clause.** Evaluating local time needs the zone's offsets, and the
+whole tz database does not fit the edge SDK: its 598 zone and link names alone take 3.3 KB
+gzipped, nearly all of the 3.4 KB the bundle had left. So a window clause carries the rules of the one zone it
+names. `zone.rule` is a POSIX TZ string as RFC 8536 writes it in the footer of a TZif file,
+which describes the current yearly rule in a few dozen bytes. Where a zone's offsets since
+2020 differ from that rule, the generator appends `;` and the exceptions as
+`seconds=offset,...,end`: from each instant the offset holds until the next, and the rule
+applies again from `end`. Havana's 2026 decision to stay on daylight time through the winter is
+one such exception; Gaza's predicted transitions up to 2086 are the longest, at 3.2 KB, under the
+8 KB limit. Before 2020 the yearly rule is used, because a window is a schedule, not a history.
+
+`packages/core/src/zones.data.ts` is generated from tzdata 2026f by `pnpm zones`
+(`packages/core/test/tzif.ts` reads the compiled TZif files): it computes each zone's rule,
+then checks it gives the TZif offset at every transition and every 7 hours from 2020 to 2040,
+for all 598 names. The test suite also compares every rule with Node's Intl data from 2021 to
+2030 (only Havana differs, as Node's ICU still has tzdata 2026e) and regenerates the table when
+the machine's zoneinfo is the same release. `zoneRule(name)` and `clauseZone(name)` look a zone
+up for the server, the admin UI and the CLI; the evaluator never imports the table. The cost to
+the edge bundle is the evaluator itself: 1.7 KB gzipped, from 17,112 to 18,887 bytes.
+
+A zone's rules are copied when the clause is written, so a later tzdata release reaches a
+clause when it is next saved with the new table's rule. Both SDKs parse the rule and the
+windows with the same hand-written code (`packages/core/src/window.ts`, `sdk/go/window.go`), in
+integer seconds, and instants beyond what a JavaScript `Date` holds (±8.64e15 ms) never match.
+A clause with `zone` on any other operator, an `inWindow` clause without one, a rule that does
+not parse and a window that does not parse are all rejected on write.
 
 ## Sticky percentage rollouts
 

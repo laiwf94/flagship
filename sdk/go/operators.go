@@ -143,10 +143,57 @@ func matchOne(op string, actual scalar, expected *ClauseValue, pattern *compiled
 	return false
 }
 
+// compiledWindows is an inWindow clause's zone and windows, parsed; zone is
+// nil and a window nil when they do not parse.
+type compiledWindows struct {
+	zone    *zoneRule
+	windows []*window
+}
+
+func compileWindows(c *Clause) *compiledWindows {
+	cw := &compiledWindows{windows: make([]*window, len(c.Values))}
+	if c.Zone != nil {
+		cw.zone, _ = parseZoneRule(c.Zone.Rule)
+	}
+	for i, v := range c.Values {
+		if v.Kind != KindString {
+			continue
+		}
+		if w, ok := parseWindow(v.String); ok {
+			cw.windows[i] = &w
+		}
+	}
+	return cw
+}
+
+func (cw *compiledWindows) match(actual scalar) bool {
+	if cw.zone == nil {
+		return false
+	}
+	at, ok := instantOf(actual)
+	if !ok {
+		return false
+	}
+	for _, w := range cw.windows {
+		if w != nil && w.contains(cw.zone, at) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Clause) matchesAny(item any) bool {
 	actual := toScalar(item)
 	if actual.kind == 0 {
 		return false
+	}
+	if c.Operator == "inWindow" {
+		cw := c.windows
+		if cw == nil {
+			// A Clause built in Go rather than parsed from a ruleset.
+			cw = compileWindows(c)
+		}
+		return cw.match(actual)
 	}
 	for i := range c.Values {
 		var pattern *compiledPattern
@@ -270,6 +317,31 @@ func clauseValueProblems(c *Clause) []valueProblem {
 				out = append(out, valueProblem{i, "must be an RFC 3339 timestamp such as 2027-01-04T09:00:00Z"})
 			}
 		}
+	case "inWindow":
+		for i, v := range c.Values {
+			if _, ok := parseWindow(v.String); v.Kind != KindString || !ok {
+				out = append(out, valueProblem{i, `must be a window such as "mon-fri 09:00-17:00"`})
+			}
+		}
 	}
 	return out
+}
+
+// clauseZoneProblem is the problem with a clause's zone, as the path under
+// the clause and a message: inWindow needs one with a rule that parses, and
+// no other operator takes one. ok is false when there is none.
+func clauseZoneProblem(c *Clause) (sub []any, message string, ok bool) {
+	if c.Operator != "inWindow" {
+		if c.Zone == nil {
+			return nil, "", false
+		}
+		return []any{"zone"}, `is only used by "inWindow"`, true
+	}
+	if c.Zone == nil {
+		return []any{"zone"}, `is required by "inWindow"`, true
+	}
+	if _, parsed := parseZoneRule(c.Zone.Rule); !parsed {
+		return []any{"zone", "rule"}, `must be a POSIX TZ rule such as "CET-1CEST,M3.5.0,M10.5.0/3", optionally followed by ";" and offset changes`, true
+	}
+	return nil, "", false
 }

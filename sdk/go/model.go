@@ -73,9 +73,19 @@ type Clause struct {
 	Values    []ClauseValue // attribute clauses only
 	Segments  []string      // inSegment clauses only
 	Negate    bool
+	Zone      *ClauseZone // inWindow clauses only
 
 	// patterns[i] is Values[i] compiled, for "matches" clauses.
 	patterns []*compiledPattern
+	// windows is the zone and Values parsed, for "inWindow" clauses.
+	windows *compiledWindows
+}
+
+// ClauseZone is the time zone an inWindow clause reads local time in: its
+// IANA name and its rule, which travels with the clause (see window.go).
+type ClauseZone struct {
+	Name string
+	Rule string
 }
 
 // ValueKind says which field of a ClauseValue is set.

@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { rulesetArb, timestampArb } from '../test/arbitraries.js';
+import { rulesetArb, timestampArb, windowArb } from '../test/arbitraries.js';
 import { booleanFlag, ruleset, segment } from '../test/fixtures.js';
 import { mutate, mutation, type Json } from '../test/mutations.js';
 import { bucketOf } from './bucket.js';
@@ -23,6 +23,8 @@ import type { Ruleset } from './model.js';
 import { patternProblem, matchesPattern } from './regex.js';
 import { compareSemver, parseSemver } from './semver.js';
 import { parseTimestamp } from './time.js';
+import { inWindow, parseWindow, parseZoneRule, zoneOffset } from './window.js';
+import { ZONE_TABLE } from './zones.data.js';
 import { parseFlag, parseRuleset, parseSegment } from './shape.js';
 
 const goDir = join(import.meta.dirname, '..', '..', '..', 'sdk', 'go');
@@ -179,6 +181,141 @@ const timestampString = fc.oneof(
     .tuple(timestampArb, fc.nat(30), fc.constantFrom('0', '9', ':', '-', 'T', 'Z', '+', '.', ''))
     .map(([t, i, c]) => t.slice(0, i) + c + t.slice(i + 1)),
 );
+
+const tableRules = ZONE_TABLE.map(([, rule]) => rule);
+
+const zonePiece = fc.constantFrom(
+  'CET',
+  '<+03>',
+  '<-0330>',
+  'EST',
+  'EDT',
+  'A',
+  '<>',
+  '-1',
+  '2',
+  '+5',
+  ':30',
+  ':45:10',
+  '25',
+  ',',
+  'M3.5.0',
+  'M10.5.0',
+  'M13.1.0',
+  'M3.6.0',
+  'J60',
+  'J0',
+  '59',
+  '366',
+  '/3',
+  '/-1',
+  '/26',
+  '/167',
+  '/168',
+  ';',
+  '100=0',
+  '200=3600',
+  '300',
+  '-5=-3600',
+  '=',
+  '0',
+  '07',
+);
+
+/** Zone rules: the table's, some broken by one character, and pieces put together. */
+const zoneRuleString = fc.oneof(
+  fc.constantFrom(...tableRules),
+  fc
+    .tuple(
+      fc.constantFrom(...tableRules),
+      fc.nat(60),
+      fc.constantFrom('0', '9', ',', '.', '-', '+', ':', ';', '=', 'M', 'J', '<', '>', ''),
+    )
+    .map(([r, i, c]) => r.slice(0, i % (r.length + 1)) + c + r.slice((i % (r.length + 1)) + 1)),
+  fc.array(zonePiece, { minLength: 1, maxLength: 10 }).map((parts) => parts.join('')),
+);
+
+/** Instants (seconds) mostly near now, some anywhere a Date reaches. */
+const secondsArb = fc.oneof(
+  { weight: 4, arbitrary: fc.integer({ min: 1_546_300_800, max: 2_240_611_200 }) },
+  { weight: 1, arbitrary: fc.integer({ min: -8.64e12, max: 8.64e12 }) },
+);
+
+function zoneVectors() {
+  const rules = [...tableRules, ...sample(zoneRuleString, 3000, 18)];
+  const instants = sample(secondsArb, rules.length * 12, 19);
+  return rules.map((rule, i) => {
+    const zone = parseZoneRule(rule);
+    return {
+      rule,
+      offsets:
+        zone === undefined
+          ? null
+          : instants.slice(i * 12, i * 12 + 12).map((t) => [t, zoneOffset(zone, t)]),
+    };
+  });
+}
+
+const windowPiece = fc.constantFrom(
+  'mon',
+  'tue',
+  'sun',
+  'sat',
+  'Mon',
+  'fri-mon',
+  '-',
+  ',',
+  ' ',
+  '09:00',
+  '17:00',
+  '24:00',
+  '00:00',
+  '23:59',
+  '9:00',
+  '24:01',
+  '12:60',
+  '-17:00',
+);
+
+const windowString = fc.oneof(
+  windowArb,
+  fc
+    .tuple(windowArb, fc.nat(30), fc.constantFrom('0', '9', ',', '-', ':', ' ', 'x', '', 'é'))
+    .map(([w, i, c]) => w.slice(0, i % (w.length + 1)) + c + w.slice((i % (w.length + 1)) + 1)),
+  fc.array(windowPiece, { minLength: 1, maxLength: 6 }).map((parts) => parts.join('')),
+);
+
+function windowVectors() {
+  const texts = sample(windowString, 3000, 20);
+  const rules = sample(fc.constantFrom(...tableRules), texts.length, 21);
+  const millis = sample(
+    fc.oneof(
+      {
+        weight: 6,
+        arbitrary: fc.integer({ min: Date.UTC(2019, 0, 1), max: Date.UTC(2041, 0, 1) }),
+      },
+      { weight: 1, arbitrary: fc.double({ min: -9e15, max: 9e15, noNaN: true }) },
+      { weight: 1, arbitrary: fc.constantFrom(8.64e15, -8.64e15, 8.64e15 + 1, -0.5, 0.999, -1) },
+    ),
+    texts.length * 6,
+    22,
+  );
+  return texts.map((text, i) => {
+    const window = parseWindow(text);
+    const rule = rules[i] ?? 'UTC0';
+    const zone = parseZoneRule(rule);
+    if (zone === undefined) throw new Error(rule);
+    return {
+      text,
+      window: window ?? null,
+      rule,
+      inside:
+        window === undefined
+          ? []
+          : millis.slice(i * 6, i * 6 + 6).map((ms) => [ms, inWindow(window, zone, ms)]),
+    };
+  });
+}
 
 function timestampVectors() {
   const fixed = [
@@ -465,6 +602,8 @@ describe('the Go SDK in sdk/go', () => {
         semver: semverVectors(),
         semverOrder: semverOrderVectors(),
         timestamps: timestampVectors(),
+        zones: zoneVectors(),
+        windows: windowVectors(),
         patterns: patternVectors(),
         validation: validationVectors(),
         evaluations: evaluationVectors(),
@@ -473,6 +612,12 @@ describe('the Go SDK in sdk/go', () => {
       expect(vectors.semver.filter((v) => v.parsed !== null).length).toBeGreaterThan(1000);
       expect(vectors.semver.filter((v) => v.parsed === null).length).toBeGreaterThan(500);
       expect(vectors.semverOrder.length).toBeGreaterThan(1000);
+      expect(vectors.zones.filter((v) => v.offsets === null).length).toBeGreaterThan(1500);
+      expect(vectors.zones.filter((v) => v.offsets !== null).length).toBeGreaterThan(1000);
+      expect(vectors.windows.filter((v) => v.window === null).length).toBeGreaterThan(800);
+      expect(
+        vectors.windows.filter((v) => v.inside.some(([, inside]) => inside === true)).length,
+      ).toBeGreaterThan(500);
       const problems = new Set(
         vectors.patterns.map((p) => p.problem?.replace(/ at position.*/, '')),
       );

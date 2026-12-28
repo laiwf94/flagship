@@ -144,7 +144,9 @@ class Shape {
   }
 
   attributeClause(v: unknown, path: Path): boolean {
-    if (!this.object(v, path, ['attribute', 'operator', 'values'], ['negate'])) return false;
+    if (!this.object(v, path, ['attribute', 'operator', 'values'], ['negate', 'zone'])) {
+      return false;
+    }
     return all(
       this.attribute(v.attribute, [...path, 'attribute']),
       (ATTRIBUTE_OPERATORS as readonly unknown[]).includes(v.operator) ||
@@ -157,6 +159,14 @@ class Shape {
             this.add(p, 'must be a string, number or boolean'),
       ),
       this.optional(v, 'negate', () => this.boolean(v.negate, [...path, 'negate'])),
+      this.optional(v, 'zone', () => {
+        const p = [...path, 'zone'];
+        if (!this.object(v.zone, p, ['name', 'rule'])) return false;
+        return all(
+          this.string(v.zone.name, [...p, 'name'], LIMITS.zoneNameLength, 1),
+          this.string(v.zone.rule, [...p, 'rule'], LIMITS.zoneRuleLength, 1),
+        );
+      }),
     );
   }
 

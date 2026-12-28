@@ -233,7 +233,7 @@ func (s *shape) rollout(v any, p path) bool {
 }
 
 func (s *shape) attributeClause(v any, p path) bool {
-	o, ok := s.object(v, p, []string{"attribute", "operator", "values"}, "negate")
+	o, ok := s.object(v, p, []string{"attribute", "operator", "values"}, "negate", "zone")
 	if !ok {
 		return false
 	}
@@ -255,6 +255,17 @@ func (s *shape) attributeClause(v any, p path) bool {
 			return s.add(q, "must be a string, number or boolean")
 		}),
 		s.optional(o, "negate", func() bool { return s.boolean(o.vals["negate"], p.with("negate")) }),
+		s.optional(o, "zone", func() bool {
+			q := p.with("zone")
+			z, ok := s.object(o.vals["zone"], q, []string{"name", "rule"})
+			if !ok {
+				return false
+			}
+			return all(
+				s.str(z.vals["name"], q.with("name"), maxZoneNameLength, 1),
+				s.str(z.vals["rule"], q.with("rule"), maxZoneRuleLength, 1),
+			)
+		}),
 	)
 }
 
@@ -446,6 +457,9 @@ func toClause(v any) Clause {
 		return c
 	}
 	c.Attribute = getString(o, "attribute")
+	if z, ok := o.vals["zone"].(*jsObject); ok {
+		c.Zone = &ClauseZone{Name: getString(z, "name"), Rule: getString(z, "rule")}
+	}
 	values := getList(o, "values")
 	c.Values = make([]ClauseValue, len(values))
 	for i, x := range values {
@@ -554,6 +568,10 @@ func toRuleset(v any) *Ruleset {
 func prepareClauses(clauses []Clause) {
 	for i := range clauses {
 		c := &clauses[i]
+		if c.Operator == "inWindow" {
+			c.windows = compileWindows(c)
+			continue
+		}
 		if c.Operator != "matches" {
 			continue
 		}

@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { booleanFlag, segment } from '../test/fixtures.js';
-import type { AttributeClause, AttributeOperator, ClauseValue, Context } from './model.js';
-import { clauseValueProblems, matchAttributeClause } from './operators.js';
+import type {
+  AttributeClause,
+  AttributeOperator,
+  ClauseValue,
+  Context,
+  ContextValue,
+} from './model.js';
+import { clauseValueProblems, clauseZoneProblem, matchAttributeClause } from './operators.js';
 import { validateFlag, validateSegment } from './validate.js';
 
 const ctx: Context = {
@@ -193,6 +199,103 @@ describe('date clauses', () => {
     expect(matchAttributeClause(clause('logins', 'before', ['2000-01-01T00:00:00Z']), logins)).toBe(
       false,
     );
+  });
+});
+
+describe('window clauses', () => {
+  const berlin = { name: 'Europe/Berlin', rule: 'CET-1CEST,M3.5.0,M10.5.0/3' };
+  const office = (values: ClauseValue[], negate?: boolean): AttributeClause => ({
+    ...clause('now', 'inWindow', values, negate),
+    zone: berlin,
+  });
+  // Monday 4 January 2027 at 10:00 in Berlin, and the Saturday after.
+  const monday = '2027-01-04T09:00:00Z';
+  const saturday = Date.parse('2027-01-09T09:00:00Z');
+
+  it('matches an instant in any of its windows, read in its zone', () => {
+    const at = (now: ContextValue) => ({ key: 'k', now });
+    expect(matchAttributeClause(office(['mon-fri 09:00-17:00']), at(monday))).toBe(true);
+    expect(matchAttributeClause(office(['mon-fri 10:01-17:00']), at(monday))).toBe(false);
+    expect(matchAttributeClause(office(['mon-fri 09:00-17:00']), at(saturday))).toBe(false);
+    expect(
+      matchAttributeClause(office(['mon-fri 09:00-17:00', 'sat 08:00-12:00']), at(saturday)),
+    ).toBe(true);
+    expect(matchAttributeClause(office(['mon-fri 09:00-17:00'], true), at(saturday))).toBe(true);
+    expect(matchAttributeClause(office(['sat 08:00-12:00']), at([monday, saturday]))).toBe(true);
+  });
+
+  it('does not match an attribute that is not an instant, negated or not', () => {
+    for (const now of ['2027-01-04', true, 'soon']) {
+      const c = { key: 'k', now };
+      expect(matchAttributeClause(office(['mon-sun 00:00-24:00']), c)).toBe(false);
+      expect(matchAttributeClause(office(['mon-sun 00:00-24:00'], true), c)).toBe(true);
+    }
+    expect(matchAttributeClause(office(['mon-sun 00:00-24:00']), { key: 'k' })).toBe(false);
+  });
+
+  it('does not match with values or a zone that do not parse', () => {
+    const c = { key: 'k', now: monday };
+    expect(matchAttributeClause(office([3, 'every day']), c)).toBe(false);
+    const bad: AttributeClause = {
+      ...office(['mon-sun 00:00-24:00']),
+      zone: { name: 'x', rule: '?' },
+    };
+    expect(matchAttributeClause(bad, c)).toBe(false);
+    expect(matchAttributeClause(clause('now', 'inWindow', ['mon-sun 00:00-24:00']), c)).toBe(false);
+  });
+
+  it('is the only operator that takes a zone, and needs one that parses', () => {
+    expect(clauseZoneProblem(office(['mon 09:00-17:00']))).toBeUndefined();
+    expect(clauseZoneProblem(clause('a', 'equals', ['x']))).toBeUndefined();
+    expect(clauseZoneProblem(clause('now', 'inWindow', ['mon 09:00-17:00']))).toEqual([
+      ['zone'],
+      'is required by "inWindow"',
+    ]);
+    expect(clauseZoneProblem({ ...clause('a', 'equals', ['x']), zone: berlin })).toEqual([
+      ['zone'],
+      'is only used by "inWindow"',
+    ]);
+    expect(
+      clauseZoneProblem({ ...office(['mon 09:00-17:00']), zone: { name: 'b', rule: 'CET' } }),
+    ).toEqual([
+      ['zone', 'rule'],
+      'must be a POSIX TZ rule such as "CET-1CEST,M3.5.0,M10.5.0/3", optionally followed by ";" and offset changes',
+    ]);
+  });
+
+  it('reports window and zone problems at their paths', () => {
+    const flag = validateFlag(
+      booleanFlag('f', {
+        rules: [
+          {
+            id: 'r',
+            clauses: [
+              { ...clause('now', 'inWindow', ['mon 9-5', 4]), zone: { name: 'z', rule: '' } },
+            ],
+            serve: { variant: 'on' },
+          },
+        ],
+      }),
+    );
+    expect(flag.ok ? [] : flag.issues.map((i) => i.path)).toEqual([
+      'rules[0].clauses[0].zone.rule',
+    ]);
+    const seg = validateSegment(
+      segment('s', {
+        rules: [{ id: 'r', clauses: [clause('now', 'inWindow', ['mon 9-5', 4])] }],
+      }),
+    );
+    expect(seg.ok ? [] : seg.issues).toEqual([
+      {
+        path: 'rules[0].clauses[0].values[0]',
+        message: 'must be a window such as "mon-fri 09:00-17:00"',
+      },
+      {
+        path: 'rules[0].clauses[0].values[1]',
+        message: 'must be a window such as "mon-fri 09:00-17:00"',
+      },
+      { path: 'rules[0].clauses[0].zone', message: 'is required by "inWindow"' },
+    ]);
   });
 });
 
