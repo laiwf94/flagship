@@ -256,10 +256,14 @@ class Shape {
   }
 
   segment(v: unknown, path: Path): v is Segment {
-    if (!this.object(v, path, ['key', 'included', 'excluded', 'rules', 'version'])) return false;
+    const fields = ['key', 'included', 'excluded', 'rules', 'version'];
+    if (!this.object(v, path, fields, ['contextKind'])) return false;
     const member = (x: unknown, p: Path) => this.string(x, p, LIMITS.segmentMemberLength, 1);
     return all(
       this.key(v.key, [...path, 'key']),
+      this.optional(v, 'contextKind', () =>
+        this.contextKind(v.contextKind, [...path, 'contextKind']),
+      ),
       this.array(v.included, [...path, 'included'], 0, LIMITS.segmentMembers, member),
       this.array(v.excluded, [...path, 'excluded'], 0, LIMITS.segmentMembers, member),
       this.array(v.rules, [...path, 'rules'], 0, LIMITS.segmentRules, (x, p) => {

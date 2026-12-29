@@ -52,6 +52,7 @@ describe('migrations', () => {
       '025_project_roles',
       '026_environment_write_role',
       '027_audit_chain',
+      '028_segment_context_kind',
     ]);
     await Promise.all(others.map((d) => d.destroy()));
 

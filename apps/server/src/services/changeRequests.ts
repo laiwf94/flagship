@@ -1,4 +1,4 @@
-import { diff, type DiffEntry } from '@flagship/core';
+import { DEFAULT_CONTEXT_KIND, diff, type DiffEntry } from '@flagship/core';
 import { sql } from 'kysely';
 import type { Db } from '../db/database.js';
 import type { ChangeRequestStatus, ReviewDecision } from '../db/schema.js';
@@ -15,7 +15,7 @@ import {
 } from './flags.js';
 import { jsonEqual, mergeSet, threeWayMerge, type MergeConflict } from './merge.js';
 import { lockEnvironments, toFlag, toSegment } from './rulesets.js';
-import { liveSegment, writeSegment, type SegmentContent } from './segments.js';
+import { content, liveSegment, writeSegment, type SegmentContent } from './segments.js';
 
 /** Arrays of a flag's targeting that merge element by element, and their key. */
 export const TARGETING_KEYS = { rules: 'id', prerequisites: 'flag' } as const;
@@ -297,12 +297,21 @@ function diffOf(before: Proposal, after: Proposal): DiffEntry[] {
   return diff(before ?? undefined, after ?? undefined);
 }
 
+/** Whether two member lists hold the same keys, in any order. */
+function sameSet(a: readonly string[], b: readonly string[]): boolean {
+  const set = new Set(a);
+  return set.size === new Set(b).size && b.every((m) => set.has(m));
+}
+
 /**
  * Three-way merge of segment content. Included and excluded members merge
  * as sets: each side's additions and removals both apply, so two people
  * adding different users never conflict. Rules merge by `id`. When the
  * segment is missing on any side (created or deleted), the whole segment is
  * one value, so deleting it while the other side edits it is a conflict.
+ * The context kind merges as one value, but the lists hold keys of that
+ * kind: a side that changes the kind while the other changes the lists
+ * conflicts at `contextKind`, since those keys were meant for the old kind.
  */
 export function mergeSegment(
   base: SegmentContent | null,
@@ -322,12 +331,35 @@ export function mergeSegment(
     rules: c.rules,
   });
   const { merged, conflicts } = threeWayMerge(rest(base), rest(ours), rest(theirs), SEGMENT_KEYS);
+  const kind = (c: SegmentContent) => c.contextKind ?? DEFAULT_CONTEXT_KIND;
+  const listsChanged = (c: SegmentContent) =>
+    !sameSet(c.included, base.included) || !sameSet(c.excluded, base.excluded);
+  const oursKind = kind(ours) !== kind(base);
+  const theirsKind = kind(theirs) !== kind(base);
+  let contextKind = kind(base);
+  if (
+    (oursKind && theirsKind && kind(ours) !== kind(theirs)) ||
+    (oursKind && !theirsKind && listsChanged(theirs)) ||
+    (theirsKind && !oursKind && listsChanged(ours))
+  ) {
+    conflicts.push({
+      path: 'contextKind',
+      base: kind(base),
+      ours: kind(ours),
+      theirs: kind(theirs),
+    });
+  } else if (oursKind) {
+    contextKind = kind(ours);
+  } else if (theirsKind) {
+    contextKind = kind(theirs);
+  }
   return {
-    merged: {
+    merged: content({
       ...merged,
+      contextKind,
       included: mergeSet(base.included, ours.included, theirs.included),
       excluded: mergeSet(base.excluded, ours.excluded, theirs.excluded),
-    },
+    }),
     conflicts,
   };
 }
@@ -514,6 +546,7 @@ export async function listChangeRequests(
       'segments.version as segment_version',
       'segments.name as segment_name',
       'segments.description as segment_description',
+      'segments.context_kind as segment_context_kind',
       'segments.included as segment_included',
       'segments.excluded as segment_excluded',
       'segments.rules as segment_rules',
@@ -550,13 +583,14 @@ export async function listChangeRequests(
         ? { version: 0, value: null }
         : {
             version: r.segment_version,
-            value: {
+            value: content({
               name: r.segment_name as string,
               description: r.segment_description as string,
+              context_kind: r.segment_context_kind as string,
               included: r.segment_included as string[],
               excluded: r.segment_excluded as string[],
               rules: r.segment_rules as SegmentContent['rules'],
-            },
+            }),
           };
   return rows.map((r) => ({
     id: r.id,
@@ -694,7 +728,13 @@ async function validateSegmentProposal(
 ): Promise<void> {
   await validateCandidate(trx, environmentId, (rs) => {
     if (proposed === null) Reflect.deleteProperty(rs.segments, key);
-    else rs.segments[key] = toSegment({ key, ...proposed, version });
+    else
+      rs.segments[key] = toSegment({
+        key,
+        ...proposed,
+        context_kind: proposed.contextKind,
+        version,
+      });
   });
 }
 

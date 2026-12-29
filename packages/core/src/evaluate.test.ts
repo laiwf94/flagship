@@ -142,6 +142,38 @@ describe('evaluate', () => {
     expect(inSegment(s, { key: 'zed', plan: 'free' })).toBe(false);
   });
 
+  it('reads segment lists as keys of the segment kind, user when it names none', () => {
+    const orgs = segment('orgs', {
+      contextKind: 'organization',
+      included: ['acme', 'shared'],
+      excluded: ['blocked'],
+      rules: [{ id: 'r', clauses: [{ attribute: 'plan', operator: 'equals', values: ['pro'] }] }],
+    });
+    const users = segment('users', { included: ['shared'] });
+    const multi = (user: string | undefined, org: string) => ({
+      kind: 'multi' as const,
+      ...(user === undefined ? {} : { user: { key: user } }),
+      organization: { key: org },
+    });
+    expect(inSegment(orgs, multi(undefined, 'acme'))).toBe(true);
+    expect(inSegment(orgs, multi('acme', 'other'))).toBe(false);
+    // A flat context is a user: its key is never read as an organization's.
+    expect(inSegment(orgs, { key: 'acme' })).toBe(false);
+    expect(inSegment(users, { key: 'shared' })).toBe(true);
+    expect(inSegment(users, multi(undefined, 'shared'))).toBe(false);
+    // Exclusion wins over the rules, whose clauses read the user by default.
+    expect(
+      inSegment(orgs, {
+        kind: 'multi',
+        user: { key: 'u', plan: 'pro' },
+        organization: { key: 'blocked' },
+      }),
+    ).toBe(false);
+    expect(inSegment(orgs, { key: 'u', plan: 'pro' })).toBe(true);
+    // contextKind "user" is the same segment as none.
+    expect(inSegment({ ...users, contextKind: 'user' }, { key: 'shared' })).toBe(true);
+  });
+
   it('supports negated segment clauses and ignores unknown segments', () => {
     const r = ruleset(
       [
@@ -295,7 +327,7 @@ function referenceClause(rs: Ruleset, c: Clause, ctx: Context): boolean {
     const hit = c.segments.some((k) => {
       const s = own(rs.segments, k);
       if (s === undefined) return false;
-      const key = referenceKind(ctx)?.key;
+      const key = referenceKind(ctx, s.contextKind)?.key;
       if (key !== undefined && s.excluded.includes(key)) return false;
       if (key !== undefined && s.included.includes(key)) return true;
       return s.rules.some((r) => r.clauses.every((cl) => referenceClause(rs, cl, ctx)));

@@ -268,8 +268,13 @@ func FuzzParseSegment(f *testing.F) {
 		if err != nil {
 			return
 		}
+		// A member is a context of the segment's kind with that key.
 		member := func(key string) *evalContext {
-			ec, ok := readContext(Context{"key": key})
+			ctx := Context{"key": key}
+			if seg.ContextKind != "" {
+				ctx = Context{"kind": "multi", seg.ContextKind: map[string]any{"key": key}}
+			}
+			ec, ok := readContext(ctx)
 			if !ok {
 				t.Fatalf("%q: no context for member %q", data, key)
 			}

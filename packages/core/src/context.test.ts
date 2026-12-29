@@ -15,7 +15,7 @@ import {
 import { evaluate, explain } from './evaluate.js';
 import { contextSchema, ROLLOUT_TOTAL, type Rollout } from './model.js';
 import { stepServe, sameServe } from './plan.js';
-import { parseRuleset } from './shape.js';
+import { parseRuleset, parseSegment } from './shape.js';
 import { validateRuleset, validateSegment } from './validate.js';
 
 const multi = (kinds: Record<string, unknown>): unknown => ({ kind: 'multi', ...kinds });
@@ -248,16 +248,28 @@ describe('rulesets that name kinds', () => {
         },
       ],
     });
-    // Segment lists hold user keys; a segment names no kind.
+    // A segment names the kind its lists hold, and is held to the same names.
     const segment = {
       key: 's',
       contextKind: 'organization',
-      included: [],
+      included: ['acme'],
       excluded: [],
       rules: [],
       version: 1,
     };
-    expect(validateSegment(segment).ok).toBe(false);
+    expect(validateSegment(segment).ok).toBe(true);
+    expect(parseSegment(segment).ok).toBe(true);
+    for (const kind of ['multi', 'Org', '', 7]) {
+      for (const result of [validateSegment, parseSegment].map((check) =>
+        check({ ...segment, contextKind: kind }),
+      )) {
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.issues.length).toBeGreaterThan(0);
+          expect(result.issues.every((issue) => issue.path === 'contextKind')).toBe(true);
+        }
+      }
+    }
   });
 
   it('explain the clause and the bucket by kind', () => {

@@ -162,6 +162,8 @@ export interface SegmentView {
   key: string;
   name: string;
   description: string;
+  /** The kind of context whose keys the lists hold; absent for "user". */
+  contextKind?: string;
   included: string[];
   excluded: string[];
   rules: Segment['rules'];
@@ -342,7 +344,7 @@ export type ReviewDecision = 'comment' | 'approve' | 'request_changes';
 /** Segment content as a change request proposes it; null means no segment. */
 export type SegmentContent = Pick<
   SegmentView,
-  'name' | 'description' | 'included' | 'excluded' | 'rules'
+  'name' | 'description' | 'contextKind' | 'included' | 'excluded' | 'rules'
 >;
 
 export interface MergeConflict {

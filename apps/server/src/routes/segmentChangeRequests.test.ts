@@ -16,6 +16,7 @@ const propose = (key: string, env = 'production') => `${segments(env)}/${key}/ch
 interface Content {
   name: string;
   description: string;
+  contextKind?: string;
   included: string[];
   excluded: string[];
   rules: unknown[];
@@ -224,6 +225,37 @@ describe('segment change requests', () => {
       'segment.change_request.approve',
       'segment.change_request.apply',
     ]);
+  });
+
+  it('propose a segment of another kind, and conflict on members added for the old one', async () => {
+    const orgs = {
+      ...content({ name: 'Pilot orgs', included: ['acme'] }),
+      contextKind: 'organization',
+    };
+    const created = await open('pilot-orgs', orgs);
+    expect(created.diff).toEqual([{ path: '', op: 'added', after: orgs }]);
+    await approve(bob, created.id);
+    expect((await apply(created.id)).statusCode).toBe(200);
+    const got = (await alice.request('GET', `${segments()}/pilot-orgs`)).json();
+    expect(got).toMatchObject({ version: 1, contextKind: 'organization', included: ['acme'] });
+    const ruleset = (await alice.request('GET', `${P}/environments/production/ruleset`)).json();
+    expect(ruleset.segments['pilot-orgs']).toMatchObject({ contextKind: 'organization' });
+
+    // One request moves the lists to the user kind, another adds an organization.
+    const toUser = await open('pilot-orgs', content({ name: 'Pilot orgs', included: ['acme'] }));
+    expect(toUser.diff).toEqual([{ path: 'contextKind', op: 'removed', before: 'organization' }]);
+    const more = await open('pilot-orgs', { ...orgs, included: ['acme', 'globex'] });
+    await approve(bob, toUser.id);
+    expect((await apply(toUser.id)).statusCode).toBe(200);
+    const stale = (await alice.request('GET', `${CR}/${more.id}`)).json();
+    expect(stale.live).toMatchObject({
+      stale: true,
+      conflicts: [
+        { path: 'contextKind', base: 'organization', ours: 'organization', theirs: 'user' },
+      ],
+    });
+    expect((await alice.request('POST', `${CR}/${more.id}/close`, {})).statusCode).toBe(200);
+    await land('pilot-orgs', null);
   });
 
   it('refuses proposals that are stale, empty, unknown or would break the ruleset', async () => {

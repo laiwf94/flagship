@@ -9,6 +9,7 @@ export function humanPath(path: string): string {
     .replace(/^included/, 'Always include')
     .replace(/^excluded/, 'Always exclude')
     .replace(/^segment$/, 'Whole segment')
+    .replace(/^contextKind$/, 'Context kind')
     .replace(/^rules\[(\d+)\]/, (_, i: string) => `Rule ${Number(i) + 1}`)
     .replace(/\.clauses\[(\d+)\]/g, (_, i: string) => ` › condition ${Number(i) + 1}`)
     .replace(/^prerequisites\[(\d+)\]/, (_, i: string) => `Prerequisite ${Number(i) + 1}`)

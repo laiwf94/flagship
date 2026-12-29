@@ -43,6 +43,7 @@ describe('segment files', () => {
       [{ included: 'a' }, 'included must be an array of strings'],
       [{ excluded: [1] }, 'excluded must be an array of strings'],
       [{ rules: {} }, 'segment rules must be an array'],
+      [{ contextKind: 3 }, 'segment contextKind must be a string'],
     ];
     for (const [content, message] of cases) {
       writeFileSync(join(h.dir, 'seg.json'), JSON.stringify(content));
@@ -74,5 +75,41 @@ describe('segment files', () => {
       'included:    12: u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, ... (--json for all)',
     );
     expect(shown.stdout).toContain('excluded:    0');
+  });
+
+  it('keeps the kind a segment lists, sets it with --kind and leaves "user" out', async () => {
+    const h = setup();
+    await h.cli(['segment', 'update', 'beta', '--kind', 'organization', '--include', 'acme']);
+    expect(h.server.seen.at(-1)?.body).toMatchObject({
+      contextKind: 'organization',
+      included: [...live.included, 'acme'],
+    });
+    await h.cli(['segment', 'update', 'beta', '--kind', 'user']);
+    expect(h.server.seen.at(-1)?.body).not.toHaveProperty('contextKind');
+    writeFileSync(join(h.dir, 'seg.json'), JSON.stringify({ contextKind: 'device' }));
+    await h.cli(['segment', 'update', 'beta', '--file', 'seg.json']);
+    expect(h.server.seen.at(-1)?.body).toMatchObject({ contextKind: 'device' });
+    expect((await h.cli(['segment', 'get', 'beta'])).stdout).toContain('kind:        user');
+  });
+
+  it('sends back the kind it read, so an edit never moves the lists to users', async () => {
+    const org = { ...live, contextKind: 'organization' };
+    const server = fakeServer({
+      'GET /api/projects/shop/environments/production/segments/beta': () => json(org),
+      'PUT /api/projects/shop/environments/production/segments/beta': (req) =>
+        json({ ...org, ...(req.body as object), version: 5 }),
+    });
+    const h = harness({
+      fetch: server.fetch,
+      env: {
+        FLAGSHIP_TOKEN: 'fst_t',
+        FLAGSHIP_SERVER: 'http://flags.test',
+        FLAGSHIP_PROJECT: 'shop',
+        FLAGSHIP_ENVIRONMENT: 'production',
+      },
+    });
+    await h.cli(['segment', 'update', 'beta', '--name', 'Orgs']);
+    expect(server.seen.at(-1)?.body).toMatchObject({ name: 'Orgs', contextKind: 'organization' });
+    expect((await h.cli(['segment', 'get', 'beta'])).stdout).toContain('kind:        organization');
   });
 });

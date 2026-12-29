@@ -256,6 +256,12 @@ const memberSchema = z.string().min(1).max(LIMITS.segmentMemberLength);
 
 export const segmentSchema = z.strictObject({
   key: keySchema,
+  /**
+   * The kind of context whose keys `included` and `excluded` hold: "user"
+   * when absent, as every segment written before kinds existed. Its rules
+   * name kinds through their own clauses.
+   */
+  contextKind: contextKindSchema.optional(),
   included: z.array(memberSchema).max(LIMITS.segmentMembers),
   excluded: z.array(memberSchema).max(LIMITS.segmentMembers),
   rules: z.array(segmentRuleSchema).max(LIMITS.segmentRules),

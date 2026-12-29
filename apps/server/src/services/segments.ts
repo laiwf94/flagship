@@ -1,4 +1,4 @@
-import type { Segment } from '@flagship/core';
+import { DEFAULT_CONTEXT_KIND, type Segment } from '@flagship/core';
 import type { Db } from '../db/database.js';
 import { AppError, notFound } from '../errors.js';
 import { recordAudit } from './audit.js';
@@ -15,6 +15,8 @@ export interface SegmentView {
   key: string;
   name: string;
   description: string;
+  /** The kind of context whose keys the lists hold; absent for "user". */
+  contextKind?: string;
   included: string[];
   excluded: string[];
   rules: Segment['rules'];
@@ -26,9 +28,15 @@ export interface SegmentInput {
   key: string;
   name: string;
   description?: string | undefined;
+  contextKind?: string | undefined;
   included: string[];
   excluded: string[];
   rules: Segment['rules'];
+}
+
+/** `{ contextKind }` for a kind other than "user", else nothing: "user" is written by leaving it out. */
+function kindField(kind: string | undefined): { contextKind?: string } {
+  return kind === undefined || kind === DEFAULT_CONTEXT_KIND ? {} : { contextKind: kind };
 }
 
 function view(r: SegmentRow): SegmentView {
@@ -36,6 +44,7 @@ function view(r: SegmentRow): SegmentView {
     key: r.key,
     name: r.name,
     description: r.description,
+    ...kindField(r.context_kind),
     included: r.included,
     excluded: r.excluded,
     rules: r.rules,
@@ -48,15 +57,28 @@ function view(r: SegmentRow): SegmentView {
 export interface SegmentContent {
   name: string;
   description: string;
+  /**
+   * The kind of context whose keys the lists hold, left out for "user", so
+   * that the content of a user segment, in history entries and change
+   * requests, reads as it did before segments had kinds.
+   */
+  contextKind?: string;
   included: string[];
   excluded: string[];
   rules: Segment['rules'];
 }
 
-export function content(r: SegmentContent): SegmentContent {
+/** The content of a segment row, or of content with a kind that may be "user". */
+export function content(
+  r: Omit<SegmentContent, 'contextKind'> & {
+    contextKind?: string | undefined;
+    context_kind?: string;
+  },
+): SegmentContent {
   return {
     name: r.name,
     description: r.description,
+    ...kindField(r.context_kind ?? r.contextKind),
     included: r.included,
     excluded: r.excluded,
     rules: r.rules,
@@ -148,6 +170,7 @@ export async function writeSegment(
     const values = {
       name: next.name,
       description: next.description,
+      context_kind: next.contextKind ?? DEFAULT_CONTEXT_KIND,
       included: JSON.stringify(next.included),
       excluded: JSON.stringify(next.excluded),
       rules: JSON.stringify(next.rules),
@@ -208,13 +231,7 @@ async function directWrite(
 }
 
 function inputContent(input: Omit<SegmentInput, 'key'>): SegmentContent {
-  return {
-    name: input.name,
-    description: input.description ?? '',
-    included: input.included,
-    excluded: input.excluded,
-    rules: input.rules,
-  };
+  return content({ ...input, description: input.description ?? '' });
 }
 
 /** Version 0 means "absent" to writeSegment; to an edit or delete it is just stale. */

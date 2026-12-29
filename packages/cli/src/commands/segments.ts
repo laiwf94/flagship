@@ -16,6 +16,8 @@ export interface SegmentView {
   key: string;
   name: string;
   description: string;
+  /** The kind of context whose keys the lists hold; absent for "user". */
+  contextKind?: string;
   included: string[];
   excluded: string[];
   rules: SegmentRule[];
@@ -27,20 +29,34 @@ export interface SegmentView {
 export interface SegmentContent {
   name: string;
   description?: string;
+  contextKind?: string;
   included: string[];
   excluded: string[];
   rules: SegmentRule[];
 }
 
-const CONTENT_FIELDS = ['name', 'description', 'included', 'excluded', 'rules'] as const;
+const CONTENT_FIELDS = [
+  'name',
+  'description',
+  'contextKind',
+  'included',
+  'excluded',
+  'rules',
+] as const;
 
 const contentOptions: Record<string, Option> = {
   file: {
     type: 'string',
     value: 'PATH',
-    description: 'Content as JSON (name, description, included, excluded, rules), or - for stdin',
+    description:
+      'Content as JSON (name, description, contextKind, included, excluded, rules), or - for stdin',
   },
   name: { type: 'string', value: 'NAME', description: 'Display name' },
+  kind: {
+    type: 'string',
+    value: 'KIND',
+    description: 'Context kind whose keys the lists hold, such as organization (default user)',
+  },
   description: { type: 'string', value: 'TEXT', description: 'What it is for' },
   include: {
     type: 'string',
@@ -93,6 +109,12 @@ export async function segmentContent(
       }
       out.description = raw.description;
     }
+    if (raw.contextKind !== undefined) {
+      if (typeof raw.contextKind !== 'string') {
+        throw new UsageError('segment contextKind must be a string');
+      }
+      out.contextKind = raw.contextKind;
+    }
     if (raw.included !== undefined) out.included = strings(raw.included, 'included');
     if (raw.excluded !== undefined) out.excluded = strings(raw.excluded, 'excluded');
     if (raw.rules !== undefined) {
@@ -104,6 +126,10 @@ export async function segmentContent(
   if (name !== undefined) out.name = name;
   const description = str(values, 'description');
   if (description !== undefined) out.description = description;
+  const kind = str(values, 'kind');
+  if (kind !== undefined) out.contextKind = kind;
+  // "user" is written by leaving the kind out, as the server returns it.
+  if (out.contextKind === 'user') delete out.contextKind;
 
   const include = csv(values, 'include');
   const exclude = csv(values, 'exclude');
@@ -132,6 +158,7 @@ export function contentOf(s: SegmentView): SegmentContent {
   return {
     name: s.name,
     description: s.description,
+    ...(s.contextKind === undefined ? {} : { contextKind: s.contextKind }),
     included: s.included,
     excluded: s.excluded,
     rules: s.rules,
@@ -146,6 +173,7 @@ function segmentText(s: SegmentView): string {
       ['description', s.description || '-'],
       ['version', String(s.version)],
       ['updated', when(s.updatedAt)],
+      ['kind', s.contextKind ?? 'user'],
       [
         'included',
         `${s.included.length}${s.included.length > 0 ? `: ${preview(s.included)}` : ''}`,

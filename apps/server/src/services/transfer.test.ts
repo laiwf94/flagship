@@ -82,6 +82,7 @@ beforeAll(async () => {
   await ok('POST', `${S}/environments/staging/segments`, {
     key: 'staff',
     name: 'Staff',
+    contextKind: 'organization',
     included: ['ann'],
     excluded: [],
     rules: [],
@@ -200,6 +201,8 @@ describe('export', () => {
       'production/beta',
       'staging/staff',
     ]);
+    // A segment of another kind says so; a user segment reads as it always has.
+    expect(doc.segments.map((s) => s.contextKind)).toEqual([undefined, 'organization']);
     for (const env of ['staging', 'production']) {
       const rs = await ruleset('shop', env);
       expect(doc.checksums?.[env]).toBe(rulesetChecksum(rs));

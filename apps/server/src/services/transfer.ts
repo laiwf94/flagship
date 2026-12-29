@@ -22,9 +22,11 @@
  * the exported one, checksums included.
  */
 import {
+  DEFAULT_CONTEXT_KIND,
   FLAG_TYPES,
   LIMITS,
   RulesetDigest,
+  contextKindSchema,
   keySchema,
   own,
   prerequisiteSchema,
@@ -91,6 +93,8 @@ const segmentDoc = z.strictObject({
   key: keySchema,
   name,
   description: description.default(''),
+  /** The kind of context whose keys the lists hold; left out for "user". */
+  contextKind: contextKindSchema.optional(),
   included: z.array(member).max(LIMITS.segmentMembers),
   excluded: z.array(member).max(LIMITS.segmentMembers),
   rules: z.array(segmentRuleSchema).max(LIMITS.segmentRules),
@@ -339,6 +343,7 @@ export async function* exportProject(
         key: row.key,
         name: row.name,
         description: row.description,
+        ...(row.context_kind === DEFAULT_CONTEXT_KIND ? {} : { contextKind: row.context_kind }),
         included: row.included,
         excluded: row.excluded,
         rules: row.rules,
@@ -399,7 +404,7 @@ function plannedFlag(f: FlagDoc, t: TargetingDoc): Flag {
 }
 
 function plannedSegment(s: SegmentDoc): Segment {
-  return toSegment({ ...s, version: s.version ?? 1 });
+  return toSegment({ ...s, context_kind: s.contextKind, version: s.version ?? 1 });
 }
 
 /**
@@ -651,6 +656,7 @@ export async function importProject(
                 key: s.key,
                 name: s.name,
                 description: s.description,
+                context_kind: s.contextKind ?? DEFAULT_CONTEXT_KIND,
                 included: JSON.stringify(s.included),
                 excluded: JSON.stringify(s.excluded),
                 rules: JSON.stringify(s.rules),

@@ -358,13 +358,14 @@ func (s *shape) variant(v any, p path) bool {
 }
 
 func (s *shape) segment(v any, p path) bool {
-	o, ok := s.object(v, p, []string{"key", "included", "excluded", "rules", "version"})
+	o, ok := s.object(v, p, []string{"key", "included", "excluded", "rules", "version"}, "contextKind")
 	if !ok {
 		return false
 	}
 	member := func(x any, q path) bool { return s.str(x, q, maxSegmentMemberLength, 1) }
 	return all(
 		s.key(o.vals["key"], p.with("key"), maxKeyLength),
+		s.optional(o, "contextKind", func() bool { return s.contextKind(o.vals["contextKind"], p.with("contextKind")) }),
 		s.array(o.vals["included"], p.with("included"), 0, maxSegmentMembers, member),
 		s.array(o.vals["excluded"], p.with("excluded"), 0, maxSegmentMembers, member),
 		s.array(o.vals["rules"], p.with("rules"), 0, maxSegmentRules, func(x any, q path) bool {
@@ -536,10 +537,11 @@ func toFlag(v any) *Flag {
 func toSegment(v any) *Segment {
 	o := v.(*jsObject)
 	s := &Segment{
-		Key:      getString(o, "key"),
-		Included: toStrings(getList(o, "included")),
-		Excluded: toStrings(getList(o, "excluded")),
-		Version:  getInt(o, "version"),
+		Key:         getString(o, "key"),
+		ContextKind: getString(o, "contextKind"),
+		Included:    toStrings(getList(o, "included")),
+		Excluded:    toStrings(getList(o, "excluded")),
+		Version:     getInt(o, "version"),
 	}
 	for _, x := range getList(o, "rules") {
 		ro := x.(*jsObject)

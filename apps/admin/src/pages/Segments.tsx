@@ -153,6 +153,7 @@ function SegmentEditor({
   const [key, setKey] = useState(segment?.key ?? '');
   const [keyEdited, setKeyEdited] = useState(segment !== undefined);
   const [description, setDescription] = useState(segment?.description ?? '');
+  const [contextKind, setContextKind] = useState(segment?.contextKind ?? 'user');
   const [included, setIncluded] = useState(segment?.included.join('\n') ?? '');
   const [excluded, setExcluded] = useState(segment?.excluded.join('\n') ?? '');
   const [rules, setRules] = useState<SegmentRule[]>(segment?.rules ?? []);
@@ -185,16 +186,20 @@ function SegmentEditor({
     if (name.trim() === '') next.name = 'Give the segment a name';
     const k = keySchema.safeParse(effectiveKey);
     if (!k.success) next.key = k.error.issues[0]?.message ?? 'Invalid key';
+    const kind = contextKind.trim();
     const body = {
       key: effectiveKey,
       name: name.trim(),
       description: description.trim(),
+      // "user" is written by leaving the kind out, as the server returns it.
+      ...(kind === 'user' ? {} : { contextKind: kind }),
       included: lines(included),
       excluded: lines(excluded),
       rules,
     };
     const v = validateSegment({
       key: body.key,
+      ...(body.contextKind === undefined ? {} : { contextKind: body.contextKind }),
       included: body.included,
       excluded: body.excluded,
       rules,
@@ -422,8 +427,30 @@ function SegmentEditor({
               />
             )}
           </Field>
+          <Field
+            label="Context kind"
+            hint="Whose keys the lists below hold, such as user or organization."
+            error={errors.contextKind}
+          >
+            {(p) => (
+              <input
+                {...p}
+                type="text"
+                className="mono"
+                value={contextKind}
+                disabled={!canEdit}
+                onChange={(e) => {
+                  setContextKind(e.target.value);
+                }}
+              />
+            )}
+          </Field>
           <div className="form-row">
-            <Field label="Always include" hint="User keys, one per line." error={errors.included}>
+            <Field
+              label="Always include"
+              hint={`${contextKind.trim() === 'user' ? 'User' : 'Context'} keys, one per line.`}
+              error={errors.included}
+            >
               {(p) => (
                 <textarea
                   {...p}

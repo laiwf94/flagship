@@ -48,10 +48,11 @@ func evalError(code ErrorCode, message string) Evaluation {
 }
 
 // inSegment: exclusion wins over inclusion and over rules. The lists hold
-// user keys; a context without a user is on neither, and only the rules,
-// whose clauses name their own kinds, can match it.
+// keys of the segment's context kind ("user" when it names none); a context
+// without that kind is on neither, and only the rules, whose clauses name
+// their own kinds, can match it.
 func inSegment(s *Segment, ec *evalContext) bool {
-	if _, key, ok := ec.of(DefaultContextKind); ok {
+	if _, key, ok := ec.of(s.ContextKind); ok {
 		if s.isExcluded(key) {
 			return false
 		}

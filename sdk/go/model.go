@@ -130,11 +130,14 @@ type WeightedVariant struct {
 
 // Segment is a reusable audience: explicit members and attribute rules.
 type Segment struct {
-	Key      string
-	Included []string
-	Excluded []string
-	Rules    []SegmentRule
-	Version  int64
+	Key string
+	// ContextKind is the kind of context whose keys Included and Excluded
+	// hold; "" is "user".
+	ContextKind string
+	Included    []string
+	Excluded    []string
+	Rules       []SegmentRule
+	Version     int64
 
 	included map[string]struct{}
 	excluded map[string]struct{}

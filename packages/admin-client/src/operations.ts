@@ -77,6 +77,7 @@ export type CreateSegmentBody = {
   key: Key;
   name: string;
   description?: string;
+  contextKind?: string;
   included: string[];
   excluded: string[];
   rules: SegmentRule[];
@@ -176,6 +177,7 @@ export type ProjectExport = {
     key: Key;
     name: string;
     description?: string;
+    contextKind?: string;
     included: string[];
     excluded: string[];
     rules: SegmentRule[];
@@ -202,6 +204,7 @@ export type ProposeSegmentChangeBody = {
   segment: {
     name: string;
     description?: string;
+    contextKind?: string;
     included: string[];
     excluded: string[];
     rules: SegmentRule[];
@@ -405,6 +408,7 @@ export type UpdateSegmentBody = {
   version: number;
   name: string;
   description?: string;
+  contextKind?: string;
   included: string[];
   excluded: string[];
   rules: SegmentRule[];

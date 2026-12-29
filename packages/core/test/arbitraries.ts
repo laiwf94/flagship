@@ -158,15 +158,17 @@ function serve(variants: readonly string[]): fc.Arbitrary<Serve> {
 }
 
 const segmentArb = (key: string): fc.Arbitrary<Segment> =>
-  fc.record({
-    key: fc.constant(key),
-    included: fc.uniqueArray(fc.constantFrom('alice', 'bob', 'carol', 'dave'), { maxLength: 3 }),
-    excluded: fc.uniqueArray(fc.constantFrom('erin', 'frank', 'alice'), { maxLength: 2 }),
-    rules: fc
-      .array(fc.array(attributeClause, { minLength: 1, maxLength: 3 }), { maxLength: 2 })
-      .map((rules) => rules.map((clauses, i) => ({ id: `r${i}`, clauses }))),
-    version: fc.constant(1),
-  });
+  withKind(
+    fc.record({
+      key: fc.constant(key),
+      included: fc.uniqueArray(fc.constantFrom('alice', 'bob', 'carol', 'dave'), { maxLength: 3 }),
+      excluded: fc.uniqueArray(fc.constantFrom('erin', 'frank', 'alice'), { maxLength: 2 }),
+      rules: fc
+        .array(fc.array(attributeClause, { minLength: 1, maxLength: 3 }), { maxLength: 2 })
+        .map((rules) => rules.map((clauses, i) => ({ id: `r${i}`, clauses }))),
+      version: fc.constant(1),
+    }),
+  );
 
 function flagArb(
   key: string,

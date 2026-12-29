@@ -1,6 +1,8 @@
+import { sql } from 'kysely';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { testApp, type TestApp } from '../../test/app.js';
 import { PASSWORD, userWithRole, type Client } from '../../test/session.js';
+import { loadRuleset } from '../services/rulesets.js';
 
 let t: TestApp;
 let editor: Client;
@@ -603,6 +605,57 @@ describe('segments', () => {
       ],
     });
     expect(bad.statusCode).toBe(400);
+  });
+
+  it('holds keys of the context kind it names, and leaves "user" out', async () => {
+    const orgs = { ...body, key: 'pilot-orgs', name: 'Pilot orgs', included: ['acme'] };
+    const created = await editor.request('POST', S, { ...orgs, contextKind: 'organization' });
+    expect(created.statusCode, created.body).toBe(201);
+    expect(created.json()).toMatchObject({ contextKind: 'organization', included: ['acme'] });
+    const { key: _key, ...rest } = orgs;
+    // "user" is the default, written by leaving the kind out.
+    const user = await editor.request('PUT', `${S}/pilot-orgs`, {
+      ...rest,
+      contextKind: 'user',
+      version: 1,
+    });
+    expect(user.statusCode, user.body).toBe(200);
+    expect(user.json()).not.toHaveProperty('contextKind');
+    const back = await editor.request('PUT', `${S}/pilot-orgs`, {
+      ...rest,
+      contextKind: 'organization',
+      version: 2,
+    });
+    expect(back.json()).toMatchObject({ version: 3, contextKind: 'organization' });
+    const history = await viewer.request('GET', `${P}/audit?segment=pilot-orgs`);
+    expect(history.json().entries[0].diff).toEqual([
+      { path: 'contextKind', op: 'added', after: 'organization' },
+    ]);
+    for (const contextKind of ['multi', 'Org', '', 7]) {
+      const bad = await editor.request('POST', S, { ...orgs, key: 'bad-kind', contextKind });
+      expect(bad.statusCode).toBe(400);
+      expect(bad.json().error.details[0].path).toBe('contextKind');
+    }
+    // SDKs get the kind in the ruleset; the user segment's entry is unchanged.
+    const row = await t.db
+      .selectFrom('segments')
+      .select('environment_id')
+      .where('key', '=', 'pilot-orgs')
+      .executeTakeFirstOrThrow();
+    const rs = await loadRuleset(t.db, row.environment_id);
+    expect(rs.segments['pilot-orgs']).toEqual({
+      key: 'pilot-orgs',
+      contextKind: 'organization',
+      included: ['acme'],
+      excluded: [],
+      rules: body.rules,
+      version: 3,
+    });
+    expect(rs.segments['beta']).not.toHaveProperty('contextKind');
+    await expect(
+      sql`UPDATE segments SET context_kind = 'multi' WHERE key = 'pilot-orgs'`.execute(t.db),
+    ).rejects.toThrow(/check constraint/);
+    expect((await editor.request('DELETE', `${S}/pilot-orgs?version=3`)).statusCode).toBe(204);
   });
 
   it('refuses to delete a segment a flag uses, and deletes it once unused', async () => {

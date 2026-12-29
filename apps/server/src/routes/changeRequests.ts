@@ -18,6 +18,7 @@ import {
 } from '../services/changeRequests.js';
 import type { Scope } from '../services/flags.js';
 import { getEnvironment, getProject } from '../services/projects.js';
+import { content } from '../services/segments.js';
 import { segmentBody } from './flags.js';
 import { actorOf } from './note.js';
 
@@ -163,13 +164,7 @@ export function changeRequestRoutes(ctx: Context) {
           segment:
             segment === null
               ? null
-              : {
-                  name: segment.name,
-                  description: segment.description ?? '',
-                  included: segment.included,
-                  excluded: segment.excluded,
-                  rules: segment.rules,
-                },
+              : content({ ...segment, description: segment.description ?? '' }),
         });
         return reply.status(201).send(created);
       },

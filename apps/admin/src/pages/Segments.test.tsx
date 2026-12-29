@@ -133,6 +133,58 @@ describe('segments', () => {
     expect(await screen.findByText('unknown segment "beta"')).toBeTruthy();
   });
 
+  it('keeps the context kind a segment lists, and checks a new one', async () => {
+    const orgs = {
+      ...beta,
+      key: 'orgs',
+      name: 'Pilot orgs',
+      included: ['acme'],
+      contextKind: 'organization',
+    };
+    const api = mockApi({
+      'GET /api/session': session,
+      'GET /api/projects': projects,
+      [`GET ${S}`]: { segments: [orgs] },
+      [`PUT ${S}/orgs`]: (body: unknown) => ({ ...orgs, ...(body as object), version: 3 }),
+    });
+    const { user } = renderAt(URL);
+    await user.click(await screen.findByRole('button', { name: /Pilot orgs/ }));
+    const dialog = screen.getByRole('dialog', { name: 'Pilot orgs' });
+    const kind = within(dialog).getByLabelText<HTMLInputElement>('Context kind');
+    expect(kind.value).toBe('organization');
+    expect(within(dialog).getByText('Context keys, one per line.')).toBeTruthy();
+    await user.type(within(dialog).getByLabelText('Always include'), '\nglobex');
+    await user.click(within(dialog).getByRole('button', { name: 'Save segment' }));
+    await waitFor(() => {
+      expect(api.calls.some((c) => c.method === 'PUT')).toBe(true);
+    });
+    expect(api.calls.find((c) => c.method === 'PUT')?.body).toMatchObject({
+      contextKind: 'organization',
+      included: ['acme', 'globex'],
+    });
+
+    await user.click(await screen.findByRole('button', { name: /Pilot orgs/ }));
+    const again = screen.getByRole('dialog', { name: 'Pilot orgs' });
+    const field = within(again).getByLabelText('Context kind');
+    await user.clear(field);
+    await user.type(field, 'Multi');
+    await user.click(within(again).getByRole('button', { name: 'Save segment' }));
+    expect(
+      await within(again).findByText('must be a context kind such as "organization"'),
+    ).toBeTruthy();
+    expect(api.calls.filter((c) => c.method === 'PUT')).toHaveLength(1);
+    // "user" is sent by leaving the kind out.
+    await user.clear(field);
+    await user.type(field, 'user');
+    await user.click(within(again).getByRole('button', { name: 'Save segment' }));
+    await waitFor(() => {
+      expect(api.calls.filter((c) => c.method === 'PUT')).toHaveLength(2);
+    });
+    expect(api.calls.filter((c) => c.method === 'PUT').at(-1)?.body).not.toHaveProperty(
+      'contextKind',
+    );
+  });
+
   it('deletes a segment no flag uses', async () => {
     let segments = [beta];
     mockApi({

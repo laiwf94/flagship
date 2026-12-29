@@ -916,4 +916,12 @@ export const migrations: Record<string, Migration> = {
       created_at timestamptz NOT NULL DEFAULT now()
     )`,
   ]),
+  // The kind of context whose keys a segment's included and excluded lists
+  // hold. Every segment written before kinds existed lists user keys. The
+  // pattern is isContextKind's in @flagship/core.
+  '028_segment_context_kind': statements([
+    `ALTER TABLE segments ADD COLUMN context_kind text NOT NULL DEFAULT 'user'
+      CHECK (context_kind ~ '^[a-z][a-z0-9_-]{0,63}$'
+        AND context_kind NOT IN ('kind', 'key', 'multi'))`,
+  ]),
 };

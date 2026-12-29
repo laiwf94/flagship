@@ -1,4 +1,5 @@
 import {
+  contextKindSchema,
   FLAG_TYPES,
   keySchema,
   prerequisiteSchema,
@@ -87,6 +88,8 @@ const member = z.string().min(1).max(LIMITS.segmentMemberLength);
 export const segmentBody = {
   name,
   description: description.optional(),
+  /** The kind of context whose keys the lists hold: "user" when left out. */
+  contextKind: contextKindSchema.optional(),
   included: z.array(member).max(LIMITS.segmentMembers),
   excluded: z.array(member).max(LIMITS.segmentMembers),
   rules: z.array(segmentRuleSchema).max(LIMITS.segmentRules),

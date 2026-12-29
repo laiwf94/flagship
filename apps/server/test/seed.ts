@@ -60,6 +60,7 @@ export async function seedRuleset(
           key: s.key,
           name: s.key,
           description: '',
+          context_kind: s.contextKind ?? 'user',
           included: JSON.stringify(s.included),
           excluded: JSON.stringify(s.excluded),
           rules: JSON.stringify(s.rules),

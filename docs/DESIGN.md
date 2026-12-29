@@ -100,9 +100,19 @@ rollout  { "contextKind": "organization", "variants": [{ "variant": "on", "weigh
   the last bucket (99,999), so it lands on the last variant with any weight: with
   `[on: p, off: 100% - p]` it stays off until the rollout reaches 100%, and raising `p` never
   moves it before then. A rollout plan names its kind once and writes it into every step.
-- Segment include and exclude lists hold user keys. Segment rules are attribute clauses and
-  name their own kinds, so a segment of "enterprise organizations" is a segment rule on
-  `organization.plan`.
+- A segment's include and exclude lists hold keys of the segment's `contextKind`, `user` when
+  it names none: `{ "key": "pilot-orgs", "contextKind": "organization", "included": ["acme"] }`
+  lists companies. A context without that kind is on neither list, and a flat context's key is
+  never read as an organization's. Exclusion still wins over inclusion and over the rules.
+  Segment rules are attribute clauses and name their own kinds, so a segment of "enterprise
+  organizations" is a segment rule on `organization.plan`, whatever kind its lists hold.
+- The server keeps a segment's kind in `segments.context_kind` (migration 028, `user` for every
+  segment written before it, with the same check on names as the evaluator). The segment API,
+  change requests, history, export and import, the CLI (`flagship segment update --kind`) and
+  the admin segment editor carry it as `contextKind`, and leave it out for `user`: a user
+  segment's ruleset entry, checksum and history read exactly as before. A change request
+  merges the kind as one value, and conflicts at `contextKind` when one side changes the kind
+  and the other changes the lists, since those keys were written for the old kind.
 
 Exposure and conversion events identify a context by one string, so experiment results can
 match a conversion with the exposure of the same context. For a flat context, and for a

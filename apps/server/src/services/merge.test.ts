@@ -264,6 +264,38 @@ describe('mergeSegment', () => {
     ]);
   });
 
+  it('merges the context kind as one value, and refuses one changed under new members', () => {
+    const org = (included: string[], name = 'S') => ({
+      ...seg(included, name),
+      contextKind: 'organization',
+    });
+    // One side changes the kind, the other only the name: both apply.
+    expect(mergeSegment(seg(['a']), org(['a']), seg(['a'], 'Theirs'))).toEqual({
+      merged: org(['a'], 'Theirs'),
+      conflicts: [],
+    });
+    expect(mergeSegment(org(['a']), org(['a'], 'Ours'), seg(['a']))).toEqual({
+      merged: seg(['a'], 'Ours'),
+      conflicts: [],
+    });
+    // Both change it the same way.
+    expect(mergeSegment(seg([]), org([]), org([])).conflicts).toEqual([]);
+    // Both change it differently.
+    const device = { ...seg([]), contextKind: 'device' };
+    expect(mergeSegment(seg([]), org([]), device).conflicts).toEqual([
+      { path: 'contextKind', base: 'user', ours: 'organization', theirs: 'device' },
+    ]);
+    // Keys added for one kind can't silently join a list of another.
+    expect(mergeSegment(seg(['a']), org(['a']), seg(['a', 'b'])).conflicts).toEqual([
+      { path: 'contextKind', base: 'user', ours: 'organization', theirs: 'user' },
+    ]);
+    expect(
+      mergeSegment(seg(['a']), { ...seg(['a']), excluded: ['x'] }, org(['a'])).conflicts,
+    ).toEqual([{ path: 'contextKind', base: 'user', ours: 'user', theirs: 'organization' }]);
+    // The same members in another order are no change.
+    expect(mergeSegment(seg(['a', 'b']), org(['a', 'b']), seg(['b', 'a'])).conflicts).toEqual([]);
+  });
+
   it('treats the whole segment as one value when a side has none', () => {
     expect(mergeSegment(seg([]), null, null)).toEqual({ merged: null, conflicts: [] });
     expect(mergeSegment(seg([]), null, seg([]))).toEqual({ merged: null, conflicts: [] });

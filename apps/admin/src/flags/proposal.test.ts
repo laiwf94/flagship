@@ -148,6 +148,7 @@ describe('humanPath for merge paths', () => {
     expect(humanPath('rules[id=beta].serve.variant')).toBe('Rule "beta" › serve › variant');
     expect(humanPath('prerequisites[flag=billing]')).toBe('Prerequisite "billing"');
     expect(humanPath('included')).toBe('Always include');
+    expect(humanPath('contextKind')).toBe('Context kind');
     expect(humanPath('excluded')).toBe('Always exclude');
     expect(humanPath('segment')).toBe('Whole segment');
     expect(humanPath('rules[2].clauses[0]')).toBe('Rule 3 › condition 1');

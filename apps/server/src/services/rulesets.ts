@@ -1,5 +1,12 @@
 import { createHash } from 'node:crypto';
-import { own, rulesetChecksum, type Flag, type Ruleset, type Segment } from '@flagship/core';
+import {
+  DEFAULT_CONTEXT_KIND,
+  own,
+  rulesetChecksum,
+  type Flag,
+  type Ruleset,
+  type Segment,
+} from '@flagship/core';
 import { currentTraceparent } from '@flagship/telemetry';
 import { sql } from 'kysely';
 import type { Db } from '../db/database.js';
@@ -51,6 +58,7 @@ export interface SegmentRow {
   key: string;
   name: string;
   description: string;
+  context_kind: string;
   included: string[];
   excluded: string[];
   rules: Segment['rules'];
@@ -92,11 +100,20 @@ export function toFlag(f: FlagPart, c: ConfigPart): Flag {
   };
 }
 
+/**
+ * The ruleset form of a segment. A segment of the user kind names no kind,
+ * so it reads, and checksums, exactly as it did before segments had kinds.
+ */
 export function toSegment(
-  s: Pick<SegmentRow, 'key' | 'included' | 'excluded' | 'rules' | 'version'>,
+  s: Pick<SegmentRow, 'key' | 'included' | 'excluded' | 'rules' | 'version'> & {
+    context_kind?: string | undefined;
+  },
 ): Segment {
   return {
     key: s.key,
+    ...(s.context_kind === undefined || s.context_kind === DEFAULT_CONTEXT_KIND
+      ? {}
+      : { contextKind: s.context_kind }),
     included: s.included,
     excluded: s.excluded,
     rules: s.rules,

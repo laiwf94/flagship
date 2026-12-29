@@ -1,6 +1,6 @@
 {
   "name": "contexts",
-  "description": "Multi-kind contexts: clauses, rollouts and segment lists that name a context kind, flat contexts read as the user kind, and a flat context with an attribute named kind.",
+  "description": "Multi-kind contexts: clauses, rollouts and segment lists of the user kind and of a kind the segment names, flat contexts read as the user kind, and a flat context with an attribute named kind.",
   "ruleset": {
     "environment": "conformance",
     "version": 1,
@@ -388,6 +388,43 @@
         "salt": "org-segment",
         "clientSide": true,
         "version": 1
+      },
+      "org-list-segment": {
+        "key": "org-list-segment",
+        "type": "boolean",
+        "variants": [
+          {
+            "key": "on",
+            "value": true
+          },
+          {
+            "key": "off",
+            "value": false
+          }
+        ],
+        "enabled": true,
+        "offVariant": "off",
+        "prerequisites": [],
+        "rules": [
+          {
+            "id": "pilot-orgs",
+            "clauses": [
+              {
+                "operator": "inSegment",
+                "segments": ["pilot-orgs"]
+              }
+            ],
+            "serve": {
+              "variant": "on"
+            }
+          }
+        ],
+        "fallthrough": {
+          "variant": "off"
+        },
+        "salt": "org-list-segment",
+        "clientSide": true,
+        "version": 1
       }
     },
     "segments": {
@@ -404,6 +441,26 @@
                 "attribute": "plan",
                 "operator": "equals",
                 "values": ["enterprise"]
+              }
+            ]
+          }
+        ],
+        "version": 1
+      },
+      "pilot-orgs": {
+        "key": "pilot-orgs",
+        "contextKind": "organization",
+        "included": ["acme", "u7"],
+        "excluded": ["globex"],
+        "rules": [
+          {
+            "id": "pilot-plan",
+            "clauses": [
+              {
+                "contextKind": "organization",
+                "attribute": "plan",
+                "operator": "equals",
+                "values": ["pilot"]
               }
             ]
           }
@@ -949,6 +1006,101 @@
         "kind": "multi",
         "key": "u1",
         "country": "de"
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "a segment of the organization kind includes by organization key",
+      "flag": "org-list-segment",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u1"
+        },
+        "organization": {
+          "key": "acme"
+        }
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "an organization list matches a context with no user",
+      "flag": "org-list-segment",
+      "context": {
+        "kind": "multi",
+        "organization": {
+          "key": "acme"
+        }
+      },
+      "expect": {
+        "reason": "TARGETING_MATCH",
+        "variant": "on",
+        "value": true
+      }
+    },
+    {
+      "name": "an organization list does not hold user keys",
+      "flag": "org-list-segment",
+      "context": {
+        "kind": "multi",
+        "user": {
+          "key": "u7"
+        },
+        "organization": {
+          "key": "initech"
+        }
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a flat context is a user, never on an organization list",
+      "flag": "org-list-segment",
+      "context": {
+        "key": "acme"
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "a segment excludes by organization key, over its rules",
+      "flag": "org-list-segment",
+      "context": {
+        "kind": "multi",
+        "organization": {
+          "key": "globex",
+          "plan": "pilot"
+        }
+      },
+      "expect": {
+        "reason": "DEFAULT",
+        "variant": "off",
+        "value": false
+      }
+    },
+    {
+      "name": "an organization not on either list falls to the segment rules",
+      "flag": "org-list-segment",
+      "context": {
+        "kind": "multi",
+        "organization": {
+          "key": "initech",
+          "plan": "pilot"
+        }
       },
       "expect": {
         "reason": "TARGETING_MATCH",

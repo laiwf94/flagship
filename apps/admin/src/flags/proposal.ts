@@ -38,6 +38,7 @@ export function rulesetWith(
     const s = side as SegmentContent;
     segments[key] = {
       key,
+      ...(s.contextKind === undefined ? {} : { contextKind: s.contextKind }),
       included: s.included,
       excluded: s.excluded,
       rules: s.rules,

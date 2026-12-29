@@ -44,9 +44,10 @@ Rules can also point at reusable segments, which have include and exclude lists.
 A context can hold several kinds, each with its own key and attributes, such as
 `{ kind: 'multi', user: { key: 'u-42' }, organization: { key: 'acme', plan: 'enterprise' } }`.
 A clause or a rollout names the kind it reads (`contextKind: 'organization'`), so a rule can
-target enterprise companies and a rollout can keep every user of a company together. Flat
-contexts are users, and rules that name no kind read the user, so existing contexts and rules
-mean what they did.
+target enterprise companies and a rollout can keep every user of a company together. A segment
+names the kind its include and exclude lists hold, so a segment can list companies by key. Flat
+contexts are users, and rules and segments that name no kind read the user, so existing
+contexts, rules and segments mean what they did.
 
 Percentage rollouts use consistent hashing. The same user gets the same variant on every
 server, and raising the percentage never moves anyone out. You can bucket by user, or by any

@@ -35,12 +35,13 @@ function indexOf(segment: Segment): SegmentIndex {
 
 /**
  * Exclusion wins over inclusion and over rules: it is the explicit "never
- * this person". The lists hold user keys; a context without a user is on
- * neither, and only the rules, whose clauses name their own kinds, can match it.
+ * this person". The lists hold keys of the segment's context kind, "user"
+ * when it names none; a context without that kind is on neither, and only
+ * the rules, whose clauses name their own kinds, can match it.
  */
 export function inSegment(segment: Segment, context: Context): boolean {
   const index = indexOf(segment);
-  const key = contextOfKind(context, DEFAULT_CONTEXT_KIND)?.key;
+  const key = contextOfKind(context, segment.contextKind ?? DEFAULT_CONTEXT_KIND)?.key;
   if (key !== undefined) {
     if (index.excluded.has(key)) return false;
     if (index.included.has(key)) return true;

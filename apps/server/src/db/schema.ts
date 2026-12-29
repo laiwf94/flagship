@@ -166,6 +166,8 @@ export interface SegmentsTable {
   key: string;
   name: string;
   description: string;
+  /** The kind of context whose keys `included` and `excluded` hold. */
+  context_kind: Generated<string>;
   included: Json<string[]>;
   excluded: Json<string[]>;
   rules: Json<Segment['rules']>;
