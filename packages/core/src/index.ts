@@ -19,4 +19,6 @@ export * from './codeRefs.js';
 export * from './delta.js';
 export * from './answer.js';
 export * from './heartbeat.js';
+export * from './catalog.js';
+export * from './catalogSchema.js';
 export * from './auditChain.js';

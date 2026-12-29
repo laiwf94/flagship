@@ -335,6 +335,59 @@ describe('relay', () => {
     expect(refused.status).toBe(400);
   });
 
+  it('passes context catalog reports on under the SDK’s key, refusing bad ones itself', async () => {
+    const r = await relay();
+    await t.app.contexts.flush();
+    const res = await fetch(`${r.url}/sdk/v1/contexts?key=${clientKey}`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify({
+        kinds: [
+          {
+            kind: 'device',
+            attributes: [
+              { name: 'os', types: ['string'], samples: ['ios'] },
+              { name: 'serial', types: ['string'], private: true },
+            ],
+          },
+        ],
+      }),
+    });
+    expect(res.status).toBe(202);
+    expect(await res.json()).toEqual({ accepted: 2 });
+    const held = t.app.contexts.pendingFor(
+      (
+        await t.db
+          .selectFrom('environments')
+          .select('id')
+          .where('key', '=', 'production')
+          .executeTakeFirstOrThrow()
+      ).id,
+    );
+    expect(held.map((h) => [h.kind, h.name, h.private, [...h.samples.values()]])).toEqual([
+      ['device', 'os', false, ['ios']],
+      ['device', 'serial', true, []],
+    ]);
+    const before = t.app.contexts.size;
+    const refused = await fetch(`${r.url}/sdk/v1/contexts`, {
+      method: 'POST',
+      headers: { ...bearer(serverKey), 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kinds: [
+          { kind: 'device', attributes: [{ name: 'key', types: ['string'], samples: ['d'] }] },
+        ],
+      }),
+    });
+    expect(refused.status).toBe(400);
+    expect(t.app.contexts.size).toBe(before);
+    const unknown = await fetch(`${r.url}/sdk/v1/contexts`, {
+      method: 'POST',
+      headers: { ...bearer('fss_unknown'), 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(unknown.status).toBe(401);
+  });
+
   it('collects SDK heartbeats and sends them on with one request per key per interval', async () => {
     // A long first delay keeps the collector's own timer out of the way; the test flushes.
     const r = await relay({
@@ -865,6 +918,29 @@ describe('relay offline', () => {
         body: JSON.stringify({ events: [{ flag: 'checkout', variant: 'nobuffer', count: 1 }] }),
       });
       expect(res.status).toBe(503);
+    } finally {
+      proxy.cut();
+      await proxy.close();
+    }
+  });
+
+  it('answers 503 to a context catalog report while the server is down', async () => {
+    const proxy = await cuttableProxy(serverUrl);
+    try {
+      const r = await relay({}, proxy.url);
+      expect(
+        (await fetch(`${r.url}/sdk/v1/environment`, { headers: bearer(clientKey) })).status,
+      ).toBe(200);
+      proxy.cut();
+      const res = await fetch(`${r.url}/sdk/v1/contexts`, {
+        method: 'POST',
+        headers: { ...bearer(clientKey), 'content-type': 'application/json' },
+        body: JSON.stringify({
+          kinds: [{ kind: 'user', attributes: [{ name: 'plan', types: ['string'] }] }],
+        }),
+      });
+      expect(res.status).toBe(503);
+      expect(res.headers.get('retry-after')).toBe('5');
     } finally {
       proxy.cut();
       await proxy.close();

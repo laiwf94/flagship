@@ -924,4 +924,26 @@ export const migrations: Record<string, Migration> = {
       CHECK (context_kind ~ '^[a-z][a-z0-9_-]{0,63}$'
         AND context_kind NOT IN ('kind', 'key', 'multi'))`,
   ]),
+  // The context catalog: the kinds and attributes SDKs report evaluating in
+  // an environment, with the types seen and a few sample values, for the rule
+  // builder. A private attribute keeps its name and type and never a value;
+  // once any SDK reports it private it stays so. Rows nobody has reported for
+  // 30 days are deleted by the scheduler.
+  '029_context_catalog': statements([
+    `CREATE TABLE context_attributes (
+      environment_id uuid NOT NULL REFERENCES environments (id) ON DELETE CASCADE,
+      kind text NOT NULL CHECK (kind ~ '^[a-z][a-z0-9_-]{0,63}$'
+        AND kind NOT IN ('kind', 'key', 'multi')),
+      name text NOT NULL CHECK (length(name) BETWEEN 1 AND 64),
+      types text[] NOT NULL CHECK (cardinality(types) BETWEEN 1 AND 4
+        AND types <@ ARRAY['string', 'number', 'boolean', 'list']),
+      samples jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(samples) = 'array'),
+      private boolean NOT NULL DEFAULT false,
+      first_seen_at timestamptz NOT NULL,
+      last_seen_at timestamptz NOT NULL,
+      PRIMARY KEY (environment_id, kind, name),
+      CHECK (NOT private OR samples = '[]'::jsonb)
+    )`,
+    `CREATE INDEX context_attributes_last_seen_idx ON context_attributes (last_seen_at)`,
+  ]),
 };

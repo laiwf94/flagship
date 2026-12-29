@@ -49,6 +49,12 @@ names the kind its include and exclude lists hold, so a segment can list compani
 contexts are users, and rules and segments that name no kind read the user, so existing
 contexts, rules and segments mean what they did.
 
+SDKs report the kinds and attributes they evaluate, with their types and a few sample values,
+so the rule builder can offer them. A kind lists attributes whose values must never leave the
+app in `privateAttributes` (`{ key: 'u-42', email: '…', privateAttributes: ['email'] }`), and
+an SDK can add names for every kind or make every attribute private: those are reported by
+name and type only.
+
 Percentage rollouts use consistent hashing. The same user gets the same variant on every
 server, and raising the percentage never moves anyone out. You can bucket by user, or by any
 attribute such as an organisation. Each flag also has a kill switch, prerequisites on other

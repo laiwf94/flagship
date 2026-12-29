@@ -2,6 +2,7 @@ import {
   LIMITS,
   AnswerText,
   answerDelta,
+  catalogReportSchema,
   contextSchema,
   evaluateAnswer,
   evaluationChecksum,
@@ -29,6 +30,7 @@ import type { Metrics } from '../metrics.js';
 import type { KeyKind } from '../db/schema.js';
 import { AppError, parse } from '../errors.js';
 import { nativeSha256 } from '../services/rulesets.js';
+import type { ContextCatalogQueue } from '../services/contextCatalog.js';
 import type { ExperimentEventQueue } from '../services/experimentEvents.js';
 import type { ExposureQueue } from '../services/exposures.js';
 import type { SdkInstanceQueue } from '../services/sdkInstances.js';
@@ -41,6 +43,7 @@ export interface SdkDeps {
   exposures: ExposureQueue;
   experiments: ExperimentEventQueue;
   instances: SdkInstanceQueue;
+  contexts: ContextCatalogQueue;
   metrics: Metrics;
   /** The heartbeat interval SDKs are asked to keep. */
   heartbeatSeconds: number;
@@ -358,6 +361,30 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
       return reply
         .status(202)
         .send({ accepted: instances.length, intervalSeconds: deps.heartbeatSeconds });
+    });
+
+    /**
+     * The kinds and attributes an SDK has evaluated that it has not reported
+     * yet, with types and a few sample values, for the rule builder. Private
+     * attributes come with a name and type only. Refused whole with 429 when
+     * this server holds the most attributes it may; the SDK offers the same
+     * again with its next report.
+     */
+    sdk.post('/contexts', { bodyLimit: 256 * 1024 }, async (request, reply) => {
+      const id = await authenticateSdk(ctx.keys, request, ['client', 'server'], true);
+      const report = parse(catalogReportSchema, request.body, 'context catalog');
+      if (!deps.contexts.offer(id.environmentId, report)) {
+        throw new AppError(
+          'resource_exhausted',
+          'context catalog queue is full, retry later',
+          undefined,
+          {
+            'retry-after': '5',
+          },
+        );
+      }
+      const accepted = report.kinds.reduce((n, k) => n + k.attributes.length, 0);
+      return reply.status(202).send({ accepted });
     });
 
     sdk.get('/stream', { config: { stream: true } }, (request, reply) =>

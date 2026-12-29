@@ -290,6 +290,19 @@ export function createMetrics() {
         'SDK instances with a heartbeat waiting to be flushed.',
       ),
     ),
+    contextCatalog: registry.register(
+      new Counter(
+        'flagship_context_catalog_attributes_total',
+        'Context attributes reported by SDKs, by outcome (accepted, refused while the queue is full, dropped past the bound per environment).',
+        ['result'],
+      ),
+    ),
+    contextCatalogQueue: registry.register(
+      new Gauge(
+        'flagship_context_catalog_queue_entries',
+        'Context attributes waiting to be flushed.',
+      ),
+    ),
     experimentEvents: registry.register(
       new Counter(
         'flagship_experiment_events_total',

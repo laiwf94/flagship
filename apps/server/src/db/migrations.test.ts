@@ -53,6 +53,7 @@ describe('migrations', () => {
       '026_environment_write_role',
       '027_audit_chain',
       '028_segment_context_kind',
+      '029_context_catalog',
     ]);
     await Promise.all(others.map((d) => d.destroy()));
 
@@ -76,6 +77,7 @@ describe('migrations', () => {
       'change_requests',
       'code_reference_branches',
       'code_references',
+      'context_attributes',
       'conversion_events',
       'environments',
       'event_consumers',
@@ -118,6 +120,8 @@ describe('migrations', () => {
         'project_roles_project_idx',
         'sdk_instances_last_seen_idx',
         'sdk_instances_pkey',
+        'context_attributes_last_seen_idx',
+        'context_attributes_pkey',
         'audit_log_events_idx',
         'event_consumers_pkey',
         'audit_log_project_idx',

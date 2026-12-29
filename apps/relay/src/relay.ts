@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  catalogReportSchema,
   contextSchema,
   evaluateAnswer,
   evaluationChecksum,
@@ -686,6 +687,45 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     json(res, 202, { accepted: instances.length, intervalSeconds: heartbeats.intervalSeconds });
   };
 
+  /**
+   * Passes a context catalog report on under the SDK's key, after checking
+   * it against the schema the server uses, so a bad report gets its 400 here.
+   * Nothing is buffered: an SDK keeps a report the relay could not deliver
+   * and offers it again with its next one.
+   */
+  const contexts = async (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => {
+    const { raw } = await authenticate(req, url, ['client', 'server'], true);
+    // JSON, or JSON sent as text/plain by sendBeacon.
+    const body = await readBody(req, 256 * 1024);
+    const parsed = catalogReportSchema.safeParse(parseJson(body));
+    if (!parsed.success) {
+      throw new HttpError(
+        400,
+        'invalid_argument',
+        `context catalog is not valid: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+      );
+    }
+    let upstream: Response;
+    try {
+      upstream = await fetch(new URL('/sdk/v1/contexts', config.upstream), {
+        method: 'POST',
+        headers: { authorization: `Bearer ${raw}`, 'content-type': 'application/json' },
+        body: JSON.stringify(parsed.data),
+        signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+      });
+    } catch {
+      throw unavailable('the relay cannot reach the upstream to deliver the context catalog');
+    }
+    const text = await upstream.text();
+    const out: Record<string, string> = {
+      'content-type': upstream.headers.get('content-type') ?? 'application/json; charset=utf-8',
+    };
+    const retry = upstream.headers.get('retry-after');
+    if (retry !== null) out['retry-after'] = retry;
+    res.writeHead(upstream.status, out);
+    res.end(text);
+  };
+
   /** Sends one buffered record with its key, if the relay holds that key again. */
   const replay = async (record: BufferedEvents): Promise<Delivery> => {
     const known = keys.peek(record.keyId);
@@ -803,6 +843,8 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
         return events(req, res, url);
       case 'POST /sdk/v1/heartbeat':
         return heartbeat(req, res, url);
+      case 'POST /sdk/v1/contexts':
+        return contexts(req, res, url);
       case 'GET /sdk/v1/environment': {
         const { info } = await authenticate(req, url, ['server', 'client'], false);
         json(res, 200, {

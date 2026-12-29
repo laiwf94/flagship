@@ -4,6 +4,7 @@ import { readFileSync, statSync, type Stats } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import {
   canonicalContextKey,
+  ContextCatalog,
   RulesetDigest,
   applyRulesetDelta,
   evaluate,
@@ -30,6 +31,9 @@ export const SDK_VERSION = '0.1.0';
 
 /** Shortest and longest heartbeat interval the client keeps, whatever the server asks. */
 const HEARTBEAT_BOUNDS_MS = { min: 10_000, max: 3_600_000 };
+
+/** How often the context catalog is offered whole again, so the server keeps what is in use. */
+const CATALOG_RESEND_MS = 86_400_000;
 
 /** Says whether a ruleset response holds the whole ruleset or a delta. */
 const RULESET_HEADER = 'x-flagship-ruleset';
@@ -100,6 +104,20 @@ export interface ClientOptions {
   sendHeartbeats?: boolean;
   /** How often heartbeats are sent until the server says otherwise (60 s). */
   heartbeatMs?: number;
+  /**
+   * Report the context kinds and attributes this app evaluates, with their
+   * types and a few sample values, so the admin's rule builder can offer
+   * them (true). Private attributes are reported by name and type only. Sent
+   * with the events flush, and only what the server has not been told.
+   */
+  sendContextCatalog?: boolean;
+  /**
+   * Attribute names whose values never leave the app, in every kind, on top
+   * of each context's own `privateAttributes` list. `key` is never private.
+   */
+  privateAttributes?: string[];
+  /** Make every attribute but `key` private: the catalog gets names and types only (false). */
+  allAttributesPrivate?: boolean;
   logger?: Logger;
   fetch?: typeof fetch;
 }
@@ -215,6 +233,10 @@ export class FlagshipClient extends EventEmitter<Events> {
   private flushing: Promise<void> | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private heartbeatFailures = 0;
+  /** What contexts this app evaluates, for the rule builder; undefined when not reported. */
+  private catalog: ContextCatalog | undefined;
+  private catalogResentAt = Date.now();
+  private catalogRetryAt = 0;
   private readonly startedAt = Date.now();
   private readonly o: Required<
     Omit<
@@ -290,6 +312,9 @@ export class FlagshipClient extends EventEmitter<Events> {
       watchIntervalMs: 500,
       sendHeartbeats: true,
       heartbeatMs: 60_000,
+      sendContextCatalog: true,
+      privateAttributes: [],
+      allAttributesPrivate: false,
       ...options,
       sdkKey: options.sdkKey ?? '',
       baseUrl: (options.baseUrl ?? '').replace(/\/+$/, ''),
@@ -327,6 +352,12 @@ export class FlagshipClient extends EventEmitter<Events> {
     } catch (err) {
       this.unwatchAll();
       throw err;
+    }
+    if (this.o.sendContextCatalog) {
+      this.catalog = new ContextCatalog({
+        privateAttributes: this.o.privateAttributes,
+        allAttributesPrivate: this.o.allAttributesPrivate,
+      });
     }
     if (this.o.streaming) void this.streamLoop();
     else this.schedulePoll(0);
@@ -404,6 +435,7 @@ export class FlagshipClient extends EventEmitter<Events> {
 
   /** Full evaluation result; `fallback` is returned on any error. */
   detail<T extends JsonValue>(flagKey: string, context: Context, fallback: T): Detail<T> {
+    this.catalog?.observe(context);
     if (this.overridesAllowed === true && Object.hasOwn(this.overrides, flagKey)) {
       return this.overridden(flagKey) as Detail<T>;
     }
@@ -489,6 +521,7 @@ export class FlagshipClient extends EventEmitter<Events> {
       this.o.logger.warn('track() records nothing offline', { event });
       return false;
     }
+    this.catalog?.observe(context);
     const key = canonicalContextKey(context);
     if (!keySchema.safeParse(event).success || !validContextKey(key)) {
       this.o.logger.warn('track() ignored an invalid event', { event });
@@ -518,6 +551,7 @@ export class FlagshipClient extends EventEmitter<Events> {
    */
   bootstrap(context: Context): Bootstrap | undefined {
     if (this.ruleset === undefined) return undefined;
+    this.catalog?.observe(context);
     const flags: Record<string, BootstrapFlag> = {};
     for (const [key, e] of Object.entries(
       evaluateAll(this.ruleset, context, (flag) => flag.clientSide),
@@ -1020,12 +1054,61 @@ export class FlagshipClient extends EventEmitter<Events> {
     this.firstExposures.set(key, { flag, variant, key: contextKey, at: Date.now() });
   }
 
-  /** Sends pending exposure counts, first exposures and conversions now. Normally runs on a timer and at close. */
+  /**
+   * Sends pending exposure counts, first exposures and conversions, and what
+   * is new in the context catalog, now. Normally runs on a timer and at close.
+   */
   flush(): Promise<void> {
-    this.flushing ??= this.doFlush().finally(() => {
-      this.flushing = null;
-    });
+    this.flushing ??= this.doFlush()
+      .then(() => this.sendCatalog())
+      .finally(() => {
+        this.flushing = null;
+      });
     return this.flushing;
+  }
+
+  /**
+   * Sends the kinds and attributes evaluated since the last report the
+   * server took. A report that fails stays pending and goes with the next
+   * flush; a server without the endpoint (404) turns reporting off.
+   */
+  private async sendCatalog(): Promise<void> {
+    const catalog = this.catalog;
+    if (catalog === undefined || Date.now() < this.catalogRetryAt) return;
+    if (Date.now() - this.catalogResentAt >= CATALOG_RESEND_MS) {
+      catalog.resend();
+      this.catalogResentAt = Date.now();
+    }
+    const pending = catalog.report();
+    if (pending === undefined) return;
+    try {
+      const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/contexts`, {
+        method: 'POST',
+        headers: this.headers({ 'content-type': 'application/json' }),
+        body: JSON.stringify(pending.report),
+        signal: AbortSignal.timeout(this.o.requestTimeoutMs),
+      });
+      await res.body?.cancel();
+      if (res.status === 404) {
+        this.catalog = undefined;
+        this.o.logger.warn('the server takes no context catalog; not reporting it');
+        return;
+      }
+      if (res.status === 429 || res.status >= 500) {
+        const header = Number(res.headers.get('retry-after'));
+        if (Number.isFinite(header) && header > 0) this.catalogRetryAt = Date.now() + header * 1000;
+        throw new Error(`context catalog answered ${res.status}`);
+      }
+      // Any other refusal would refuse the same report again.
+      if (!res.ok) {
+        this.o.logger.warn('server refused the context catalog', { status: res.status });
+      }
+      pending.sent();
+    } catch (err) {
+      this.o.logger.warn('could not send the context catalog; keeping it', {
+        error: String(err),
+      });
+    }
   }
 
   private async doFlush(): Promise<void> {

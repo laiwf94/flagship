@@ -909,3 +909,184 @@ describe('FlagshipClient heartbeats', () => {
     expect(SDK_VERSION).toBe(pkg.version);
   });
 });
+
+describe('FlagshipClient context catalog', () => {
+  const org = (key: string, extra: Record<string, unknown> = {}) => ({
+    kind: 'multi' as const,
+    user: {
+      key: `u-${key}`,
+      plan: 'pro',
+      email: `${key}@example.com`,
+      privateAttributes: ['email'],
+    },
+    organization: { key, seats: 40, ...extra },
+  });
+
+  it('reports the kinds and attributes it evaluates, private ones by name and type only', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout')), {
+      privateAttributes: ['seats'],
+    });
+    await client.ready();
+    client.boolVariation('checkout', org('acme'), false);
+    client.boolVariation('checkout', { key: 'bob', plan: 'free', tags: ['beta'] }, false);
+    await client.flush();
+    expect(stub.contexts).toEqual([
+      {
+        kinds: [
+          {
+            kind: 'user',
+            attributes: [
+              { name: 'key', types: ['string'] },
+              { name: 'plan', types: ['string'], samples: ['pro', 'free'] },
+              { name: 'email', types: ['string'], private: true },
+              { name: 'tags', types: ['list'], samples: ['beta'] },
+            ],
+          },
+          {
+            kind: 'organization',
+            attributes: [
+              { name: 'key', types: ['string'] },
+              { name: 'seats', types: ['number'], private: true },
+            ],
+          },
+        ],
+      },
+    ]);
+    expect(JSON.stringify(stub.contexts)).not.toMatch(/example\.com|40/);
+
+    // Only what is new goes next time, and nothing when nothing is.
+    client.boolVariation('checkout', org('globex'), false);
+    await client.flush();
+    expect(stub.contexts).toHaveLength(1);
+    client.boolVariation('checkout', org('initech', { region: 'eu' }), false);
+    await client.flush();
+    expect(stub.contexts[1]).toEqual({
+      kinds: [
+        {
+          kind: 'organization',
+          attributes: [{ name: 'region', types: ['string'], samples: ['eu'] }],
+        },
+      ],
+    });
+  });
+
+  it('with allAttributesPrivate sends names and types only, and reads track() and bootstrap() contexts', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout')), {
+      allAttributesPrivate: true,
+    });
+    await client.ready();
+    client.track('purchase', { kind: 'multi', device: { key: 'd1', os: 'ios' } });
+    client.bootstrap({ key: 'u1', country: 'de' });
+    await client.flush();
+    expect(stub.contexts[0]?.kinds).toEqual([
+      {
+        kind: 'device',
+        attributes: [
+          { name: 'key', types: ['string'] },
+          { name: 'os', types: ['string'], private: true },
+        ],
+      },
+      {
+        kind: 'user',
+        attributes: [
+          { name: 'key', types: ['string'] },
+          { name: 'country', types: ['string'], private: true },
+        ],
+      },
+    ]);
+  });
+
+  it('keeps a report through a 429 and an outage, honouring Retry-After', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout')));
+    await client.ready();
+    client.boolVariation('checkout', { key: 'u1', plan: 'pro' }, false);
+    stub.contextsStatus = 429;
+    await client.flush();
+    stub.contextsStatus = 202;
+    await client.flush();
+    expect(stub.contexts).toEqual([]);
+    await new Promise((r) => setTimeout(r, 1100));
+    stub.contextsStatus = 503;
+    await client.flush();
+    stub.contextsStatus = 202;
+    client.boolVariation('checkout', { key: 'u2', plan: 'free' }, false);
+    await client.flush();
+    expect(stub.contexts).toEqual([
+      {
+        kinds: [
+          {
+            kind: 'user',
+            attributes: [
+              { name: 'key', types: ['string'] },
+              { name: 'plan', types: ['string'], samples: ['pro', 'free'] },
+            ],
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('stops reporting, with one warning, against a server without the endpoint', async () => {
+    const warnings: string[] = [];
+    const { stub, client } = await setup(ruleset(flag('checkout')), {
+      logger: { warn: (m) => warnings.push(m), error: () => undefined },
+    });
+    await client.ready();
+    stub.contextsStatus = 404;
+    client.boolVariation('checkout', { key: 'u1', plan: 'pro' }, false);
+    await client.flush();
+    stub.contextsStatus = 202;
+    client.boolVariation('checkout', { key: 'u2', seats: 2 }, false);
+    await client.flush();
+    expect(stub.contexts).toEqual([]);
+    expect(warnings.filter((w) => w.includes('context catalog'))).toEqual([
+      'the server takes no context catalog; not reporting it',
+    ]);
+  });
+
+  it('gives up on a report the server refuses, which would be refused again', async () => {
+    const warnings: string[] = [];
+    const { stub, client } = await setup(ruleset(flag('checkout')), {
+      logger: { warn: (m) => warnings.push(m), error: () => undefined },
+    });
+    await client.ready();
+    stub.contextsStatus = 400;
+    client.boolVariation('checkout', { key: 'u1', plan: 'pro' }, false);
+    await client.flush();
+    stub.contextsStatus = 202;
+    await client.flush();
+    expect(stub.contexts).toEqual([]);
+    expect(warnings).toContain('server refused the context catalog');
+  });
+
+  it('offers everything again once a day, so the server keeps what is still in use', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout')));
+    await client.ready();
+    client.boolVariation('checkout', { key: 'u1', plan: 'pro' }, false);
+    await client.flush();
+    await client.flush();
+    expect(stub.contexts).toHaveLength(1);
+    const real = Date.now;
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => real() + 86_400_001);
+    try {
+      await client.flush();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(stub.contexts).toEqual([stub.contexts[0], stub.contexts[0]]);
+  });
+
+  it('sends nothing when turned off, and sends what is pending at close', async () => {
+    const { stub, client } = await setup(ruleset(flag('checkout')), { sendContextCatalog: false });
+    await client.ready();
+    client.boolVariation('checkout', { key: 'u1', plan: 'pro' }, false);
+    await client.flush();
+    expect(stub.contexts).toEqual([]);
+
+    const other = await setup(ruleset(flag('checkout')));
+    await other.client.ready();
+    other.client.boolVariation('checkout', { key: 'u1', plan: 'pro' }, false);
+    await other.client.close();
+    expect(other.stub.contexts).toHaveLength(1);
+  });
+});

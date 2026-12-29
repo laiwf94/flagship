@@ -26,6 +26,10 @@ export class StubServer {
   /** Every heartbeat request body, with its user agent. */
   readonly heartbeats: { body: { instances: Record<string, unknown>[] }; userAgent: string }[] = [];
   heartbeatStatus = 202;
+  /** Every context catalog report the stub accepted. */
+  readonly contexts: { kinds: { kind: string; attributes: Record<string, unknown>[] }[] }[] = [];
+  /** What the stub answers context catalog reports with; 404 plays an older server. */
+  contextsStatus = 202;
   /** The interval the stub asks for in heartbeat answers; undefined leaves it out. */
   heartbeatInterval: number | undefined = 60;
   streamStatus = 200;
@@ -175,6 +179,17 @@ export class StubServer {
             this.heartbeatInterval === undefined ? {} : { intervalSeconds: this.heartbeatInterval },
           ),
         );
+      return;
+    }
+    if (req.url === '/sdk/v1/contexts' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += String(chunk);
+      if (this.contextsStatus === 202) {
+        this.contexts.push(JSON.parse(body) as StubServer['contexts'][number]);
+      }
+      res
+        .writeHead(this.contextsStatus, this.contextsStatus === 429 ? { 'retry-after': '1' } : {})
+        .end('{}');
       return;
     }
     if (req.url === '/sdk/v1/events' && req.method === 'POST') {

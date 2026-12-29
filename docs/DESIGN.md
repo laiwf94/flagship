@@ -131,6 +131,100 @@ SDK and the evaluate endpoint, and the Go port is checked against generated rule
 clauses and splits by kind, generated multi-kind contexts, odd ones evaluation refuses, and
 canonical keys.
 
+## Private attributes and the context catalog
+
+The rule builder should offer the kinds and attributes apps really send, so SDKs report what
+they evaluate: each kind, each attribute's name and the types its values had (`string`,
+`number`, `boolean`, `list`), and up to five sample values. That is the first thing that
+sends context attributes out of an app, so it is also where **private attributes** are
+honoured. A kind lists its own, and an SDK can add more for every kind or make them all private:
+
+```ts
+flags.boolVariation(
+  'new-checkout',
+  {
+    kind: 'multi',
+    user: { key: 'u-42', email: 'ana@example.com', plan: 'pro', privateAttributes: ['email'] },
+    organization: { key: 'acme', seats: 250 },
+  },
+  false,
+);
+
+new FlagshipClient({ sdkKey, baseUrl, privateAttributes: ['phone'] }); // or allAttributesPrivate: true
+```
+
+- A private attribute is reported by name and type, never a value, so the rule builder can
+  still offer it. `key` is never private, since events already identify a context by it, and
+  its values are never sampled either: a few user ids are no use for building rules.
+- Once any context marks an attribute private, the SDK forgets the samples it held for it and
+  takes no more, and the server does the same once any SDK reports it private: it empties the
+  stored samples and never stores one again (a check on `context_attributes` holds it to
+  that). Marking a field private on some contexts is enough, and the safe outcome wins when
+  two apps disagree.
+- `privateAttributes` is still an attribute to evaluation, which reads contexts exactly as it
+  did, but is never reported as one.
+- Only strings of 1 to 64 characters, finite numbers and booleans are sampled; a list
+  attribute's items are sampled one by one. A longer string is left out, not cut.
+- Evaluation requests from the browser SDK still carry the whole context: the server needs
+  the attributes to evaluate, and it keeps none of them.
+
+**Collecting.** `ContextCatalog` in `packages/core/src/catalog.ts` has no zod, so the edge SDK
+can carry it. `observe(context)` runs on evaluations, `track()` and `bootstrap()`, but reads
+at most 100 contexts between two reports, so a busy service spends nothing measurable on it;
+what it misses one round it sees in the next. It holds at most 20 kinds and 100 attributes
+per kind, five samples each, and counts what the bounds leave out (`dropped`). It remembers
+what the server already has, so a report holds only what is new: an attribute seen for the
+first time, a new type or new samples. A report carries at most 250 attributes and 128 KiB
+of JSON (counted in UTF-8, escapes included), half the server's 256 KiB body limit, and the
+rest wait for the next one. Once a day an SDK offers everything again, so the server can tell
+what is still in use.
+
+**Sending.** The Node SDK sends a report with each events flush (every 10 s) to
+`POST /sdk/v1/contexts`, with a server or client key (`?key=` too, like events):
+
+```json
+{
+  "kinds": [
+    {
+      "kind": "user",
+      "attributes": [
+        { "name": "key", "types": ["string"] },
+        { "name": "plan", "types": ["string"], "samples": ["pro", "free"] },
+        { "name": "email", "types": ["string"], "private": true }
+      ]
+    }
+  ]
+}
+```
+
+The server answers `202 {"accepted": n}`. A report it can't take now (`429` with `Retry-After`,
+`5xx`, the network) stays pending and goes with the next flush; one it refuses otherwise
+would be refused again, so it is dropped with a warning. A server without the endpoint
+(`404`) turns reporting off for the client's life. `sendContextCatalog: false` turns it off,
+and offline clients never send. The relay checks a report against the server's schema
+(`catalogReportSchema`, shared from `@flagship/core`) and passes it on under the SDK's key,
+answering `503` while the upstream is unreachable; it buffers nothing, since the SDK keeps
+the report.
+
+**Storing.** `ContextCatalogQueue` merges reports in memory per (environment, kind,
+attribute), sharing `FLAGSHIP_EVENTS_QUEUE_LIMIT` and `FLAGSHIP_EVENTS_FLUSH_MS` with the event
+queues: a thousand SDKs reporting the same attributes write one row each. A report that
+would pass the bound is refused whole with `429`. Each flush upserts into
+`context_attributes` (migration 029) in key order: types are unioned, samples keep the ten
+oldest distinct values, `private` once set stays set and empties them, and `last_seen_at`
+only moves forward. An environment holds at most 1,000 attributes across kinds; ones it has
+are always updated, and new ones past the bound are left out and counted (two servers
+flushing new attributes for one environment at once can pass it by one flush). Attributes
+nobody has reported for 30 days are deleted hourly, 5,000 at a time.
+
+**Reading.** `GET /api/projects/:p/environments/:e/context-catalog` (`projects:read`) lists the
+kinds, `user` first, then each kind's attributes, `key` first, with their types, samples,
+whether they are private, and when they were first and last seen. Reports this server holds
+but has not written are merged in, so an attribute shows up as soon as an SDK reports it.
+Metrics: `flagship_context_catalog_attributes_total{result}` (`accepted`, `refused`,
+`dropped`), `flagship_context_catalog_queue_entries`, and flushes in
+`flagship_ingest_flush_duration_seconds{queue="context_catalog"}`.
+
 ## Targeting rules
 
 | Operator                             | Matches when                                                                                                                         |
@@ -2985,6 +3079,8 @@ The OpenFeature provider maps these to `PROVIDER_NOT_READY`, `Stale` and `Ready`
 | Events per batch                    | 1,000                                                                          |
 | Heartbeats per request              | 500 instances, 256 KB                                                          |
 | SDK instances held by a relay       | 100,000 (`FLAGSHIP_RELAY_HEARTBEAT_INSTANCES`)                                 |
+| Context catalog report              | 20 kinds, 250 attributes, 5 samples each (≤ 64 chars), 128 KB                  |
+| Context catalog kept                | 1,000 attributes per environment, 10 samples each, 30 days since last report   |
 | Streams                             | 20,000 per instance, 1,000 per server key (configurable)                       |
 | Exposure counts / conversions kept  | 400 days each, dropped a month at a time (configurable, 0 keeps forever)       |
 | Audit log kept                      | 730 days, dropped a month at a time (configurable, 0 keeps forever)            |

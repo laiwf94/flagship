@@ -25,6 +25,7 @@ import { flagRoutes } from './routes/flags.js';
 import { projectRoutes } from './routes/projects.js';
 import { sdkRoutes } from './routes/sdk.js';
 import { sdkInstanceRoutes } from './routes/sdkInstances.js';
+import { contextCatalogRoutes } from './routes/contextCatalog.js';
 import { tokenRoutes } from './routes/tokens.js';
 import { userRoutes } from './routes/users.js';
 import { webhookRoutes } from './routes/webhooks.js';
@@ -38,6 +39,11 @@ import { rolloutGuards } from './services/guards.js';
 import { ExposureQueue, exposureWriter } from './services/exposures.js';
 import { lifecycleCheck } from './services/lifecycle.js';
 import { pruneSdkInstances, SdkInstanceQueue, sdkInstanceWriter } from './services/sdkInstances.js';
+import {
+  ContextCatalogQueue,
+  contextCatalogWriter,
+  pruneContextCatalog,
+} from './services/contextCatalog.js';
 import { Scheduler } from './services/schedules.js';
 import { retentionMaintenance, retentionPolicies } from './services/retention.js';
 import {
@@ -98,6 +104,8 @@ export interface App {
   experiments: ExperimentEventQueue;
   /** The latest heartbeat of each SDK instance, until it is written. */
   instances: SdkInstanceQueue;
+  /** Context catalog reports, merged per attribute until they are written. */
+  contexts: ContextCatalogQueue;
   /** Delivers webhook outbox rows. */
   webhooks: WebhookWorker;
   /** Every /api operation, and the OpenAPI document built from them. */
@@ -237,6 +245,14 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     logger,
     now,
   });
+  const contexts = new ContextCatalogQueue({
+    write: contextCatalogWriter(db),
+    limit: config.eventsQueueLimit,
+    flushMs: config.eventsFlushMs,
+    metrics,
+    logger,
+    now,
+  });
   const catalog = new ApiCatalog('/api', API_VERSION);
   await server.register(
     async (api) => {
@@ -266,6 +282,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
       await api.register(webhookRoutes(ctx));
       await api.register(codeReferenceRoutes(ctx));
       await api.register(sdkInstanceRoutes(ctx, instances));
+      await api.register(contextCatalogRoutes(ctx, contexts));
     },
     { prefix: '/api' },
   );
@@ -341,6 +358,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
   });
   experiments.start();
   instances.start();
+  contexts.start();
   await server.register(
     sdkRoutes(ctx, {
       cache,
@@ -348,6 +366,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
       exposures,
       experiments,
       instances,
+      contexts,
       metrics,
       heartbeatSeconds: config.sdkHeartbeatSeconds,
     }),
@@ -383,6 +402,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
       },
       { name: 'api_tokens', everyMs: 3_600_000, run: pruneApiTokens(db) },
       { name: 'sdk_instances', everyMs: 3_600_000, run: pruneSdkInstances(db) },
+      { name: 'context_attributes', everyMs: 3_600_000, run: pruneContextCatalog(db) },
       {
         name: 'webhook_deliveries',
         everyMs: 3_600_000,
@@ -421,6 +441,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     () => exposures.stop(),
     () => experiments.stop(),
     () => instances.stop(),
+    () => contexts.stop(),
   ];
 
   await server.ready();
@@ -437,6 +458,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     exposures,
     experiments,
     instances,
+    contexts,
     webhooks,
     api: catalog,
     close: async () => {

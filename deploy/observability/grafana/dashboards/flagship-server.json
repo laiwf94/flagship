@@ -1536,7 +1536,7 @@
     {
       "type": "timeseries",
       "id": 32,
-      "title": "SDK heartbeats by result",
+      "title": "SDK heartbeats and context catalog attributes by result",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1571,8 +1571,17 @@
             "uid": "${datasource}"
           },
           "expr": "sum by (result) (rate(flagship_sdk_heartbeats_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{result}}",
+          "legendFormat": "heartbeats {{result}}",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (result) (rate(flagship_context_catalog_attributes_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "catalog {{result}}",
+          "refId": "B"
         }
       ]
     },
@@ -1634,6 +1643,15 @@
           "expr": "sum by (instance) (flagship_sdk_instance_queue_entries{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "SDK instances {{instance}}",
           "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (flagship_context_catalog_queue_entries{job=~\"$job\", instance=~\"$instance\"})",
+          "legendFormat": "context attributes {{instance}}",
+          "refId": "D"
         }
       ]
     },

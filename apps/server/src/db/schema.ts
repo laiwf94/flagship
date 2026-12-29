@@ -559,6 +559,20 @@ export interface SdkInstancesTable {
   last_seen_at: Date;
 }
 
+/** One attribute of one kind of context that SDKs reported evaluating in an environment. */
+export interface ContextAttributesTable {
+  environment_id: string;
+  kind: string;
+  name: string;
+  /** Every type seen: string, number, boolean or list. */
+  types: string[];
+  /** Up to 10 distinct values, oldest first; always empty for a private attribute. */
+  samples: Json<(string | number | boolean)[]>;
+  private: boolean;
+  first_seen_at: Date;
+  last_seen_at: Date;
+}
+
 export interface Database {
   users: UsersTable;
   sessions: SessionsTable;
@@ -598,4 +612,5 @@ export interface Database {
   code_reference_branches: CodeReferenceBranchesTable;
   code_references: CodeReferencesTable;
   sdk_instances: SdkInstancesTable;
+  context_attributes: ContextAttributesTable;
 }

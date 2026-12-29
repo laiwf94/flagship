@@ -10,6 +10,7 @@
     { "name": "audit" },
     { "name": "change-requests" },
     { "name": "code-references" },
+    { "name": "context-catalog" },
     { "name": "experiments" },
     { "name": "flags" },
     { "name": "meta" },
@@ -916,6 +917,38 @@
         "security": [{ "session": [], "csrf": [] }, { "token": ["projects:write"] }],
         "x-flagship-scope": "projects:write",
         "x-flagship-role": "admin"
+      }
+    },
+    "/projects/{project}/environments/{environment}/context-catalog": {
+      "get": {
+        "operationId": "getContextCatalog",
+        "summary": "The context kinds and attributes SDKs report evaluating in an environment, with types and sample values",
+        "description": "Private attributes have a name and types but never samples, and `key` has no samples. Attributes no SDK has reported for 30 days are left out.",
+        "tags": ["context-catalog"],
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Key" }
+          },
+          {
+            "name": "environment",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Key" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        },
+        "security": [{ "session": [] }, { "token": ["projects:read"] }],
+        "x-flagship-scope": "projects:read",
+        "x-flagship-role": "viewer"
       }
     },
     "/projects/{project}/environments/{environment}/ruleset": {

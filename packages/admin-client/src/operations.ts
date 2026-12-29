@@ -553,6 +553,11 @@ export type GetChangeRequestPath = {
   id: string;
 };
 
+export type GetContextCatalogPath = {
+  project: Key;
+  environment: Key;
+};
+
 export type GetExperimentPath = {
   project: Key;
   experiment: Key;
@@ -1005,6 +1010,12 @@ export const OPERATIONS = {
     method: 'GET',
     path: '/projects/{project}/change-requests/{id}',
     params: ['project', 'id'],
+    empty: false,
+  },
+  getContextCatalog: {
+    method: 'GET',
+    path: '/projects/{project}/environments/{environment}/context-catalog',
+    params: ['project', 'environment'],
     empty: false,
   },
   getExperiment: {
@@ -1566,6 +1577,17 @@ export abstract class AdminOperations {
    */
   getChangeRequest(args: { path: GetChangeRequestPath }): Promise<unknown> {
     return this.send(OPERATIONS.getChangeRequest, args);
+  }
+
+  /**
+   * The context kinds and attributes SDKs report evaluating in an environment, with types and sample values
+   *
+   * GET /projects/{project}/environments/{environment}/context-catalog
+   *
+   * Token scope: projects:read.
+   */
+  getContextCatalog(args: { path: GetContextCatalogPath }): Promise<unknown> {
+    return this.send(OPERATIONS.getContextCatalog, args);
   }
 
   /**
