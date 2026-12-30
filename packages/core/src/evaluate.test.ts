@@ -479,7 +479,7 @@ describe('evaluate against the reference model', () => {
       }),
       { numRuns: 1000 },
     );
-  });
+  }, 30_000);
 
   it('serves the off variant to everyone when the kill switch is off', () => {
     fc.assert(

@@ -1077,14 +1077,14 @@ describe('the delivery log and replay', () => {
     const R = `${P}/webhooks/${h.id}/replay`;
     const from = new Date(Date.now() - 86_400_000).toISOString();
     const to = new Date(Date.now() + 1000).toISOString();
-    expect((await admin.request('POST', R, { from, to })).json()).toEqual({
-      replayed: MAX_BULK_REPLAY,
-      more: true,
-    });
-    expect((await admin.request('POST', R, { from, to })).json()).toEqual({
-      replayed: 1,
-      more: false,
-    });
+    // Carry the server's own log lines in the failure, since a 500 body only has a request id.
+    const replay = async () => {
+      const res = await admin.request('POST', R, { from, to });
+      expect(res.statusCode, `${res.body}\n${t.logs.slice(-20).join('\n')}`).toBe(202);
+      return res.json();
+    };
+    expect(await replay()).toEqual({ replayed: MAX_BULK_REPLAY, more: true });
+    expect(await replay()).toEqual({ replayed: 1, more: false });
     // Oldest first: the last call picked up the newest.
     const last = await t.db
       .selectFrom('webhook_deliveries as r')
