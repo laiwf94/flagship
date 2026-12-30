@@ -15,35 +15,47 @@
 // it held for it and takes no more, so marking it on some contexts is enough.
 
 import {
-  DEFAULT_CONTEXT_KIND,
+  contextKinds,
+  contextOfKind,
   isEvaluableContext,
-  isMultiContext,
   type ContextAttributes,
   type ContextScalar,
 } from './context.js';
-import { LIMITS } from './limits.js';
+import { LIMITS, own } from './limits.js';
+
+// The one platform API the catalog uses, there in every runtime the SDKs run
+// on (Node, browsers, workerd, Deno); core is built without DOM or Node types.
+declare const TextEncoder: new () => { encode(input: string): Uint8Array };
 
 /** The attribute a kind lists its private attributes in. */
 export const PRIVATE_ATTRIBUTES = 'privateAttributes';
 
+// The bounds as plain numbers, so a bundler inlines them and an SDK that never
+// reads CATALOG_LIMITS doesn't carry the object.
+const KINDS = 20;
+const SAMPLES = 5;
+const SAMPLE_LENGTH = 64;
+const REPORT_ATTRIBUTES = 250;
+const REPORT_BYTES = 128 * 1024;
+
 /** How much a catalog holds and what one report may carry; the server checks the same. */
 export const CATALOG_LIMITS = {
   /** Kinds in one catalog. A context holds at most 10; an app may see more across contexts. */
-  kinds: 20,
+  kinds: KINDS,
   /** Attributes of one kind, as many as one context of that kind may have. */
   attributesPerKind: LIMITS.contextAttributes,
   /** Distinct sample values kept for one attribute. */
-  samplesPerAttribute: 5,
+  samplesPerAttribute: SAMPLES,
   /** Longest string kept as a sample; longer values are never sampled, not cut. */
-  sampleLength: 64,
+  sampleLength: SAMPLE_LENGTH,
   /** Attributes in one report. */
-  attributesPerReport: 250,
+  attributesPerReport: REPORT_ATTRIBUTES,
   /**
    * UTF-8 bytes of one report's JSON, half the server's 256 KiB body limit:
    * 250 attributes with samples full of escapes or 4-byte characters would
    * pass the limit, so a report stops short of this.
    */
-  reportBytes: 128 * 1024,
+  reportBytes: REPORT_BYTES,
 } as const;
 
 /** The types an attribute's values had: a list attribute is `list`, whatever it holds. */
@@ -90,70 +102,42 @@ export function isPrivateAttribute(
   options: PrivacyOptions = {},
 ): boolean {
   if (name === 'key') return false;
-  if (options.allAttributesPrivate === true) return true;
-  if (options.privateAttributes?.includes(name) === true) return true;
-  const own = Object.hasOwn(attributes, PRIVATE_ATTRIBUTES) ? attributes[PRIVATE_ATTRIBUTES] : null;
-  return Array.isArray(own) && own.includes(name);
-}
-
-const TYPE_BIT: Record<AttributeType, number> = { string: 1, number: 2, boolean: 4, list: 8 };
-
-function typesOf(bits: number): AttributeType[] {
-  return ATTRIBUTE_TYPES.filter((t) => (bits & TYPE_BIT[t]) !== 0);
+  const listed = own(attributes, PRIVATE_ATTRIBUTES);
+  return (
+    options.allAttributesPrivate === true ||
+    options.privateAttributes?.includes(name) === true ||
+    (Array.isArray(listed) && listed.includes(name))
+  );
 }
 
 function typeOf(value: unknown): AttributeType | undefined {
   if (Array.isArray(value)) return 'list';
-  if (typeof value === 'string') return 'string';
-  if (typeof value === 'number') return Number.isFinite(value) ? 'number' : undefined;
-  if (typeof value === 'boolean') return 'boolean';
-  return undefined;
-}
-
-/** Bytes `text` takes in UTF-8, without encoding it. */
-function utf8Length(text: string): number {
-  let n = 0;
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (c < 0x80) n += 1;
-    else if (c < 0x800) n += 2;
-    // A surrogate pair is one 4-byte character; a lone surrogate becomes U+FFFD, 3 bytes.
-    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
-      const d = text.charCodeAt(i + 1);
-      if (d >= 0xdc00 && d <= 0xdfff) {
-        n += 4;
-        i++;
-      } else n += 3;
-    } else n += 3;
-  }
-  return n;
+  const t = typeof value;
+  return t === 'string' || t === 'boolean' || (t === 'number' && Number.isFinite(value))
+    ? t
+    : undefined;
 }
 
 /** A value worth showing as a sample: a short string, a finite number or a boolean. */
 function sampleable(value: unknown): value is ContextScalar {
-  if (typeof value === 'string') {
-    return value.length > 0 && value.length <= CATALOG_LIMITS.sampleLength;
-  }
-  return typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value));
+  const t = typeOf(value);
+  return t === 'string'
+    ? (value as string).length > 0 && (value as string).length <= SAMPLE_LENGTH
+    : t !== undefined && t !== 'list';
 }
 
 interface Entry {
   types: number;
   sentTypes: number;
-  /** Distinct samples, oldest first, keyed by type and value. */
-  samples: Map<string, ContextScalar>;
+  /**
+   * Distinct samples, oldest first. Strict equality tells types apart
+   * (`"1"` is not `1`), and NaN is never sampled, so `includes` is enough.
+   */
+  samples: ContextScalar[];
   /** How many of `samples`, from the start, the server has. */
   sentSamples: number;
   private: boolean;
   sentPrivate: boolean;
-}
-
-/** What one report took from an entry, marked as sent once the server has it. */
-interface Mark {
-  entry: Entry;
-  types: number;
-  samples: number;
-  private: boolean;
 }
 
 /** A report waiting for the server's answer. */
@@ -188,72 +172,62 @@ export class ContextCatalog {
 
   /** Reads the kinds and attributes of a context evaluation would take; ignores anything else. */
   observe(context: unknown): void {
-    if (this.observed >= this.maxContexts) return;
-    if (!isEvaluableContext(context)) return;
+    if (this.observed >= this.maxContexts || !isEvaluableContext(context)) return;
     this.observed++;
-    if (!isMultiContext(context)) {
-      this.observeKind(DEFAULT_CONTEXT_KIND, context);
-      return;
-    }
-    for (const kind of Object.keys(context)) {
-      if (kind === 'kind') continue;
-      this.observeKind(kind, context[kind] as ContextAttributes);
+    for (const kind of contextKinds(context)) {
+      this.observeKind(kind, contextOfKind(context, kind) as ContextAttributes);
     }
   }
 
   private observeKind(kind: string, attributes: ContextAttributes): void {
     let entries = this.kinds.get(kind);
     if (entries === undefined) {
-      if (this.kinds.size >= CATALOG_LIMITS.kinds) {
+      if (this.kinds.size >= KINDS) {
         this.dropped++;
         return;
       }
-      entries = new Map();
+      entries = new Map<string, Entry>();
       this.kinds.set(kind, entries);
     }
     for (const name of Object.keys(attributes)) {
-      if (name === PRIVATE_ATTRIBUTES || name.length > LIMITS.attributeNameLength) continue;
       const value = attributes[name];
       const type = typeOf(value);
-      if (type === undefined) continue;
+      if (name === PRIVATE_ATTRIBUTES || name.length > LIMITS.attributeNameLength || !type) {
+        continue;
+      }
       let entry = entries.get(name);
       if (entry === undefined) {
-        if (entries.size >= CATALOG_LIMITS.attributesPerKind) {
+        if (entries.size >= LIMITS.contextAttributes) {
           this.dropped++;
           continue;
         }
         entry = {
           types: 0,
           sentTypes: 0,
-          samples: new Map(),
+          samples: [],
           sentSamples: 0,
           private: false,
           sentPrivate: false,
         };
         entries.set(name, entry);
       }
-      entry.types |= TYPE_BIT[type];
+      // One bit per type, in ATTRIBUTE_TYPES order.
+      entry.types |= 1 << ATTRIBUTE_TYPES.indexOf(type);
       if (entry.private) continue;
       if (isPrivateAttribute(attributes, name, this.privacy)) {
         entry.private = true;
-        entry.samples.clear();
+        entry.samples = [];
         entry.sentSamples = 0;
         continue;
       }
       // A key identifies one person or thing; a catalog has no use for a few of them.
       if (name === 'key') continue;
-      if (type === 'list') {
-        for (const item of value as ContextScalar[]) this.sample(entry, item);
-      } else {
-        this.sample(entry, value);
+      for (const item of type === 'list' ? (value as ContextScalar[]) : [value]) {
+        if (entry.samples.length < SAMPLES && sampleable(item) && !entry.samples.includes(item)) {
+          entry.samples.push(item);
+        }
       }
     }
-  }
-
-  private sample(entry: Entry, value: unknown): void {
-    if (entry.samples.size >= CATALOG_LIMITS.samplesPerAttribute || !sampleable(value)) return;
-    const id = `${typeof value}:${String(value)}`;
-    if (!entry.samples.has(id)) entry.samples.set(id, value);
   }
 
   /**
@@ -264,47 +238,46 @@ export class ContextCatalog {
    */
   report(): PendingReport | undefined {
     this.observed = 0;
-    const marks: Mark[] = [];
+    /** What the report took from each entry: its types, samples and private flag then. */
+    const marks: [Entry, number, number, boolean][] = [];
     const kinds: CatalogKind[] = [];
     // `{"kinds":[]}`, then each kind's `{"kind":"…","attributes":[]},`.
     let bytes = 12;
+    const encoder = new TextEncoder();
     fill: for (const [kind, entries] of this.kinds) {
       // Added to the report with its first attribute, so leaving the loop early loses nothing.
       const attributes: CatalogAttribute[] = [];
-      const header = 30 + kind.length;
       for (const [name, entry] of entries) {
-        if (marks.length >= CATALOG_LIMITS.attributesPerReport) break fill;
-        const fresh = entry.private ? !entry.sentPrivate : entry.samples.size > entry.sentSamples;
+        if (marks.length >= REPORT_ATTRIBUTES) break fill;
+        const fresh = entry.private ? !entry.sentPrivate : entry.samples.length > entry.sentSamples;
         if (!fresh && entry.types === entry.sentTypes) continue;
-        const a: CatalogAttribute = { name, types: typesOf(entry.types) };
+        const a: CatalogAttribute = {
+          name,
+          types: ATTRIBUTE_TYPES.filter((_, i) => (entry.types >> i) & 1),
+        };
         if (entry.private) a.private = true;
-        else if (entry.samples.size > entry.sentSamples) {
-          a.samples = [...entry.samples.values()].slice(entry.sentSamples);
-        }
-        const size = utf8Length(JSON.stringify(a)) + 1 + (attributes.length === 0 ? header : 0);
-        if (marks.length > 0 && bytes + size > CATALOG_LIMITS.reportBytes) break fill;
+        else if (fresh) a.samples = entry.samples.slice(entry.sentSamples);
+        // In UTF-8, escapes included; a lone surrogate becomes U+FFFD, 3 bytes, as it does here.
+        const size =
+          encoder.encode(JSON.stringify(a)).length +
+          1 +
+          (attributes.length === 0 ? 30 + encoder.encode(kind).length : 0);
+        if (marks.length > 0 && bytes + size > REPORT_BYTES) break fill;
         bytes += size;
         if (attributes.length === 0) kinds.push({ kind, attributes });
         attributes.push(a);
-        marks.push({
-          entry,
-          types: entry.types,
-          samples: entry.samples.size,
-          private: entry.private,
-        });
+        marks.push([entry, entry.types, entry.samples.length, entry.private]);
       }
     }
     if (kinds.length === 0) return undefined;
     return {
       report: { kinds },
       sent: () => {
-        for (const m of marks) {
-          m.entry.sentTypes |= m.types;
-          if (m.private) m.entry.sentPrivate = true;
+        for (const [entry, types, samples, wasPrivate] of marks) {
+          entry.sentTypes |= types;
+          if (wasPrivate) entry.sentPrivate = true;
           // Samples taken back since (the attribute turned private) are not counted.
-          else if (!m.entry.private) {
-            m.entry.sentSamples = Math.max(m.entry.sentSamples, m.samples);
-          }
+          else if (!entry.private) entry.sentSamples = Math.max(entry.sentSamples, samples);
         }
       },
     };
@@ -318,8 +291,7 @@ export class ContextCatalog {
   resend(): void {
     for (const entries of this.kinds.values()) {
       for (const entry of entries.values()) {
-        entry.sentTypes = 0;
-        entry.sentSamples = 0;
+        entry.sentTypes = entry.sentSamples = 0;
         entry.sentPrivate = false;
       }
     }

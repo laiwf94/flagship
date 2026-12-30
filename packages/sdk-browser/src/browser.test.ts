@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CatalogReport } from './catalog.js';
 import { canonicalJson, sha256Hex } from './checksum.js';
 import {
   BrowserClient,
@@ -62,11 +63,14 @@ function fakeServer(
   const events: unknown[] = [];
   const bodies: Record<string, unknown[]>[] = [];
   const heartbeats: { authorization: string | undefined; instances: Beat[] }[] = [];
+  const contexts: CatalogReport[] = [];
   const state: {
     eventsStatus: number;
     heartbeatStatus: number;
     heartbeatInterval: number | undefined;
-  } = { eventsStatus: 202, heartbeatStatus: 202, heartbeatInterval: 60 };
+    /** What catalog reports are answered with; a Retry-After of 30 s goes with 429. */
+    contextsStatus: number;
+  } = { eventsStatus: 202, heartbeatStatus: 202, heartbeatInterval: 60, contextsStatus: 202 };
   const pending: (() => void)[] = [];
   let hold = false;
   const calls = vi.fn(async (url: string, init?: RequestInit) => {
@@ -85,6 +89,18 @@ function fakeServer(
     return new Response(JSON.stringify(a), { status: 200 });
   });
   const route = async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/sdk/v1/contexts')) {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (headers['authorization'] !== 'Bearer fsc_test')
+        return new Response('{}', { status: 401 });
+      if (state.contextsStatus !== 202) {
+        const h: Record<string, string> =
+          state.contextsStatus === 429 ? { 'retry-after': '30' } : {};
+        return new Response('{}', { status: state.contextsStatus, headers: h });
+      }
+      contexts.push(JSON.parse(init?.body as string) as CatalogReport);
+      return new Response('{"accepted":1}', { status: 202 });
+    }
     if (!url.endsWith('/sdk/v1/heartbeat')) return calls(url, init);
     const headers = (init?.headers ?? {}) as Record<string, string>;
     const body = JSON.parse(init?.body as string) as { instances: Beat[] };
@@ -97,9 +113,10 @@ function fakeServer(
   };
   return {
     fetch: route as unknown as typeof fetch,
-    /** Every request but heartbeats. */
+    /** Every request but heartbeats and catalog reports. */
     calls,
     events,
+    contexts,
     bodies,
     heartbeats,
     state,
@@ -249,7 +266,11 @@ describe('BrowserClient', () => {
       return true;
     };
     d.close();
-    expect(beacons).toEqual(['https://flags.example/sdk/v1/events?key=fsc_test']);
+    // The catalog report the server never took goes too.
+    expect(beacons).toEqual([
+      'https://flags.example/sdk/v1/events?key=fsc_test',
+      'https://flags.example/sdk/v1/contexts?key=fsc_test',
+    ]);
   });
 
   it('sends a beacon when the page is hidden and on close', async () => {
@@ -268,17 +289,23 @@ describe('BrowserClient', () => {
     document.dispatchEvent(new Event('visibilitychange'));
     accept = true;
     document.dispatchEvent(new Event('visibilitychange'));
+    // A refused events beacon keeps the catalog report back too; then both go.
     await vi.waitFor(() => {
-      expect(sent).toHaveLength(2);
+      expect(sent).toHaveLength(3);
     });
+    expect(sent[1]?.url).toBe('https://flags.example/sdk/v1/events?key=fsc_test');
     expect(JSON.parse(sent[1]?.body ?? '')).toEqual({
       events: [{ flag: 'checkout', variant: 'on', count: 1 }],
+    });
+    expect(sent[2]?.url).toBe('https://flags.example/sdk/v1/contexts?key=fsc_test');
+    expect(JSON.parse(sent[2]?.body ?? '')).toEqual({
+      kinds: [{ kind: 'user', attributes: [{ name: 'key', types: ['string'] }] }],
     });
     c.close();
     c.close();
     expect(FakeEventSource.last?.closed).toBe(true);
     c.boolVariation('checkout', false);
-    expect(sent).toHaveLength(2);
+    expect(sent).toHaveLength(3);
   });
 
   const splitFlags = (variant: string): Flags => ({
@@ -475,8 +502,184 @@ describe('BrowserClient', () => {
     expect(await c.ready()).toBe(true);
     c.boolVariation('checkout', false);
     c.close();
-    expect(beacon).toHaveBeenCalledTimes(1);
+    // Events, and the context catalog.
+    expect(beacon).toHaveBeenCalledTimes(2);
     vi.unstubAllGlobals();
+  });
+});
+
+describe('the context catalog', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('reports the kinds and attributes of each context with the flush, private ones without values', async () => {
+    const server = fakeServer(() => ({ version: 1, flags: flags(true) }));
+    const c = make(server, {
+      context: {
+        kind: 'multi',
+        user: { key: 'u1', plan: 'pro', email: 'a@example.com', privateAttributes: ['email'] },
+        organization: { key: 'acme', seats: 250, phone: '555-0100' },
+      },
+      privateAttributes: ['phone'],
+    });
+    await c.ready();
+    await c.flush();
+    expect(server.contexts).toEqual([
+      {
+        kinds: [
+          {
+            kind: 'user',
+            attributes: [
+              { name: 'key', types: ['string'] },
+              { name: 'plan', types: ['string'], samples: ['pro'] },
+              { name: 'email', types: ['string'], private: true },
+            ],
+          },
+          {
+            kind: 'organization',
+            attributes: [
+              { name: 'key', types: ['string'] },
+              { name: 'seats', types: ['number'], samples: [250] },
+              { name: 'phone', types: ['string'], private: true },
+            ],
+          },
+        ],
+      },
+    ]);
+    for (const secret of ['a@example.com', '555-0100', 'u1', 'acme']) {
+      expect(JSON.stringify(server.contexts)).not.toContain(secret);
+    }
+    // Nothing new: no request.
+    await c.flush();
+    expect(server.contexts).toHaveLength(1);
+    await c.identify({ key: 'u2', plan: 'free', beta: true });
+    await c.flush();
+    expect(server.contexts[1]).toEqual({
+      kinds: [
+        {
+          kind: 'user',
+          attributes: [
+            { name: 'plan', types: ['string'], samples: ['free'] },
+            { name: 'beta', types: ['boolean'], samples: [true] },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('names attributes only with allAttributesPrivate, and sends nothing when off or offline', async () => {
+    const server = fakeServer(() => ({ version: 1, flags: flags(true) }));
+    const c = make(server, {
+      context: { key: 'u1', country: 'NZ' },
+      allAttributesPrivate: true,
+    });
+    await c.flush();
+    expect(server.contexts).toEqual([
+      {
+        kinds: [
+          {
+            kind: 'user',
+            attributes: [
+              { name: 'key', types: ['string'] },
+              { name: 'country', types: ['string'], private: true },
+            ],
+          },
+        ],
+      },
+    ]);
+    const off = make(server, { sendContextCatalog: false });
+    await off.flush();
+    const beacons: string[] = [];
+    const offline = new BrowserClient({
+      context: { key: 'u1', plan: 'pro' },
+      offline: {},
+      sendBeacon: (url) => beacons.push(url) > 0,
+    });
+    clients.push(offline);
+    await offline.flush();
+    offline.close();
+    expect(server.contexts).toHaveLength(1);
+    expect(beacons).toEqual([]);
+  });
+
+  it('keeps a report the server could not take, honouring Retry-After, and drops one it refuses', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const server = fakeServer(() => ({ version: 1, flags: flags(true) }));
+    const c = make(server, { context: { key: 'u1', plan: 'pro' } });
+    await c.ready();
+    server.state.contextsStatus = 429;
+    await c.flush();
+    // The server asked for 30 s: flushes before then send nothing.
+    server.state.contextsStatus = 202;
+    vi.advanceTimersByTime(29_000);
+    await c.flush();
+    expect(server.contexts).toEqual([]);
+    vi.advanceTimersByTime(1000);
+    server.state.contextsStatus = 503;
+    await c.flush();
+    expect(server.contexts).toEqual([]);
+    server.state.contextsStatus = 202;
+    const fetch = (c as unknown as { o: { fetch: typeof globalThis.fetch } }).o;
+    const real = fetch.fetch;
+    fetch.fetch = vi.fn(async () => {
+      throw new TypeError('offline');
+    });
+    await c.flush();
+    fetch.fetch = real;
+    await c.flush();
+    expect(server.contexts).toHaveLength(1);
+    expect(server.contexts[0]?.kinds[0]?.attributes).toHaveLength(2);
+    // A refusal would be refused again: the report counts as sent.
+    server.state.contextsStatus = 400;
+    await c.identify({ key: 'u2', region: 'eu' });
+    await c.flush();
+    server.state.contextsStatus = 202;
+    await c.flush();
+    expect(server.contexts).toHaveLength(1);
+  });
+
+  it('stops against a server without the endpoint, and offers everything again after a day', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const server = fakeServer(() => ({ version: 1, flags: flags(true) }));
+    const c = make(server, { context: { key: 'u1', plan: 'pro' } });
+    await c.ready();
+    await c.flush();
+    expect(server.contexts).toHaveLength(1);
+    vi.advanceTimersByTime(86_400_000);
+    await c.flush();
+    expect(server.contexts[1]).toEqual(server.contexts[0]);
+
+    const old = make(server, { context: { key: 'u1', plan: 'pro' } });
+    server.state.contextsStatus = 404;
+    await old.flush();
+    server.state.contextsStatus = 202;
+    await old.identify({ key: 'u2', region: 'eu' });
+    await old.flush();
+    const beacons: string[] = [];
+    (old as unknown as { o: { sendBeacon: (u: string) => boolean } }).o.sendBeacon = (u) =>
+      beacons.push(u) > 0;
+    old.close();
+    expect(server.contexts).toHaveLength(2);
+    expect(beacons).toEqual([]);
+  });
+
+  it('keeps a report the browser would not queue as a beacon', async () => {
+    const server = fakeServer(() => ({ version: 1, flags: flags(true) }));
+    const urls: string[] = [];
+    const c = make(server, {
+      context: { key: 'u1', plan: 'pro' },
+      sendBeacon: (url) => {
+        urls.push(url);
+        return !url.includes('/contexts');
+      },
+    });
+    await c.ready();
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(urls).toEqual(['https://flags.example/sdk/v1/contexts?key=fsc_test']);
+    await c.flush();
+    expect(server.contexts[0]?.kinds[0]?.attributes.map((a) => a.name)).toEqual(['key', 'plan']);
   });
 });
 

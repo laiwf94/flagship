@@ -1,5 +1,5 @@
-// `@flagship/core/evaluator`: evaluation, checksums and ruleset validation
-// with no dependency on zod, for SDKs where bundle size matters (the edge
+// `@flagship/core/evaluator`: evaluation, checksums, ruleset validation and
+// the context catalog with no dependency on zod, for SDKs where bundle size matters (the edge
 // SDK). evaluator.test.ts fails if anything reachable from here imports zod.
 
 export * from './limits.js';
@@ -17,6 +17,7 @@ export * from './window.js';
 export * from './regex.js';
 export * from './operators.js';
 export * from './evaluate.js';
+export * from './catalog.js';
 export type {
   AttributeClause,
   Clause,

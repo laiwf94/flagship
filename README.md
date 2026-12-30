@@ -53,7 +53,9 @@ SDKs report the kinds and attributes they evaluate, with their types and a few s
 so the rule builder can offer them. A kind lists attributes whose values must never leave the
 app in `privateAttributes` (`{ key: 'u-42', email: '…', privateAttributes: ['email'] }`), and
 an SDK can add names for every kind or make every attribute private: those are reported by
-name and type only.
+name and type only. The Node and edge SDKs report what they evaluate, the browser SDK the
+contexts it is given (by `sendBeacon` when the page is hidden), each with
+`sendContextCatalog: false` to turn it off.
 
 Percentage rollouts use consistent hashing. The same user gets the same variant on every
 server, and raising the percentage never moves anyone out. You can bucket by user, or by any
@@ -278,7 +280,7 @@ $ pnpm --filter @flagship/admin dev   # UI on :5173, proxying to a server on :80
 | ---------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@flagship/node`             | servers     | holds the ruleset, evaluates locally, SSE with resume, ETag polling fallback with verified deltas, exposure and `track()` batching; `parseWebhook()` checks a webhook's signature and age   |
 | `@flagship/node/openfeature` | OpenFeature | `OpenFeature.setProvider(new FlagshipProvider({ sdkKey, baseUrl }))`                                                                                                                        |
-| `@flagship/edge`             | edge        | Workers, Deno and other fetch-only runtimes; local evaluation, cold starts from a pluggable cache, events sent per request through `waitUntil`; 15 KB gzipped                               |
+| `@flagship/edge`             | edge        | Workers, Deno and other fetch-only runtimes; local evaluation, cold starts from a pluggable cache, events sent per request through `waitUntil`; 20.0 KB gzipped                             |
 | `@flagship/browser`          | web apps    | client key; the server evaluates the user's context and the SDK caches the values for synchronous reads; refetches when the version changes, getting only the values that changed, verified |
 | `@flagship/react`            | React       | `FlagshipProvider`, `useFlag`, `useFlagDetail` and `useFlags` over `@flagship/browser`; server-rendered pages hydrate from `@flagship/node` bootstrap values                                |
 | `sdk/go`                     | Go servers  | standard library only; evaluates locally, matching `@flagship/core` on every generated vector; SSE with resume, ETag polling with deltas, checksums, batched events                         |
@@ -288,7 +290,7 @@ $ pnpm --filter @flagship/admin dev   # UI on :5173, proxying to a server on :80
 
 ### Edge runtimes
 
-`@flagship/edge` needs only `fetch`, Web Streams and Web Crypto, and imports the evaluator from `@flagship/core/evaluator`, which leaves zod out: minified it is 44 KB, 15 KB gzipped. A test bundles it on every run and fails at 20 KB gzipped, and the conformance cases run through it under Deno and workerd as well as Node.
+`@flagship/edge` needs only `fetch`, Web Streams and Web Crypto, and imports the evaluator from `@flagship/core/evaluator`, which leaves zod out: minified it is 60.5 KB, 20,437 bytes gzipped. A test bundles it on every run and fails at 20 KB (20,480 bytes) gzipped, and the conformance cases run through it under Deno and workerd as well as Node.
 
 ```ts
 import { EdgeClient, webCache } from '@flagship/edge';

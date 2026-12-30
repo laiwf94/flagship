@@ -21,6 +21,7 @@ function server(answer: unknown) {
       sent.push(JSON.parse(init?.body as string) as Sent);
       return new Response('{}', { status: 202 });
     }
+    if (url.endsWith('/sdk/v1/contexts')) return new Response('{}', { status: 202 });
     await gate;
     return new Response(JSON.stringify(answer), { status: 200 });
   });

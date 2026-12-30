@@ -1,5 +1,6 @@
 import {
   canonicalContextKey,
+  ContextCatalog,
   RulesetDigest,
   applyRulesetDelta,
   evaluate,
@@ -27,6 +28,12 @@ export const SDK_VERSION = '0.1.0';
 
 /** Shortest and longest heartbeat interval the client keeps, whatever the server asks. */
 const HEARTBEAT_BOUNDS_MS = { min: 10_000, max: 3_600_000 };
+
+/** How often an isolate reports what is new in its context catalog, at most. */
+const CATALOG_MS = 60_000;
+
+/** How often the context catalog is offered whole again, so the server keeps what is in use. */
+const CATALOG_RESEND_MS = 86_400_000;
 
 export interface Logger {
   warn(message: string, meta?: Record<string, unknown>): void;
@@ -79,6 +86,22 @@ export interface EdgeOptions {
   sendHeartbeats?: boolean;
   /** How often heartbeats are sent until the server says otherwise (60 s). */
   heartbeatMs?: number;
+  /**
+   * Report the context kinds and attributes scopes evaluate, with their
+   * types and a few sample values, so the admin's rule builder can offer
+   * them (true). Private attributes are reported by name and type only.
+   * Like a heartbeat, a report rides on a request: a scope that ends at
+   * least a minute after the last report sends what is new through
+   * `waitUntil`.
+   */
+  sendContextCatalog?: boolean;
+  /**
+   * Attribute names whose values never leave the isolate, in every kind, on
+   * top of each context's own `privateAttributes` list. `key` is never private.
+   */
+  privateAttributes?: string[];
+  /** Make every attribute but `key` private: the catalog gets names and types only (false). */
+  allAttributesPrivate?: boolean;
   logger?: Logger;
   fetch?: typeof fetch;
   /** The clock, for tests. */
@@ -172,6 +195,12 @@ export function edgeRuntime(userAgent: unknown): string | undefined {
   return text === '' ? undefined : text;
 }
 
+/** The wait a 429 or 5xx answer's Retry-After asks for, or undefined when it names none. */
+function retryAfterMs(res: Response): number | undefined {
+  const seconds = Number(res.headers.get('retry-after'));
+  return seconds > 0 && Number.isFinite(seconds) ? seconds * 1000 : undefined;
+}
+
 /** An AbortSignal that fires after `ms` or when `parent` does, without AbortSignal.any. */
 function deadline(ms: number, parent: AbortSignal): { signal: AbortSignal; clear: () => void } {
   const controller = new AbortController();
@@ -251,6 +280,11 @@ export class EdgeClient {
   private beatAt = 0;
   private beating: Promise<void> | null = null;
   private heartbeatFailures = 0;
+  /** @internal What scopes evaluate, for the rule builder; undefined when not reported. */
+  catalog: ContextCatalog | undefined;
+  /** When the next context catalog report may go; 0 sends one with the first scope that ends. */
+  private catalogAt = 0;
+  private catalogResentAt: number;
   private readonly startedAt: number;
   private readonly o: ResolvedOptions;
   /** Full refetches forced because a ruleset or patch did not match its checksum. */
@@ -281,6 +315,9 @@ export class EdgeClient {
       maxSeenContexts: 10_000,
       sendHeartbeats: true,
       heartbeatMs: 60_000,
+      sendContextCatalog: true,
+      privateAttributes: [],
+      allAttributesPrivate: false,
       ...options,
       baseUrl: options.baseUrl.replace(/\/+$/, ''),
       cache: options.cache,
@@ -289,7 +326,13 @@ export class EdgeClient {
       now: options.now ?? Date.now,
     };
     this.carry = new EventBuffer(this.o.maxExposureKeys, this.o.maxEvents, this.o.now());
-    this.startedAt = this.o.now();
+    this.startedAt = this.catalogResentAt = this.o.now();
+    if (this.o.sendContextCatalog) {
+      this.catalog = new ContextCatalog({
+        privateAttributes: this.o.privateAttributes,
+        allAttributesPrivate: this.o.allAttributesPrivate,
+      });
+    }
   }
 
   get status(): Status {
@@ -795,19 +838,19 @@ export class EdgeClient {
       (globalThis as { navigator?: { userAgent?: unknown } }).navigator?.userAgent,
     );
     if (runtime !== undefined) instance['runtime'] = runtime;
-    const d = deadline(this.o.requestTimeoutMs, this.lifetime.signal);
     try {
-      const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/heartbeat`, {
-        method: 'POST',
-        headers: this.headers({ 'content-type': 'application/json' }),
-        body: JSON.stringify({ instances: [instance] }),
-        signal: d.signal,
-      });
-      if (!res.ok) {
-        await res.body?.cancel();
-        throw new Error(`heartbeat answered ${res.status}`);
-      }
-      const ms = heartbeatInterval(await res.json(), this.o.heartbeatMs);
+      const ms = await this.post(
+        'heartbeat',
+        { instances: [instance] },
+        async (res) => {
+          if (!res.ok) {
+            await res.body?.cancel();
+            throw new Error(`heartbeat answered ${res.status}`);
+          }
+          return heartbeatInterval(await res.json(), this.o.heartbeatMs);
+        },
+        this.lifetime.signal,
+      );
       this.beatAt = this.o.now() + ms;
       this.heartbeats++;
       this.heartbeatFailures = 0;
@@ -817,8 +860,74 @@ export class EdgeClient {
       if (this.heartbeatFailures++ === 0) {
         this.o.logger.warn('could not send heartbeat', { error: String(err) });
       }
+    }
+  }
+
+  /**
+   * POSTs `body` as JSON to `/sdk/v1/{path}` and hands the answer to `read`,
+   * all within requestTimeoutMs or until `parent` aborts. Events and catalog
+   * reports leave `parent` out, so one under way when the client closes
+   * still arrives.
+   */
+  private async post<T>(
+    path: string,
+    body: unknown,
+    read: (res: Response) => Promise<T>,
+    parent: AbortSignal = new AbortController().signal,
+  ): Promise<T> {
+    const d = deadline(this.o.requestTimeoutMs, parent);
+    try {
+      return await read(
+        await this.o.fetch(`${this.o.baseUrl}/sdk/v1/${path}`, {
+          method: 'POST',
+          headers: this.headers({ 'content-type': 'application/json' }),
+          body: JSON.stringify(body),
+          signal: d.signal,
+        }),
+      );
     } finally {
       d.clear();
+    }
+  }
+
+  /**
+   * @internal Sends what is new in the context catalog, at most once every
+   * CATALOG_MS. A report the server can't take now (429, 5xx, the network)
+   * stays pending for the next one; a server without the endpoint (404)
+   * turns reporting off.
+   */
+  async sendCatalog(): Promise<void> {
+    const catalog = this.catalog;
+    const now = this.o.now();
+    if (catalog === undefined || now < this.catalogAt || this.state === 'closed') return;
+    this.catalogAt = now + CATALOG_MS;
+    if (now - this.catalogResentAt >= CATALOG_RESEND_MS) {
+      catalog.resend();
+      this.catalogResentAt = now;
+    }
+    const pending = catalog.report();
+    if (pending === undefined) return;
+    try {
+      await this.post('contexts', pending.report, async (res) => {
+        await res.body?.cancel();
+        if (res.status === 404) {
+          this.catalog = undefined;
+          this.o.logger.warn('the server takes no context catalog; not reporting it');
+          return;
+        }
+        if (res.status === 429 || res.status >= 500) {
+          this.catalogAt = Math.max(this.catalogAt, now + (retryAfterMs(res) ?? 0));
+          throw new Error(`context catalog answered ${res.status}`);
+        }
+        // Any other refusal would refuse the same report again.
+        if (!res.ok)
+          this.o.logger.warn('server refused the context catalog', { status: res.status });
+        pending.sent();
+      });
+    } catch (err) {
+      this.o.logger.warn('could not send the context catalog; keeping it', {
+        error: String(err),
+      });
     }
   }
 
@@ -864,33 +973,25 @@ export class EdgeClient {
     const { batch, since } = this.carry.take(this.o.now());
     const requests = packEvents(batch);
     for (let i = 0; i < requests.length; i++) {
-      let retryAfterMs: number | undefined;
-      const d = deadline(this.o.requestTimeoutMs, new AbortController().signal);
+      let retryMs: number | undefined;
       try {
-        const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/events`, {
-          method: 'POST',
-          headers: this.headers({ 'content-type': 'application/json' }),
-          body: JSON.stringify(requests[i]),
-          signal: d.signal,
+        await this.post('events', requests[i], async (res) => {
+          await res.body?.cancel();
+          if (res.status === 429 || res.status >= 500) {
+            retryMs = retryAfterMs(res);
+            throw new Error(`events answered ${res.status}`);
+          }
+          // Another 4xx means the batch itself is wrong; sending it again won't help.
+          if (!res.ok) this.o.logger.warn('server refused events', { status: res.status });
         });
-        if (res.status === 429 || res.status >= 500) {
-          const header = Number(res.headers.get('retry-after'));
-          retryAfterMs = Number.isFinite(header) && header > 0 ? header * 1000 : undefined;
-          throw new Error(`events answered ${res.status}`);
-        }
-        // Another 4xx means the batch itself is wrong; sending it again won't help.
-        if (!res.ok) this.o.logger.warn('server refused events', { status: res.status });
-        await res.body?.cancel();
         this.sendFailures = 0;
       } catch (err) {
         this.sendFailures++;
         const backoff = Math.min(60_000, 1000 * 2 ** this.sendFailures);
-        this.retryAt = this.o.now() + (retryAfterMs ?? backoff);
+        this.retryAt = this.o.now() + (retryMs ?? backoff);
         this.o.logger.warn('could not send events; keeping them', { error: String(err) });
         for (const r of requests.slice(i)) this.carry.merge(r, since);
         return;
-      } finally {
-        d.clear();
       }
     }
   }
@@ -928,6 +1029,7 @@ export class FlagScope {
 
   /** Full evaluation result; `fallback` is returned on any error. */
   detail<T extends JsonValue>(flagKey: string, context: Context, fallback: T): Detail<T> {
+    this.client.catalog?.observe(context);
     if (this.ruleset === undefined) {
       return { value: fallback, reason: 'ERROR', errorCode: 'PROVIDER_NOT_READY' };
     }
@@ -998,6 +1100,7 @@ export class FlagScope {
    */
   track(event: string, context: Context, value?: number): boolean {
     const o = this.client.options;
+    this.client.catalog?.observe(context);
     const key = canonicalContextKey(context);
     if (!isKey(event) || !validContextKey(key)) {
       o.logger.warn('track() ignored an invalid event', { event });
@@ -1017,9 +1120,15 @@ export class FlagScope {
     return this.buffer.conversion(c);
   }
 
-  /** Sends what this scope has collected so far; resolves once it is sent or kept for later. */
+  /**
+   * Sends what this scope has collected so far, and what is new in the
+   * context catalog when a report is due; resolves once it is sent or kept
+   * for later.
+   */
   flush(): Promise<void> {
-    this.sending = this.sending.then(() => this.client.send(this.buffer));
+    this.sending = this.sending
+      .then(() => this.client.send(this.buffer))
+      .then(() => this.client.sendCatalog());
     return this.sending;
   }
 

@@ -1,3 +1,4 @@
+import { ContextCatalog } from './catalog.js';
 import { canonicalJson, sha256Hex } from './checksum.js';
 
 /** This SDK's version, sent in heartbeats. */
@@ -5,6 +6,9 @@ export const SDK_VERSION = '0.1.0';
 
 /** Shortest and longest heartbeat interval the client keeps, whatever the server asks. */
 const HEARTBEAT_BOUNDS_MS = { min: 10_000, max: 3_600_000 };
+
+/** How often the context catalog is offered whole again, so the server keeps what is in use. */
+const CATALOG_RESEND_MS = 86_400_000;
 
 /** Attributes of one kind of context. `key` identifies it within its kind. */
 export type ContextAttributes = { key: string } & Record<
@@ -109,6 +113,23 @@ export interface BrowserClientOptions {
   sendHeartbeats?: boolean;
   /** How often heartbeats are sent until the server says otherwise (60 s). */
   heartbeatMs?: number;
+  /**
+   * Report the context kinds and attributes this page's contexts have, with
+   * their types and a few sample values, so the admin's rule builder can
+   * offer them (true). Private attributes are reported by name and type
+   * only. Sent with the events flush, by sendBeacon when the page is hidden,
+   * and only what the server has not been told. Offline clients never send it.
+   */
+  sendContextCatalog?: boolean;
+  /**
+   * Attribute names whose values are never reported, in every kind, on top
+   * of each context's own `privateAttributes` list. `key` is never private.
+   * Evaluation requests still carry the whole context: the server needs it
+   * to evaluate, and keeps none of it.
+   */
+  privateAttributes?: string[];
+  /** Make every attribute but `key` private: the catalog gets names and types only (false). */
+  allAttributesPrivate?: boolean;
   fetch?: typeof fetch;
   EventSource?: typeof EventSource;
   sendBeacon?: (url: string, data: Blob) => boolean;
@@ -146,6 +167,10 @@ export class BrowserClient {
   private seen = new Set<string>();
   private conversions: Conversion[] = [];
   private closed = false;
+  /** What this page's contexts hold, for the rule builder; undefined when not reported. */
+  private catalog: ContextCatalog | undefined;
+  private catalogResentAt = Date.now();
+  private catalogRetryAt = 0;
   private readonly o: Required<
     Omit<
       BrowserClientOptions,
@@ -222,6 +247,9 @@ export class BrowserClient {
       retryMs: { initial: 1000, max: 30_000 },
       sendHeartbeats: true,
       heartbeatMs: 60_000,
+      sendContextCatalog: true,
+      privateAttributes: [],
+      allAttributesPrivate: false,
       fetch: globalThis.fetch.bind(globalThis),
       warn: () => undefined,
       ...options,
@@ -257,6 +285,13 @@ export class BrowserClient {
         this.loaded = true;
       }
     }
+    if (this.o.sendContextCatalog) {
+      this.catalog = new ContextCatalog({
+        privateAttributes: this.o.privateAttributes,
+        allAttributesPrivate: this.o.allAttributesPrivate,
+      });
+      this.catalog.observe(this.context);
+    }
     void this.refresh();
     if (this.o.streaming && this.o.EventSource !== undefined) this.listen(this.o.EventSource);
     // Conversions are sent even with sendExposures off, so the timer always runs.
@@ -285,6 +320,7 @@ export class BrowserClient {
   /** Switches to another user and loads their values. Responses for the old one are ignored. */
   async identify(context: Context): Promise<void> {
     this.context = context;
+    this.catalog?.observe(context);
     if (!this.offline) await this.refresh();
   }
 
@@ -612,9 +648,68 @@ export class BrowserClient {
     }
   }
 
-  /** Sends pending exposure counts, first exposures and conversions. Does nothing offline. */
+  /**
+   * Sends pending exposure counts, first exposures and conversions, and what
+   * is new in the context catalog. Does nothing offline.
+   */
   async flush(): Promise<void> {
     if (this.offline) return;
+    await this.flushEvents();
+    await this.sendCatalog();
+  }
+
+  /**
+   * The catalog report due now, if any: it offers everything again once a
+   * day, so the server keeps seeing the attributes still in use.
+   */
+  private catalogReport() {
+    const catalog = this.catalog;
+    if (catalog === undefined) return undefined;
+    if (Date.now() - this.catalogResentAt >= CATALOG_RESEND_MS) {
+      catalog.resend();
+      this.catalogResentAt = Date.now();
+    }
+    return catalog.report();
+  }
+
+  /**
+   * Sends the kinds and attributes seen since the last report the server
+   * took. A report it can't take now (429 with Retry-After, 5xx, the
+   * network) stays pending for the next flush; a server without the endpoint
+   * (404) turns reporting off.
+   */
+  private async sendCatalog(): Promise<void> {
+    if (Date.now() < this.catalogRetryAt) return;
+    const pending = this.catalogReport();
+    if (pending === undefined) return;
+    try {
+      const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/contexts`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${this.o.clientKey}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(pending.report),
+        keepalive: true,
+      });
+      if (res.status === 404) {
+        this.catalog = undefined;
+        return;
+      }
+      if (res.status === 429 || res.status >= 500) {
+        const seconds = Number(res.headers.get('retry-after'));
+        if (seconds > 0 && Number.isFinite(seconds))
+          this.catalogRetryAt = Date.now() + seconds * 1000;
+        return;
+      }
+      // Any other refusal would refuse the same report again.
+      pending.sent();
+    } catch {
+      // Offline or server down: the report goes with a later flush.
+    }
+  }
+
+  private async flushEvents(): Promise<void> {
     const requests = packEvents(this.take(), 200_000);
     for (let i = 0; i < requests.length; i++) {
       try {
@@ -646,15 +741,21 @@ export class BrowserClient {
    */
   private beacon(): void {
     if (this.o.sendBeacon === undefined || this.offline) return;
+    const key = `?key=${encodeURIComponent(this.o.clientKey)}`;
     const requests = packEvents(this.take(), 60_000);
-    const url = `${this.o.baseUrl}/sdk/v1/events?key=${encodeURIComponent(this.o.clientKey)}`;
     for (let i = 0; i < requests.length; i++) {
       const body = new Blob([JSON.stringify(requests[i])], { type: 'text/plain' });
-      if (!this.o.sendBeacon(url, body)) {
+      if (!this.o.sendBeacon(`${this.o.baseUrl}/sdk/v1/events${key}`, body)) {
         for (const r of requests.slice(i)) this.putBack(r);
         return;
       }
     }
+    // A beacon has no answer: one the browser queued counts as sent, one it
+    // refused (too large, or the queue full) stays pending.
+    const pending = Date.now() < this.catalogRetryAt ? undefined : this.catalogReport();
+    if (pending === undefined) return;
+    const body = new Blob([JSON.stringify(pending.report)], { type: 'text/plain' });
+    if (this.o.sendBeacon(`${this.o.baseUrl}/sdk/v1/contexts${key}`, body)) pending.sent();
   }
 
   private scheduleHeartbeat(delayMs: number): void {

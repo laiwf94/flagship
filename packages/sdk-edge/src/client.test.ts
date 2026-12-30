@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { Context } from '@flagship/core/evaluator';
 import { Ctx, FakeServer, KEY, flag, ruleset, split, until, urlOf } from '../test/fake.js';
 import { memoryCache, type RulesetCache } from './cache.js';
 import {
@@ -1025,6 +1026,231 @@ describe('heartbeats', () => {
       readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'),
     ) as { version: string };
     expect(SDK_VERSION).toBe(pkg.version);
+  });
+});
+
+describe('the context catalog', () => {
+  /** Runs one request that evaluates `contexts` and waits for what it sent. */
+  async function request(c: EdgeClient, ...contexts: Context[]): Promise<void> {
+    const ctx = new Ctx();
+    await c.run(ctx, (flags) => {
+      for (const context of contexts) flags.boolVariation('checkout', context, false);
+    });
+    await ctx.settle();
+  }
+
+  it('reports the kinds and attributes a request evaluated when it ends, private ones without values', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { privateAttributes: ['phone'] });
+    await request(
+      c,
+      {
+        kind: 'multi',
+        user: { key: 'u1', plan: 'pro', email: 'a@example.com', privateAttributes: ['email'] },
+        organization: { key: 'acme', seats: 250, tags: ['beta', 'eu'] },
+      },
+      { key: 'u2', plan: 'free', phone: '555-0100' },
+    );
+    expect(server.contexts).toEqual([
+      {
+        kinds: [
+          {
+            kind: 'user',
+            attributes: [
+              { name: 'key', types: ['string'] },
+              { name: 'plan', types: ['string'], samples: ['pro', 'free'] },
+              { name: 'email', types: ['string'], private: true },
+              { name: 'phone', types: ['string'], private: true },
+            ],
+          },
+          {
+            kind: 'organization',
+            attributes: [
+              { name: 'key', types: ['string'] },
+              { name: 'seats', types: ['number'], samples: [250] },
+              { name: 'tags', types: ['list'], samples: ['beta', 'eu'] },
+            ],
+          },
+        ],
+      },
+    ]);
+    const sent = JSON.stringify(server.contexts);
+    for (const secret of ['a@example.com', '555-0100', 'u1', 'acme']) {
+      expect(sent).not.toContain(secret);
+    }
+    const report = server.requests.find((r) => r.path === '/sdk/v1/contexts');
+    expect(report?.headers.get('authorization')).toBe(`Bearer ${KEY}`);
+    expect(report?.headers.get('content-type')).toBe('application/json');
+  });
+
+  it('makes every attribute private with allAttributesPrivate, and reads contexts track() gets', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { allAttributesPrivate: true });
+    const ctx = new Ctx();
+    await c.run(ctx, (flags) => {
+      flags.track('purchase', { key: 'u1', country: 'NZ' });
+    });
+    await ctx.settle();
+    expect(server.contexts).toEqual([
+      {
+        kinds: [
+          {
+            kind: 'user',
+            attributes: [
+              { name: 'key', types: ['string'] },
+              { name: 'country', types: ['string'], private: true },
+            ],
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('sends what is new at most once a minute, and everything again after a day', async () => {
+    const t = clock();
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, { now: t.now, maxAgeMs: 86_400_000 * 2, sendHeartbeats: false });
+    await request(c, { key: 'u1', plan: 'pro' });
+    expect(server.contexts).toHaveLength(1);
+    // Within the minute nothing goes, however much is new.
+    t.advance(59_999);
+    await request(c, { key: 'u2', plan: 'free', beta: true });
+    expect(server.contexts).toHaveLength(1);
+    t.advance(1);
+    await request(c);
+    expect(server.contexts.at(-1)).toEqual({
+      kinds: [
+        {
+          kind: 'user',
+          attributes: [
+            { name: 'plan', types: ['string'], samples: ['free'] },
+            { name: 'beta', types: ['boolean'], samples: [true] },
+          ],
+        },
+      ],
+    });
+    // Nothing new: no request at all.
+    t.advance(60_000);
+    await request(c, { key: 'u3', plan: 'pro' });
+    expect(server.contexts).toHaveLength(2);
+    expect(server.count('/sdk/v1/contexts')).toBe(2);
+    t.advance(86_400_000);
+    await request(c);
+    expect(server.contexts.at(-1)?.kinds[0]?.attributes).toEqual([
+      { name: 'key', types: ['string'] },
+      { name: 'plan', types: ['string'], samples: ['pro', 'free'] },
+      { name: 'beta', types: ['boolean'], samples: [true] },
+    ]);
+  });
+
+  it('keeps a report the server could not take, honouring Retry-After, and drops one it refuses', async () => {
+    const t = clock();
+    const warnings: string[] = [];
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, {
+      now: t.now,
+      maxAgeMs: 86_400_000,
+      sendHeartbeats: false,
+      logger: { warn: (m) => warnings.push(m), error: () => undefined },
+    });
+    server.contextsStatus.push({ status: 429, retryAfter: '120' });
+    await request(c, { key: 'u1', plan: 'pro' });
+    expect(server.count('/sdk/v1/contexts')).toBe(1);
+    expect(warnings).toContain('could not send the context catalog; keeping it');
+    // The server asked for two minutes, not the usual one.
+    t.advance(60_000);
+    await request(c);
+    expect(server.count('/sdk/v1/contexts')).toBe(1);
+    t.advance(60_000);
+    server.contextsStatus.push({ status: 503 });
+    await request(c);
+    expect(server.count('/sdk/v1/contexts')).toBe(2);
+    t.advance(60_000);
+    await request(c);
+    expect(server.contexts).toEqual([
+      {
+        kinds: [
+          {
+            kind: 'user',
+            attributes: [
+              { name: 'key', types: ['string'] },
+              { name: 'plan', types: ['string'], samples: ['pro'] },
+            ],
+          },
+        ],
+      },
+    ]);
+    // A refusal would be refused again: the report is dropped, not retried.
+    server.contextsStatus.push({ status: 400 });
+    t.advance(60_000);
+    await request(c, { key: 'u2', region: 'eu' });
+    expect(warnings).toContain('server refused the context catalog');
+    t.advance(60_000);
+    await request(c);
+    expect(server.count('/sdk/v1/contexts')).toBe(4);
+    expect(server.contexts).toHaveLength(1);
+  });
+
+  it('keeps a report through a network error', async () => {
+    const t = clock();
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    let fail = true;
+    const c = client(server, {
+      now: t.now,
+      maxAgeMs: 86_400_000,
+      sendHeartbeats: false,
+      fetch: (input, init) =>
+        fail && urlOf(input).endsWith('/sdk/v1/contexts')
+          ? Promise.reject(new TypeError('fetch failed'))
+          : server.fetch(input, init),
+    });
+    await request(c, { key: 'u1', plan: 'pro' });
+    fail = false;
+    t.advance(60_000);
+    await request(c);
+    expect(server.contexts).toHaveLength(1);
+    expect(server.contexts[0]?.kinds[0]?.attributes).toHaveLength(2);
+  });
+
+  it('stops for good against a server without the endpoint', async () => {
+    const t = clock();
+    const warnings: string[] = [];
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const c = client(server, {
+      now: t.now,
+      maxAgeMs: 86_400_000,
+      sendHeartbeats: false,
+      logger: { warn: (m) => warnings.push(m), error: () => undefined },
+    });
+    server.contextsStatus.push({ status: 404 });
+    await request(c, { key: 'u1', plan: 'pro' });
+    t.advance(120_000);
+    await request(c, { key: 'u2', region: 'eu' });
+    expect(server.count('/sdk/v1/contexts')).toBe(1);
+    expect(warnings).toEqual(['the server takes no context catalog; not reporting it']);
+    expect(c.catalog).toBeUndefined();
+  });
+
+  it('sends nothing when turned off or once closed', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    const off = client(server, { sendContextCatalog: false });
+    await request(off, { key: 'u1', plan: 'pro' });
+    expect(off.catalog).toBeUndefined();
+
+    const closed = client(server);
+    const flags = await closed.scope();
+    flags.boolVariation('checkout', { key: 'u1', plan: 'pro' }, false);
+    await closed.close();
+    await flags.flush();
+    expect(server.count('/sdk/v1/contexts')).toBe(0);
+  });
+
+  it('still reads contexts while the ruleset is missing', async () => {
+    const server = new FakeServer(ruleset([flag('checkout')]));
+    server.down = true;
+    const c = client(server, { sendHeartbeats: false });
+    await request(c, { key: 'u1', plan: 'pro' });
+    expect(server.contexts[0]?.kinds[0]?.attributes.map((a) => a.name)).toEqual(['key', 'plan']);
   });
 });
 

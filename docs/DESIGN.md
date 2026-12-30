@@ -168,8 +168,8 @@ new FlagshipClient({ sdkKey, baseUrl, privateAttributes: ['phone'] }); // or all
 - Evaluation requests from the browser SDK still carry the whole context: the server needs
   the attributes to evaluate, and it keeps none of them.
 
-**Collecting.** `ContextCatalog` in `packages/core/src/catalog.ts` has no zod, so the edge SDK
-can carry it. `observe(context)` runs on evaluations, `track()` and `bootstrap()`, but reads
+**Collecting.** `ContextCatalog` in `packages/core/src/catalog.ts` has no zod, so
+`@flagship/core/evaluator` exports it and the edge SDK carries it. `observe(context)` runs on evaluations, `track()` and `bootstrap()`, but reads
 at most 100 contexts between two reports, so a busy service spends nothing measurable on it;
 what it misses one round it sees in the next. It holds at most 20 kinds and 100 attributes
 per kind, five samples each, and counts what the bounds leave out (`dropped`). It remembers
@@ -179,8 +179,30 @@ of JSON (counted in UTF-8, escapes included), half the server's 256 KiB body lim
 rest wait for the next one. Once a day an SDK offers everything again, so the server can tell
 what is still in use.
 
-**Sending.** The Node SDK sends a report with each events flush (every 10 s) to
-`POST /sdk/v1/contexts`, with a server or client key (`?key=` too, like events):
+**Sending.** Every SDK sends reports to `POST /sdk/v1/contexts`, with a server or client key
+(`?key=` too, like events):
+
+- The **Node SDK** observes contexts on evaluations, `track()` and `bootstrap()`, and sends a
+  report with each events flush (every 10 s).
+- The **edge SDK** observes contexts on a scope's evaluations and `track()`. An isolate has no
+  timer it can trust, so a report rides on a request, as heartbeats do: a scope that ends at
+  least a minute after the last report sends what is new through `waitUntil`, along with its
+  events. The catalog costs the bundle 1,071 bytes gzipped, from 19,366 to 20,437 bytes of
+  its 20,480-byte budget. To fit, `ContextCatalog` was rewritten without changing what it
+  reports: samples are an array compared by strict equality rather than a map keyed by type
+  and value, report sizes are counted with `TextEncoder`, the limits are plain constants a
+  bundler inlines, and the edge client's three POSTs (heartbeats, events, catalog) share one
+  helper.
+- The **browser SDK** has one context at a time, so it observes the context it is created
+  with and each one `identify()` is given. Reports go with the events flush, and by
+  `sendBeacon` (as `text/plain`, with the key in the query string) when the page is hidden or
+  the client closes. A beacon has no answer: one the browser queued counts as sent, one it
+  refused stays pending. The browser SDK has no dependencies, so `catalog.ts` there repeats
+  the collector, and a property test drives it and the core one through the same random
+  contexts, reports, deliveries and resends, failing on the first report that differs.
+- The **Go SDK** does not report yet.
+
+A report looks like this:
 
 ```json
 {
@@ -200,8 +222,10 @@ what is still in use.
 The server answers `202 {"accepted": n}`. A report it can't take now (`429` with `Retry-After`,
 `5xx`, the network) stays pending and goes with the next flush; one it refuses otherwise
 would be refused again, so it is dropped with a warning. A server without the endpoint
-(`404`) turns reporting off for the client's life. `sendContextCatalog: false` turns it off,
-and offline clients never send. The relay checks a report against the server's schema
+(`404`) turns reporting off for the client's life. The edge SDK waits at least the
+`Retry-After` of a `429` or `5xx` before its next report; the Node and browser SDKs send no
+report until then. `sendContextCatalog: false` turns reporting off in every SDK, and offline
+clients never send. The relay checks a report against the server's schema
 (`catalogReportSchema`, shared from `@flagship/core`) and passes it on under the SDK's key,
 answering `503` while the upstream is unreachable; it buffers nothing, since the SDK keeps
 the report.
@@ -1030,7 +1054,7 @@ generated rulesets, on thousands of randomly mutated ones (deleted, renamed, ret
 repeated fields, and values on or just past every limit) and at each size limit. Records
 skip a `__proto__` entry the way zod's do. `evaluator.test.ts` walks the import graph from
 the entry and fails if any module it reaches imports zod at run time. The SDK bundles to
-44 KB minified, 15 KB gzipped.
+60.5 KB minified, 20,437 bytes gzipped.
 
 **Where a cold isolate gets its ruleset.** Memory, then the `RulesetCache` it was given,
 then the server. Adapters cover the web Cache API (`caches.default` in Workers, `caches.open`
@@ -1086,8 +1110,10 @@ comparison without Node imports, so the bundle can use them.
 
 **A size budget that fails the build.** `size.test.ts` bundles `src/index.ts` the way an
 application would (minified, platform-neutral, every dependency inlined) and fails if the
-result is over 20 KB gzipped, still imports anything, or contains zod. Today it is 44.3 KB
-minified and 15.1 KB gzipped.
+result is over 20 KB (20,480 bytes) gzipped, still imports anything, or contains zod. Today
+it is 60.5 KB minified and 20,437 bytes gzipped, 43 bytes under: the next feature the edge
+SDK takes on has to pay for itself in bytes, or the budget has to be argued for again in the
+roadmap.
 
 ## The Go server SDK
 

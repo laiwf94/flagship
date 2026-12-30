@@ -88,6 +88,10 @@ export class FakeServer {
   readonly events: Record<string, unknown>[] = [];
   /** The instances of every heartbeat received. */
   readonly heartbeats: Record<string, unknown>[] = [];
+  /** Every context catalog report received. */
+  readonly contexts: { kinds: { kind: string; attributes: Record<string, unknown>[] }[] }[] = [];
+  /** Status the next catalog reports answer with instead of 202; 404 plays an older server. */
+  contextsStatus: { status: number; retryAfter?: string }[] = [];
   /** Status heartbeats answer with instead of 202. */
   heartbeatStatus = 202;
   /** The interval heartbeat answers ask for; undefined leaves it out. */
@@ -169,6 +173,8 @@ export class FakeServer {
         return this.answerEvents(init);
       case '/sdk/v1/heartbeat':
         return this.answerHeartbeat(init);
+      case '/sdk/v1/contexts':
+        return this.answerContexts(init);
       case '/sdk/v1/stream':
         return this.answerStream(headers, init?.signal ?? undefined);
       default:
@@ -225,6 +231,17 @@ export class FakeServer {
       if (next.retryAfter !== undefined) h['retry-after'] = next.retryAfter;
       return new Response('{}', { status: next.status, headers: h });
     }
+    return new Response('{"accepted":1}', { status: 202 });
+  }
+
+  private answerContexts(init: RequestInit | undefined): Response {
+    const next = this.contextsStatus.shift();
+    if (next !== undefined) {
+      const h: Record<string, string> = {};
+      if (next.retryAfter !== undefined) h['retry-after'] = next.retryAfter;
+      return new Response('{}', { status: next.status, headers: h });
+    }
+    this.contexts.push(JSON.parse(init?.body as string) as FakeServer['contexts'][number]);
     return new Response('{"accepted":1}', { status: 202 });
   }
 
