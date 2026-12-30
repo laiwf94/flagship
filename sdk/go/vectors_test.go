@@ -88,6 +88,18 @@ type vectors struct {
 		Context any
 		Key     *string
 	}
+	Catalogs []struct {
+		PrivateAttributes    []string
+		AllAttributesPrivate bool
+		MaxContexts          int
+		Steps                []struct {
+			Op      string
+			Context any
+		}
+		Reports []*string
+		Dropped int64
+		Size    int
+	}
 }
 
 // mismatches stops a subtest after a screenful of differences.
@@ -291,6 +303,67 @@ func TestVectors(t *testing.T) {
 					got.ErrorCode != w.ErrorCode || got.Message != w.Message || !reflect.DeepEqual(got.Value, w.Value) {
 					m.report("%s for %v\n got %+v\nwant %+v", c.Flag, c.Context, got, w)
 				}
+			}
+		}
+	})
+
+	t.Run("catalogs", func(t *testing.T) {
+		m := &mismatches{t: t}
+		for n, c := range v.Catalogs {
+			cat := newContextCatalog(c.PrivateAttributes, c.AllAttributesPrivate, c.MaxContexts)
+			var got []*string
+			var held *pendingCatalog
+			for _, step := range c.Steps {
+				switch step.Op {
+				case "observe":
+					ctx, _ := step.Context.(map[string]any)
+					cat.observe(Context(ctx))
+				case "resend":
+					cat.resend()
+				case "release":
+					if held != nil {
+						held.sent()
+					}
+					held = nil
+				default:
+					p := cat.report()
+					if p == nil {
+						got = append(got, nil)
+					} else {
+						text := string(p.report.encode())
+						got = append(got, &text)
+					}
+					if step.Op == "report" && p != nil {
+						p.sent()
+					}
+					if step.Op == "hold" {
+						held = p
+					}
+				}
+			}
+			if len(got) != len(c.Reports) {
+				m.report("scenario %d: %d reports, want %d", n, len(got), len(c.Reports))
+				continue
+			}
+			for i := range got {
+				if (got[i] == nil) != (c.Reports[i] == nil) || (got[i] != nil && *got[i] != *c.Reports[i]) {
+					g, w := "nil", "nil"
+					if got[i] != nil {
+						g = *got[i]
+					}
+					if c.Reports[i] != nil {
+						w = *c.Reports[i]
+					}
+					d := 0
+					for d < len(g) && d < len(w) && g[d] == w[d] {
+						d++
+					}
+					m.report("scenario %d report %d differs at byte %d of %d and %d\n got %.600s\nwant %.600s", n, i, d, len(g), len(w), g[max(0, d-100):], w[max(0, d-100):])
+					break
+				}
+			}
+			if cat.dropped != c.Dropped || cat.size() != c.Size {
+				m.report("scenario %d: dropped %d size %d, want %d and %d", n, cat.dropped, cat.size(), c.Dropped, c.Size)
 			}
 		}
 	})

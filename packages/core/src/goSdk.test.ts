@@ -2,8 +2,8 @@
 // generators produce vectors from the TypeScript implementation: MurmurHash3
 // and buckets, JavaScript number formatting, semver parsing and ordering,
 // regex compile errors and matches, validation issues on generated and
-// mutated JSON, and evaluations of generated rulesets for generated
-// contexts. The Go tests (sdk/go/vectors_test.go) must reproduce every one
+// mutated JSON, evaluations of generated rulesets for generated contexts,
+// and context catalog reports for generated steps. The Go tests (sdk/go/vectors_test.go) must reproduce every one
 // exactly, including issue paths, messages and their order.
 
 import { spawnSync } from 'node:child_process';
@@ -16,6 +16,7 @@ import { rulesetArb, timestampArb, windowArb } from '../test/arbitraries.js';
 import { booleanFlag, ruleset, segment } from '../test/fixtures.js';
 import { mutate, mutation, type Json } from '../test/mutations.js';
 import { bucketOf } from './bucket.js';
+import { CATALOG_LIMITS, ContextCatalog, type PendingReport } from './catalog.js';
 import { evaluate } from './evaluate.js';
 import { canonicalContextKey } from './context.js';
 import { murmur3 } from './hash.js';
@@ -655,6 +656,204 @@ function evaluationVectors() {
   });
 }
 
+/**
+ * Rebuilds objects with their keys in code point order, which is UTF-8 byte
+ * order. A Go map has no order, so the Go catalog reads a context's kinds and
+ * attributes sorted; the TypeScript one reads them in insertion order, and
+ * with sorted keys the two agree.
+ */
+function sortKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeys);
+  if (!isRecord(value)) return value;
+  const keys = Object.keys(value).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  return Object.fromEntries(keys.map((k) => [k, sortKeys(value[k])]));
+}
+
+/** Not an array index, which Object.keys would put first whatever the order. */
+const catalogName = (s: string) => !/^\d+$/.test(s) && s !== '__proto__';
+
+const catalogNames = fc.oneof(
+  {
+    weight: 4,
+    arbitrary: fc.constantFrom(
+      'plan',
+      'email',
+      'country',
+      'groups',
+      'seats',
+      'beta',
+      'kind',
+      'privateAttributes',
+      'é-name',
+      'x.y',
+      'a'.repeat(64),
+      'a'.repeat(65),
+      '😀'.repeat(32),
+      '😀'.repeat(33),
+    ),
+  },
+  { weight: 1, arbitrary: fc.string({ unit: 'grapheme', minLength: 1, maxLength: 66 }) },
+);
+
+const catalogScalar = fc.oneof(
+  fc.constantFrom('pro', 'free', 'de', '', 'x'.repeat(64), 'x'.repeat(65), '\u0001"\\\n'),
+  fc.string({ unit: 'grapheme', maxLength: 70 }),
+  fc.integer({ min: -5, max: 5 }),
+  fc.double({ noNaN: true, noDefaultInfinity: true }),
+  fc.constantFrom(1e21, 0.1, 1e-7, 2 ** 53, -1.5),
+  fc.boolean(),
+);
+
+const catalogValue = fc.oneof(
+  { weight: 6, arbitrary: catalogScalar },
+  { weight: 2, arbitrary: fc.array(fc.oneof(catalogScalar, fc.constant(null)), { maxLength: 8 }) },
+  { weight: 1, arbitrary: fc.constantFrom(null, { nested: 1 }, [[1]], [{ a: 1 }]) },
+);
+
+const catalogAttributes = fc
+  .tuple(
+    fc.dictionary(catalogNames.filter(catalogName), catalogValue, { maxKeys: 8 }),
+    fc.oneof(
+      { weight: 8, arbitrary: fc.constantFrom('u1', 'u2', 'acme', 'd-1') },
+      { weight: 1, arbitrary: fc.constantFrom('', 7, null) },
+    ),
+    fc.option(
+      fc.oneof(
+        fc.array(fc.oneof(catalogNames, fc.constant('key')), { maxLength: 3 }),
+        fc.constant('plan'),
+      ),
+      { freq: 4 },
+    ),
+  )
+  .map(([attrs, key, priv]) => ({
+    ...attrs,
+    key,
+    ...(priv === null ? {} : { privateAttributes: priv }),
+  }));
+
+const catalogKindName = fc.constantFrom('user', 'organization', 'device', 'k0', 'k1', 'Bad');
+
+const catalogContext = fc.oneof(
+  { weight: 3, arbitrary: catalogAttributes },
+  {
+    weight: 3,
+    arbitrary: fc
+      .dictionary(catalogKindName, catalogAttributes, { minKeys: 1, maxKeys: 4 })
+      .map((kinds) => ({ ...kinds, kind: 'multi' })),
+  },
+  { weight: 1, arbitrary: fc.constantFrom(null, 'u1', { kind: 'multi' }, { plan: 'pro' }) },
+);
+
+type CatalogStep =
+  { op: 'observe'; context: unknown } | { op: 'report' | 'offer' | 'hold' | 'release' | 'resend' };
+
+const catalogStep: fc.Arbitrary<CatalogStep> = fc
+  .oneof(
+    {
+      weight: 8,
+      arbitrary: catalogContext.map((c) => ({
+        op: 'observe' as const,
+        context: sortKeys(JSON.parse(JSON.stringify(c))),
+      })),
+    },
+    // report: sent at once; offer: never sent; hold: sent at the next release.
+    { weight: 3, arbitrary: fc.constantFrom('report', 'offer', 'hold', 'release', 'resend') },
+  )
+  .map((s) => (typeof s === 'string' ? { op: s } : s));
+
+/** Ten kinds of a hundred attributes each, filled with `fill`, so bounds are reached. */
+function wideContexts(fill: (i: number, round: number) => string, rounds: number, kinds = 10) {
+  const out: unknown[] = [];
+  for (let k = 0; k < kinds; k++) {
+    for (let round = 0; round < rounds; round++) {
+      const attrs: Record<string, unknown> = { key: `x${round}` };
+      for (let i = 0; i < 105; i++) attrs[`a${String(i).padStart(3, '0')}`] = fill(i, round);
+      out.push(sortKeys({ kind: 'multi', [`k${String(k).padStart(2, '0')}`]: attrs }));
+    }
+  }
+  return out;
+}
+
+function catalogVectors() {
+  const options = sample(
+    fc.record({
+      privateAttributes: fc.array(catalogNames, { maxLength: 3 }),
+      maxContexts: fc.constantFrom<number>(1, 2, 3, 5, 100, 1000),
+    }),
+    400,
+    18,
+  );
+  const stepLists = sample(
+    fc.array(catalogStep, { minLength: 8, maxLength: 40, size: 'max' }),
+    400,
+    19,
+  );
+  const scenarios = options.map((o, i) => ({
+    ...o,
+    allAttributesPrivate: i % 10 === 0,
+    steps: stepLists[i] ?? [],
+  }));
+  // Bounds: more kinds than a catalog holds, more attributes than a kind
+  // holds and a report carries, and samples full of escapes and 4-byte
+  // characters that only the byte bound splits.
+  const fills = ['\u0001', '😀', 'ü', '"', 'x'];
+  const observeAll = (contexts: unknown[]): CatalogStep[] =>
+    contexts.map((context) => ({ op: 'observe', context }));
+  const drain: CatalogStep[] = Array.from({ length: 12 }, () => ({ op: 'report' }));
+  scenarios.push(
+    {
+      privateAttributes: [],
+      allAttributesPrivate: false,
+      maxContexts: 10_000,
+      steps: [
+        ...observeAll(wideContexts((i) => `v${i}`, 1, 25)),
+        ...drain,
+        { op: 'resend' },
+        ...drain,
+      ],
+    },
+    {
+      privateAttributes: ['a001', 'a050'],
+      allAttributesPrivate: false,
+      maxContexts: 10_000,
+      steps: [
+        ...observeAll(
+          wideContexts(
+            (i, round) =>
+              `${round}${(fills[(i + round) % fills.length] ?? 'x').repeat(64)}`.slice(0, 63),
+            5,
+          ),
+        ),
+        { op: 'offer' },
+        { op: 'hold' },
+        ...drain,
+        { op: 'release' },
+        { op: 'resend' },
+        ...drain,
+      ],
+    },
+  );
+  return scenarios.map((s) => {
+    const catalog = new ContextCatalog(s);
+    const reports: (string | null)[] = [];
+    let held: PendingReport | undefined;
+    for (const step of s.steps) {
+      if (step.op === 'observe') catalog.observe(step.context);
+      else if (step.op === 'resend') catalog.resend();
+      else if (step.op === 'release') {
+        held?.sent();
+        held = undefined;
+      } else {
+        const pending = catalog.report();
+        reports.push(pending === undefined ? null : JSON.stringify(pending.report));
+        if (step.op === 'report') pending?.sent();
+        if (step.op === 'hold') held = pending;
+      }
+    }
+    return { ...s, reports, dropped: catalog.dropped, size: catalog.size };
+  });
+}
+
 describe('the Go SDK in sdk/go', () => {
   it('is gofmt-clean, passes go vet, and reproduces every TypeScript vector', () => {
     const dir = mkdtempSync(join(tmpdir(), 'flagship-go-vectors-'));
@@ -672,6 +871,7 @@ describe('the Go SDK in sdk/go', () => {
         validation: validationVectors(),
         evaluations: evaluationVectors(),
         contextKeys: contextKeyVectors(),
+        catalogs: catalogVectors(),
       };
       // The generators must reach the interesting outcomes, or the comparison proves little.
       expect(vectors.semver.filter((v) => v.parsed !== null).length).toBeGreaterThan(1000);
@@ -696,6 +896,27 @@ describe('the Go SDK in sdk/go', () => {
         vectors.contextKeys.filter((v) => v.key?.includes(':') === true).length,
       ).toBeGreaterThan(300);
       expect(vectors.validation.filter((v) => v.issues !== null).length).toBeGreaterThan(1000);
+      const reports = vectors.catalogs.flatMap((c) => c.reports.filter((r) => r !== null));
+      expect(reports.length).toBeGreaterThan(1000);
+      expect(reports.filter((r) => r.includes('"private":true')).length).toBeGreaterThan(200);
+      expect(reports.filter((r) => r.includes('"samples"')).length).toBeGreaterThan(500);
+      expect(vectors.catalogs.filter((c) => c.dropped > 0).length).toBeGreaterThan(0);
+      // Some reports stop at the attribute bound, others at the byte bound.
+      const attributesIn = (r: string) =>
+        (JSON.parse(r) as { kinds: { attributes: unknown[] }[] }).kinds.reduce(
+          (n, k) => n + k.attributes.length,
+          0,
+        );
+      expect(reports.some((r) => attributesIn(r) === CATALOG_LIMITS.attributesPerReport)).toBe(
+        true,
+      );
+      expect(
+        reports.some(
+          (r) =>
+            attributesIn(r) < CATALOG_LIMITS.attributesPerReport &&
+            Buffer.byteLength(r) > CATALOG_LIMITS.reportBytes - 2000,
+        ),
+      ).toBe(true);
       const reasons = new Set(
         vectors.evaluations.flatMap((e) =>
           e.tests.map((t) => (t.result.reason === 'ERROR' ? t.result.errorCode : t.result.reason)),

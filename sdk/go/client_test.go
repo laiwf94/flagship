@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -163,6 +164,20 @@ type fakeServer struct {
 	heartbeats      []heartbeatSeen
 	heartbeatStatus int
 	heartbeatAnswer string
+	// catalogs are the context catalog requests received, answered in turn
+	// by catalogAnswers and then with 202.
+	catalogs       []catalogSeen
+	catalogAnswers []catalogAnswer
+}
+
+type catalogSeen struct {
+	header http.Header
+	body   string
+}
+
+type catalogAnswer struct {
+	status     int
+	retryAfter string
 }
 
 type heartbeatSeen struct {
@@ -178,6 +193,7 @@ func newFakeServer(t *testing.T) *fakeServer {
 	mux.HandleFunc("GET /sdk/v1/ruleset", s.rulesetHandler)
 	mux.HandleFunc("POST /sdk/v1/events", s.eventsHandler)
 	mux.HandleFunc("POST /sdk/v1/heartbeat", s.heartbeatHandler)
+	mux.HandleFunc("POST /sdk/v1/contexts", s.catalogHandler)
 	s.Server = httptest.NewServer(mux)
 	t.Cleanup(func() {
 		s.mu.Lock()
@@ -312,6 +328,31 @@ func (s *fakeServer) heartbeatHandler(w http.ResponseWriter, r *http.Request) {
 		answer = `{"accepted":1,"intervalSeconds":60}`
 	}
 	_, _ = w.Write([]byte(answer))
+}
+
+func (s *fakeServer) catalogHandler(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.catalogs = append(s.catalogs, catalogSeen{header: r.Header.Clone(), body: string(body)})
+	answer := catalogAnswer{status: http.StatusAccepted}
+	if len(s.catalogAnswers) > 0 {
+		answer, s.catalogAnswers = s.catalogAnswers[0], s.catalogAnswers[1:]
+	}
+	if answer.retryAfter != "" {
+		w.Header().Set("Retry-After", answer.retryAfter)
+	}
+	w.WriteHeader(answer.status)
+}
+
+func (s *fakeServer) catalogBodies() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.catalogs))
+	for i, c := range s.catalogs {
+		out[i] = c.body
+	}
+	return out
 }
 
 func (s *fakeServer) beats() []heartbeatSeen {

@@ -123,6 +123,19 @@ type Config struct {
 	// HeartbeatInterval is how often heartbeats are sent until the server
 	// answers with an interval of its own [60 s].
 	HeartbeatInterval time.Duration
+	// DisableContextCatalog stops reporting the context kinds and attributes
+	// this app evaluates. The report, sent with the events flush and holding
+	// only what the server has not been told, gives each attribute's types
+	// and a few sample values so the admin's rule builder can offer them.
+	// Private attributes are reported by name and type only.
+	DisableContextCatalog bool
+	// PrivateAttributes are attribute names whose values never leave the
+	// app, in every kind, on top of each context's own "privateAttributes"
+	// list. "key" is never private.
+	PrivateAttributes []string
+	// AllAttributesPrivate makes every attribute but "key" private: the
+	// catalog gets names and types only.
+	AllAttributesPrivate bool
 	// Logger receives warnings and errors [discarded].
 	Logger Logger
 
@@ -248,6 +261,16 @@ type Client struct {
 	sendFailures int
 	flushMu      sync.Mutex // one flush at a time
 
+	// The context catalog, nil when off or after the server answered 404.
+	// catalogFull lets evaluations skip the lock once this round has read
+	// all the contexts it reads.
+	catalogMu       sync.Mutex // guards the fields below
+	catalog         *contextCatalog
+	catalogFull     atomic.Bool
+	catalogRetryAt  time.Time
+	catalogResentAt time.Time
+	catalogDisabled atomic.Bool
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -277,6 +300,12 @@ func NewClient(cfg Config) (*Client, error) {
 
 		instanceID: newInstanceID(),
 		startedAt:  cfg.now().UnixMilli(),
+	}
+	if !cfg.DisableContextCatalog {
+		c.catalog = newContextCatalog(cfg.PrivateAttributes, cfg.AllAttributesPrivate, 100)
+		c.catalogResentAt = cfg.now()
+	} else {
+		c.catalogDisabled.Store(true)
 	}
 	c.listeners.change = map[int]func(ChangeEvent){}
 	c.listeners.status = map[int]func(Status){}
@@ -1062,6 +1091,7 @@ func (c *Client) pollOnce(ctx context.Context, useDelta bool) error {
 // --- Evaluation ---
 
 func (c *Client) evaluate(flagKey string, ctx Context) Evaluation {
+	c.observe(ctx)
 	s := c.snap.Load()
 	if s == nil {
 		return Evaluation{Reason: ReasonError, ErrorCode: ErrorProviderNotReady}
@@ -1199,6 +1229,7 @@ func (c *Client) track(event string, ctx Context, value *float64) bool {
 	if c.ctx.Err() != nil {
 		return false
 	}
+	c.observe(ctx)
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		c.cfg.Logger.Warn("Track could not make an event id", "error", err.Error())
@@ -1230,10 +1261,16 @@ func (c *Client) flushLoop() {
 // into the bounded buffers and is retried after an exponential backoff
 // (1 s doubling up to 60 s) or the server's Retry-After. A request the
 // server refuses with a 4xx other than 429 is dropped: sending it again
-// would not help. Flush runs on a timer and at Close.
+// would not help. Then it sends what is new in the context catalog. Flush
+// runs on a timer and at Close.
 func (c *Client) Flush(ctx context.Context) {
 	c.flushMu.Lock()
 	defer c.flushMu.Unlock()
+	c.flushEvents(ctx)
+	c.sendCatalog(ctx)
+}
+
+func (c *Client) flushEvents(ctx context.Context) {
 	c.evMu.Lock()
 	if c.events.empty() || c.cfg.now().Before(c.retryAt) {
 		c.evMu.Unlock()
@@ -1291,6 +1328,106 @@ func (c *Client) sendEvents(ctx context.Context, r eventBatch) (time.Duration, e
 		c.cfg.Logger.Warn("server refused events", "status", res.StatusCode)
 	}
 	return 0, nil
+}
+
+// --- Context catalog ---
+
+// catalogResendInterval is how often the whole catalog is offered again, so
+// the server keeps the attributes still in use; it forgets them after 30 days.
+const catalogResendInterval = 24 * time.Hour
+
+// observe adds the kinds and attributes of ctx to the catalog. Once this
+// round has read its contexts, evaluations pass without taking the lock.
+func (c *Client) observe(ctx Context) {
+	if c.catalogFull.Load() || c.catalogDisabled.Load() || c.ctx.Err() != nil {
+		return
+	}
+	c.catalogMu.Lock()
+	defer c.catalogMu.Unlock()
+	if c.catalog == nil {
+		return
+	}
+	c.catalog.observe(ctx)
+	if c.catalog.full() {
+		c.catalogFull.Store(true)
+	}
+}
+
+// CatalogDropped is how many attributes the context catalog's bounds kept
+// out: 20 kinds, and 100 attributes of each.
+func (c *Client) CatalogDropped() int64 {
+	c.catalogMu.Lock()
+	defer c.catalogMu.Unlock()
+	if c.catalog == nil {
+		return 0
+	}
+	return c.catalog.dropped
+}
+
+// sendCatalog posts the kinds and attributes evaluated since the last
+// report the server took. A report that fails (429, 5xx, no answer) stays
+// pending and goes with the next flush, after the server's Retry-After if
+// it gave one. A server without the endpoint (404) turns reporting off. Any
+// other refusal would refuse the same report again, so it counts as sent.
+func (c *Client) sendCatalog(ctx context.Context) {
+	c.catalogMu.Lock()
+	cat := c.catalog
+	now := c.cfg.now()
+	if cat == nil || now.Before(c.catalogRetryAt) {
+		c.catalogMu.Unlock()
+		return
+	}
+	if now.Sub(c.catalogResentAt) >= catalogResendInterval {
+		cat.resend()
+		c.catalogResentAt = now
+	}
+	pending := cat.report()
+	c.catalogFull.Store(false)
+	c.catalogMu.Unlock()
+	if pending == nil {
+		return
+	}
+	status, wait, err := c.postCatalog(ctx, pending.report.encode())
+	c.catalogMu.Lock()
+	defer c.catalogMu.Unlock()
+	switch {
+	case err != nil:
+		if wait > 0 {
+			c.catalogRetryAt = c.cfg.now().Add(wait)
+		}
+		c.cfg.Logger.Warn("could not send the context catalog; keeping it", "error", err.Error())
+	case status == http.StatusNotFound:
+		c.catalog = nil
+		c.catalogDisabled.Store(true)
+		c.cfg.Logger.Warn("the server takes no context catalog; not reporting it")
+	default:
+		if status >= 300 {
+			c.cfg.Logger.Warn("server refused the context catalog", "status", status)
+		}
+		pending.sent()
+	}
+}
+
+// postCatalog posts one report. An error means try again later, after wait
+// when the server said how long.
+func (c *Client) postCatalog(ctx context.Context, body []byte) (int, time.Duration, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.RequestTimeout)
+	defer cancel()
+	req, err := c.newRequest(ctx, http.MethodPost, "/sdk/v1/contexts", body)
+	if err != nil {
+		return 0, 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+	res.Body.Close()
+	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
+		return res.StatusCode, retryAfter(res.Header), fmt.Errorf("context catalog answered %d", res.StatusCode)
+	}
+	return res.StatusCode, 0, nil
 }
 
 // --- Heartbeats ---

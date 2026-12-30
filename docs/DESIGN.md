@@ -200,7 +200,19 @@ what is still in use.
   refused stays pending. The browser SDK has no dependencies, so `catalog.ts` there repeats
   the collector, and a property test drives it and the core one through the same random
   contexts, reports, deliveries and resends, failing on the first report that differs.
-- The **Go SDK** does not report yet.
+- The **Go SDK** ports `ContextCatalog` to `sdk/go/catalog.go`. It observes contexts on
+  every variation and `Track`, and sends a report after each events flush (every 10 s, and at
+  `Close`), even while events wait out a backoff. Options are `PrivateAttributes`,
+  `AllAttributesPrivate` and `DisableContextCatalog` in `Config`. A Go map has no order, so it
+  reads a context's kinds and attributes sorted, where the TypeScript catalog reads them in
+  insertion order; given contexts whose keys are in sorted order, the two produce the same
+  reports byte for byte. `goSdk.test.ts` checks exactly that on about 400 generated sequences of
+  observations, reports, late and missing answers and resends, plus sequences that reach every
+  bound (kinds, attributes per kind, attributes and bytes per report). Reports are written as
+  `JSON.stringify` writes them, not by `encoding/json`, which escapes `<`, `>`, `&`, U+2028 and
+  U+2029, so sizes are counted the same on both sides. Once a round's 100 contexts are read,
+  a variation checks one atomic flag and takes no lock: `BenchmarkVariation` went from 84 to
+  87 ns for a boolean flag, still without allocating.
 
 A report looks like this:
 
