@@ -35,6 +35,25 @@ async function kill(key: string, enabled: boolean): Promise<void> {
   expect(res.statusCode, res.body).toBe(200);
 }
 
+const getRuleset = () =>
+  fetch(`${base}/sdk/v1/ruleset`, { headers: { authorization: `Bearer ${serverKey}` } });
+
+// The snapshot cache is invalidated by LISTEN/NOTIFY, so a poll right after a write can still be
+// answered from the previous head. Polling until the answer changes bounds that window, and
+// every earlier answer must be the old version's 304 and never anything else.
+async function pollRuleset(etag: string, ms = 5_000): Promise<Response> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const res = await fetch(`${base}/sdk/v1/ruleset`, {
+      headers: { authorization: `Bearer ${serverKey}`, 'if-none-match': etag },
+    });
+    if (res.status === 200) return res;
+    expect(res.status, 'a stale head answers 304').toBe(304);
+    if (Date.now() > deadline) throw new Error(`ruleset still answered 304 after ${ms} ms`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 const stream = (key = serverKey, headers: Record<string, string> = {}) =>
   openStream(`${base}/sdk/v1/stream`, { authorization: `Bearer ${key}`, ...headers });
 
@@ -58,9 +77,12 @@ afterAll(() => t.close());
 describe('ruleset snapshot', () => {
   it('serves the ruleset with a strong ETag and answers 304 when unchanged', async () => {
     await createFlag('etag-flag');
-    const first = await fetch(`${base}/sdk/v1/ruleset`, {
-      headers: { authorization: `Bearer ${serverKey}` },
-    });
+    // The new flag may take a moment to reach the cached head, so wait for a ruleset that has it.
+    let first = await getRuleset();
+    for (let i = 0; i < 250 && !(await first.clone().json()).flags['etag-flag']; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      first = await getRuleset();
+    }
     expect(first.status).toBe(200);
     const etag = first.headers.get('etag') ?? '';
     // fetch asks for gzip and decompresses it; each encoding has its own strong tag.
@@ -73,10 +95,7 @@ describe('ruleset snapshot', () => {
     });
     expect(again.status).toBe(304);
     await kill('etag-flag', true);
-    const changed = await fetch(`${base}/sdk/v1/ruleset`, {
-      headers: { authorization: `Bearer ${serverKey}`, 'if-none-match': etag },
-    });
-    expect(changed.status).toBe(200);
+    const changed = await pollRuleset(etag);
     expect((await changed.json()).flags['etag-flag'].enabled).toBe(true);
   });
 
