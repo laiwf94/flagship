@@ -450,4 +450,45 @@ describe('ContextCatalogQueue', () => {
         .sort(),
     ).toEqual(['email', 'plan', 'seats']);
   });
+
+  it('keeps showing rows while a flush writes them', async () => {
+    let release: () => void = () => undefined;
+    const q = new ContextCatalogQueue({
+      write: () =>
+        new Promise<number>((r) => {
+          release = () => {
+            r(0);
+          };
+        }),
+      limit: 10,
+      flushMs: 60_000,
+      metrics: createMetrics(),
+      logger: createLogger('fatal'),
+      now: () => new Date('2030-01-01T00:00:00Z'),
+    });
+    q.offer(
+      'env',
+      report([
+        { kind: 'user', attributes: [{ name: 'plan', types: ['string'], samples: ['pro'] }] },
+      ]),
+    );
+    const flushing = q.flush();
+    await new Promise((r) => setTimeout(r, 0));
+    // The write has the batch, and the table doesn't have it yet.
+    expect(q.size).toBe(0);
+    q.offer(
+      'env',
+      report([{ kind: 'user', attributes: [{ name: 'plan', types: ['number'], samples: [3] }] }]),
+    );
+    const held = () => q.pendingFor('env').map((r) => [r.name, [...r.types]]);
+    // Both rows for the attribute: the listing merges them.
+    expect(held()).toEqual([
+      ['plan', ['string']],
+      ['plan', ['number']],
+    ]);
+    expect(q.pendingFor('other')).toEqual([]);
+    release();
+    await flushing;
+    expect(held()).toEqual([['plan', ['number']]]);
+  });
 });

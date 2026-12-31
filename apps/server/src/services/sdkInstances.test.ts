@@ -363,6 +363,42 @@ describe('SdkInstanceQueue', () => {
     ]);
   });
 
+  it('keeps showing rows while a flush writes them', async () => {
+    const clock = new Date('2030-01-01T00:00:00Z');
+    let release: () => void = () => undefined;
+    const q = new SdkInstanceQueue({
+      write: () =>
+        new Promise<void>((r) => {
+          release = r;
+        }),
+      limit: 10,
+      flushMs: 60_000,
+      metrics: createMetrics(),
+      logger: createLogger('fatal'),
+      now: () => clock,
+    });
+    q.offer('env', 'server', [row({ instanceId: 'a-instance', rulesetVersion: 1 })]);
+    q.offer('env', 'server', [row({ instanceId: 'b-instance', rulesetVersion: 1 })]);
+    const flushing = q.flush();
+    await new Promise((r) => setTimeout(r, 0));
+    // The write has the batch, and the table doesn't have it yet.
+    expect(q.size).toBe(0);
+    q.offer('env', 'server', [row({ instanceId: 'a-instance', rulesetVersion: 2 })]);
+    const held = () =>
+      q
+        .pendingFor('env')
+        .map((r) => [r.instanceId, r.rulesetVersion])
+        .sort();
+    expect(held()).toEqual([
+      ['a-instance', 2],
+      ['b-instance', 1],
+    ]);
+    expect(q.pendingFor('other')).toEqual([]);
+    release();
+    await flushing;
+    expect(held()).toEqual([['a-instance', 2]]);
+  });
+
   it('clamps a start time from a clock ahead of ours', () => {
     const clock = new Date('2030-01-01T00:00:00Z');
     const q = new SdkInstanceQueue({

@@ -51,6 +51,8 @@ function addSamples(samples: Map<string, ContextScalar>, values: Iterable<Contex
  */
 export class ContextCatalogQueue {
   private pending = new Map<string, CatalogRow>();
+  /** The batch a flush is writing: in neither pending nor the table until the write commits. */
+  private writing = new Map<string, CatalogRow>();
   private timer: NodeJS.Timeout | null = null;
   private flushing: Promise<void> | null = null;
   private followUp: Promise<void> | null = null;
@@ -118,7 +120,11 @@ export class ContextCatalogQueue {
 
   /** Held attributes of one environment, which a listing merges over the stored rows. */
   pendingFor(environmentId: string): CatalogRow[] {
-    return [...this.pending.values()].filter((r) => r.environmentId === environmentId);
+    // Rows being written count too, or a listing during a flush would miss
+    // them. An attribute can be in both; the listing merges the two.
+    return [...this.writing.values(), ...this.pending.values()].filter(
+      (r) => r.environmentId === environmentId,
+    );
   }
 
   start(): void {
@@ -147,6 +153,7 @@ export class ContextCatalogQueue {
     if (this.pending.size === 0) return;
     const batch = this.pending;
     this.pending = new Map();
+    this.writing = batch;
     const start = performance.now();
     const seconds = () => (performance.now() - start) / 1000;
     try {
@@ -175,6 +182,8 @@ export class ContextCatalogQueue {
           newer.samples = merged;
         }
       }
+    } finally {
+      this.writing = new Map();
     }
   }
 

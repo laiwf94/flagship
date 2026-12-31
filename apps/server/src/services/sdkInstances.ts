@@ -45,6 +45,8 @@ export interface InstanceRow {
  */
 export class SdkInstanceQueue {
   private pending = new Map<string, InstanceRow>();
+  /** The batch a flush is writing: in neither pending nor the table until the write commits. */
+  private writing = new Map<string, InstanceRow>();
   private timer: NodeJS.Timeout | null = null;
   private flushing: Promise<void> | null = null;
   private followUp: Promise<void> | null = null;
@@ -101,7 +103,13 @@ export class SdkInstanceQueue {
 
   /** Held heartbeats for one environment, which a listing merges over the stored rows. */
   pendingFor(environmentId: string): InstanceRow[] {
-    return [...this.pending.values()].filter((r) => r.environmentId === environmentId);
+    // Rows being written count too, or a listing during a flush would miss
+    // them. A newer heartbeat held since replaces its row.
+    const rows = new Map<string, InstanceRow>();
+    for (const held of [this.writing, this.pending]) {
+      for (const [key, r] of held) if (r.environmentId === environmentId) rows.set(key, r);
+    }
+    return [...rows.values()];
   }
 
   start(): void {
@@ -130,6 +138,7 @@ export class SdkInstanceQueue {
     if (this.pending.size === 0) return;
     const batch = this.pending;
     this.pending = new Map();
+    this.writing = batch;
     const start = performance.now();
     const seconds = () => (performance.now() - start) / 1000;
     try {
@@ -139,6 +148,8 @@ export class SdkInstanceQueue {
       this.o.metrics.flushDuration.observe(seconds(), { queue: 'sdk_instances', result: 'error' });
       this.o.logger.warn({ err, rows: batch.size }, 'SDK instance flush failed; will retry');
       for (const [key, row] of batch) if (!this.pending.has(key)) this.pending.set(key, row);
+    } finally {
+      this.writing = new Map();
     }
   }
 
