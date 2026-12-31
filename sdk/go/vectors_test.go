@@ -100,6 +100,16 @@ type vectors struct {
 		Dropped int64
 		Size    int
 	}
+	BigSegments []struct {
+		File     []byte
+		Error    *string
+		Size     int
+		Checksum uint32
+		Probes   []struct {
+			Key    string
+			Member bool
+		}
+	}
 }
 
 // mismatches stops a subtest after a screenful of differences.
@@ -302,6 +312,32 @@ func TestVectors(t *testing.T) {
 				if got.Reason != w.Reason || got.Variant != w.Variant || got.RuleID != w.RuleID ||
 					got.ErrorCode != w.ErrorCode || got.Message != w.Message || !reflect.DeepEqual(got.Value, w.Value) {
 					m.report("%s for %v\n got %+v\nwant %+v", c.Flag, c.Context, got, w)
+				}
+			}
+		}
+	})
+
+	t.Run("bigSegments", func(t *testing.T) {
+		m := &mismatches{t: t}
+		for n, c := range v.BigSegments {
+			b, err := parseBigSegment(c.File)
+			if c.Error != nil {
+				var e *bigSegmentError
+				if !errors.As(err, &e) || e.Code != *c.Error {
+					m.report("file %d: error %v, want %s", n, err, *c.Error)
+				}
+				continue
+			}
+			if err != nil {
+				m.report("file %d: %v", n, err)
+				continue
+			}
+			if b.size != c.Size || b.checksum != c.Checksum {
+				m.report("file %d: size %d checksum %d, want %d %d", n, b.size, b.checksum, c.Size, c.Checksum)
+			}
+			for _, p := range c.Probes {
+				if got := b.has(p.Key); got != p.Member {
+					m.report("file %d: has(%q) = %v, want %v", n, p.Key, got, p.Member)
 				}
 			}
 		}

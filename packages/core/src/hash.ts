@@ -34,7 +34,11 @@ export function utf8(input: string): Uint8Array {
  * bucketing, so the algorithm is easy to reproduce in any language.
  */
 export function murmur3(input: string, seed = 0): number {
-  const data = utf8(input);
+  return murmur3Bytes(utf8(input), seed);
+}
+
+/** MurmurHash3, x86 32-bit variant, over bytes: murmur3 without the UTF-8 step. */
+export function murmur3Bytes(data: Uint8Array, seed = 0): number {
   const length = data.length;
   const tail = length & ~3;
   let h = seed >>> 0;

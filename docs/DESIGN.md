@@ -351,6 +351,52 @@ integer seconds, and instants beyond what a JavaScript `Date` holds (±8.64e15 m
 A clause with `zone` on any other operator, an `inWindow` clause without one, a rule that does
 not parse and a window that does not parse are all rejected on write.
 
+### Large segments
+
+Include lists in the ruleset stop at 10,000 keys, because every SDK holds and checksums the
+whole ruleset. A segment of up to 1,000,000 keys keeps them outside it, in a membership file
+that `packages/core/src/bigsegment.ts` writes and reads and `sdk/go/bigsegment.go` reads. The
+format, its builder and both readers are in place; segments don't point at a file yet, and the
+upload endpoint, storage and SDK refresh come next.
+
+```text
+0   "FSBS"                 magic
+4   1                      version
+5   0 0 0                  reserved
+8   uint32 n               number of member hashes
+12  uint32                 MurmurHash3 of bytes 16 onwards, seeded with n
+16  n × uint64             member hashes, strictly ascending
+```
+
+Numbers are big-endian. A member hash is MurmurHash3 (x86, 32-bit, the same function as
+bucketing) of the key's UTF-8 bytes, seeded with `bsg1` for the high half and `bsg2` for the low
+half. A million keys take 8 MB whatever their length, and the chance that a given non-member
+collides with one of them is n / 2^64, about 1 in 18 trillion. Keys themselves never leave the
+server, so a file says who is in a segment only to someone who already has a candidate key.
+
+`BigSegmentBuilder` reads an upload as newline-separated keys in chunks of any size, as they
+arrive. It drops a trailing `\r`, skips blank lines and trims nothing else. It holds 8 bytes per key
+and at most one partial line, and stops at the first problem with its line number: a key longer
+than 256 UTF-16 units (`KEY_TOO_LONG`, raised as soon as a partial line passes 769 bytes, so an
+endless line is never held), bytes that are not well-formed UTF-8 (`INVALID_UTF8`), or a
+1,000,001st key, duplicates counted (`TOO_MANY_KEYS`). `finish` sorts the hashes as 64-bit
+numbers in place, drops duplicates and writes the file.
+
+`parseBigSegment` checks the header, the length, the checksum and the order, in that order, and
+throws `BigSegmentError` with the first failing code (`TRUNCATED`, `BAD_MAGIC`,
+`UNSUPPORTED_VERSION`, `BAD_HEADER`, `TOO_MANY_KEYS`, `LENGTH_MISMATCH`, `CHECKSUM_MISMATCH`,
+`NOT_SORTED`). Lookups then binary-search the file's bytes in place, so a parsed segment costs
+its file and nothing more. Empty keys and keys over the length limit are never members. A
+lookup encodes the key into a reused buffer and hashes both halves in one pass, because a
+block's mixed value does not depend on the seed, so it allocates nothing.
+
+`goSdk.test.ts` builds 150 files from generated keys (lone surrogates and keys at and over the
+length limit among them), one of 20,000 keys and 13 damaged ones. The Go reader must report
+the same error code, size and checksum for each, and answer every one of about 5,000 lookups the
+same way. On the development container a 1,000,000-key file builds from 11.9 MB of lines in
+about 0.2 s and parses in 23 ms. A lookup takes about 0.4 µs in Node and 182 ns with no
+allocations in Go (`BenchmarkBigSegmentHas`).
+
 ## Sticky percentage rollouts
 
 A percentage rollout must give each context the same variant on every server and SDK,

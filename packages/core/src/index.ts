@@ -22,3 +22,4 @@ export * from './heartbeat.js';
 export * from './catalog.js';
 export * from './catalogSchema.js';
 export * from './auditChain.js';
+export * from './bigsegment.js';

@@ -3,7 +3,8 @@
 // and buckets, JavaScript number formatting, semver parsing and ordering,
 // regex compile errors and matches, validation issues on generated and
 // mutated JSON, evaluations of generated rulesets for generated contexts,
-// and context catalog reports for generated steps. The Go tests (sdk/go/vectors_test.go) must reproduce every one
+// context catalog reports for generated steps, and lookups in large segment
+// membership files, damaged ones included. The Go tests (sdk/go/vectors_test.go) must reproduce every one
 // exactly, including issue paths, messages and their order.
 
 import { spawnSync } from 'node:child_process';
@@ -15,11 +16,17 @@ import { describe, expect, it } from 'vitest';
 import { rulesetArb, timestampArb, windowArb } from '../test/arbitraries.js';
 import { booleanFlag, ruleset, segment } from '../test/fixtures.js';
 import { mutate, mutation, type Json } from '../test/mutations.js';
+import {
+  BigSegmentError,
+  encodeBigSegment,
+  parseBigSegment,
+  type BigSegment,
+} from './bigsegment.js';
 import { bucketOf } from './bucket.js';
 import { CATALOG_LIMITS, ContextCatalog, type PendingReport } from './catalog.js';
 import { evaluate } from './evaluate.js';
 import { canonicalContextKey } from './context.js';
-import { murmur3 } from './hash.js';
+import { murmur3, murmur3Bytes } from './hash.js';
 import { LIMITS } from './limits.js';
 import type { Ruleset } from './model.js';
 import { patternProblem, matchesPattern } from './regex.js';
@@ -854,6 +861,76 @@ function catalogVectors() {
   });
 }
 
+/**
+ * Membership files with the keys to look up in each: generated key sets,
+ * including lone surrogates (hashed as U+FFFD on both sides), keys at and
+ * over the length limit, one larger file, and a damaged file for every error
+ * the reader reports.
+ */
+function bigSegmentVectors() {
+  const keyArb = fc.oneof(
+    { weight: 4, arbitrary: text('grapheme', 20) },
+    { weight: 1, arbitrary: text('binary', 8) },
+    { weight: 1, arbitrary: fc.constantFrom('x'.repeat(256), '😀'.repeat(128), '€'.repeat(256)) },
+  );
+  const sets = sample(fc.array(keyArb, { maxLength: 60 }), 150, 41);
+  const probes = sample(fc.array(keyArb, { maxLength: 30 }), sets.length, 42);
+  const out: {
+    file: string;
+    error: string | null;
+    size: number;
+    checksum: number;
+    probes: { key: string; member: boolean }[];
+  }[] = [];
+  const add = (file: Uint8Array, keys: string[]) => {
+    let error: string | null = null;
+    let segment: BigSegment | null = null;
+    try {
+      segment = parseBigSegment(file);
+    } catch (err) {
+      if (!(err instanceof BigSegmentError)) throw err;
+      error = err.code;
+    }
+    out.push({
+      file: Buffer.from(file).toString('base64'),
+      error,
+      size: segment?.size ?? 0,
+      checksum: segment?.checksum ?? 0,
+      probes: segment === null ? [] : keys.map((key) => ({ key, member: segment.has(key) })),
+    });
+  };
+  sets.forEach((keys, i) => {
+    const extra = [...(probes[i] ?? []), '', 'x'.repeat(257), '😀'.repeat(128) + 'x'];
+    add(encodeBigSegment(keys), [...keys, ...extra]);
+  });
+  const many = Array.from({ length: 20_000 }, (_, i) => `member-${i}`);
+  add(encodeBigSegment(many), [...many.filter((_, i) => i % 7 === 0), 'member-20000', 'member-']);
+
+  const good = encodeBigSegment(['a', 'b', 'c', 'd']);
+  const view = (b: Uint8Array) => new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const resum = (b: Uint8Array) => {
+    view(b).setUint32(12, murmur3Bytes(b.subarray(16), view(b).getUint32(8)));
+    return b;
+  };
+  const damage: ((b: Uint8Array) => Uint8Array)[] = [
+    (b) => b.subarray(0, 0),
+    (b) => b.subarray(0, 15),
+    (b) => ((b[3] = 0x54), b),
+    (b) => ((b[4] = 0), b),
+    (b) => ((b[7] = 9), b),
+    (b) => (view(b).setUint32(8, 1_000_001), b),
+    (b) => (view(b).setUint32(8, 0xffffffff), b),
+    (b) => b.subarray(0, b.length - 8),
+    (b) => (view(b).setUint32(8, 5), b),
+    (b) => ((b[31] = (b[31] ?? 0) ^ 0x80), b),
+    (b) => ((b[12] = (b[12] ?? 0) ^ 1), b),
+    (b) => (b.copyWithin(24, 16, 24), resum(b)),
+    (b) => (b.copyWithin(40, 16, 24), resum(b)),
+  ];
+  for (const d of damage) add(d(good.slice()), ['a']);
+  return out;
+}
+
 describe('the Go SDK in sdk/go', () => {
   it('is gofmt-clean, passes go vet, and reproduces every TypeScript vector', () => {
     const dir = mkdtempSync(join(tmpdir(), 'flagship-go-vectors-'));
@@ -872,6 +949,7 @@ describe('the Go SDK in sdk/go', () => {
         evaluations: evaluationVectors(),
         contextKeys: contextKeyVectors(),
         catalogs: catalogVectors(),
+        bigSegments: bigSegmentVectors(),
       };
       // The generators must reach the interesting outcomes, or the comparison proves little.
       expect(vectors.semver.filter((v) => v.parsed !== null).length).toBeGreaterThan(1000);
@@ -917,6 +995,23 @@ describe('the Go SDK in sdk/go', () => {
             Buffer.byteLength(r) > CATALOG_LIMITS.reportBytes - 2000,
         ),
       ).toBe(true);
+      const codes = new Set(vectors.bigSegments.map((b) => b.error));
+      expect([...codes].sort()).toEqual(
+        [
+          null,
+          'TRUNCATED',
+          'BAD_MAGIC',
+          'UNSUPPORTED_VERSION',
+          'BAD_HEADER',
+          'TOO_MANY_KEYS',
+          'LENGTH_MISMATCH',
+          'CHECKSUM_MISMATCH',
+          'NOT_SORTED',
+        ].sort(),
+      );
+      const lookups = vectors.bigSegments.flatMap((b) => b.probes);
+      expect(lookups.filter((p) => p.member).length).toBeGreaterThan(3000);
+      expect(lookups.filter((p) => !p.member).length).toBeGreaterThan(1000);
       const reasons = new Set(
         vectors.evaluations.flatMap((e) =>
           e.tests.map((t) => (t.result.reason === 'ERROR' ? t.result.errorCode : t.result.reason)),
