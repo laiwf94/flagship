@@ -670,6 +670,22 @@ describe('FlagshipClient connections', () => {
     expect(a?.id).not.toBe(b?.id);
   });
 
+  it('sends what was tracked during a running flush before flush() resolves', async () => {
+    const { stub, client } = await setup(ruleset(split('exp')), { sendExposures: false });
+    await client.ready();
+    expect(client.track('first', alice)).toBe(true);
+    // A flush is under way (as the timer's would be) when the next event comes in.
+    const running = client.flush();
+    expect(client.track('second', alice)).toBe(true);
+    const [a, b] = [client.flush(), client.flush()];
+    expect(a).toBe(b);
+    await a;
+    await running;
+    const events = stub.bodies.flatMap((x) => (x.conversions ?? []) as { event: string }[]);
+    expect(events.map((e) => e.event)).toEqual(['first', 'second']);
+    expect(stub.bodies).toHaveLength(2);
+  });
+
   it('identifies a multi-kind context in exposures and conversions by its canonical key', async () => {
     const { stub, client } = await setup(ruleset(split('exp')));
     await client.ready();

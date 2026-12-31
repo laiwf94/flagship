@@ -231,6 +231,7 @@ export class FlagshipClient extends EventEmitter<Events> {
   private seen = new Set<string>();
   private conversions: Conversion[] = [];
   private flushing: Promise<void> | null = null;
+  private flushFollowUp: Promise<void> | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private heartbeatFailures = 0;
   /** What contexts this app evaluates, for the rule builder; undefined when not reported. */
@@ -1059,12 +1060,24 @@ export class FlagshipClient extends EventEmitter<Events> {
    * is new in the context catalog, now. Normally runs on a timer and at close.
    */
   flush(): Promise<void> {
-    this.flushing ??= this.doFlush()
-      .then(() => this.sendCatalog())
-      .finally(() => {
-        this.flushing = null;
+    if (this.flushing === null) {
+      this.flushing = this.doFlush()
+        .then(() => this.sendCatalog())
+        .finally(() => {
+          this.flushing = null;
+        });
+      return this.flushing;
+    }
+    // A flush already running (the timer's, say) took only what was pending
+    // when it started, so this caller gets one more flush after it, shared
+    // with every other caller that arrives meanwhile.
+    this.flushFollowUp ??= this.flushing
+      .catch(() => undefined)
+      .then(() => {
+        this.flushFollowUp = null;
+        return this.flush();
       });
-    return this.flushing;
+    return this.flushFollowUp;
   }
 
   /**
