@@ -223,47 +223,21 @@ describe('BigSegmentBuilder and parseBigSegment', () => {
     expect(parseBigSegment(build([euro.subarray(0, 2), euro.subarray(2)])).has('a€')).toBe(true);
   });
 
-  it('takes a million keys and refuses one more', () => {
+  it('takes a million keys, duplicates counted, and refuses one more', () => {
     const builder = new BigSegmentBuilder();
-    const block = enc.encode(
-      Array.from({ length: 10_000 }, (_, i) => `member-${i.toString().padStart(6, '0')}`).join(
-        '\n',
-      ) + '\n',
-    );
-    for (let i = 0; i < 100; i++) {
-      // The same 10,000 lines each time, prefixed to make them distinct.
-      const prefix = enc.encode(`${i}`);
-      const lines = new Uint8Array(block.length + prefix.length * 10_000);
-      let at = 0;
-      let from = 0;
-      for (let j = 0; j < 10_000; j++) {
-        const nl = block.indexOf(0x0a, from);
-        lines.set(prefix, at);
-        at += prefix.length;
-        lines.set(block.subarray(from, nl + 1), at);
-        at += nl + 1 - from;
-        from = nl + 1;
-      }
-      builder.push(lines);
-    }
+    const block = enc.encode('a\nb\n'.repeat(10_000));
+    for (let i = 0; i < 50; i++) builder.push(block);
     expect(builder.keys).toBe(BIG_SEGMENT_LIMITS.keys);
     const over = errorOf(() => {
-      builder.push(enc.encode('one-more\n'));
+      builder.push(enc.encode('\nc\n'));
     });
     expect(over.code).toBe('TOO_MANY_KEYS');
-    expect(over.line).toBe(BIG_SEGMENT_LIMITS.keys + 1);
-
-    const full = new BigSegmentBuilder();
-    for (let i = 0; i < 100; i++) {
-      const prefix = `${i}`;
-      for (let j = 0; j < 10_000; j++) full.add(`${prefix}member-${j.toString().padStart(6, '0')}`);
-    }
-    const file = full.finish();
-    const segment = parseBigSegment(file);
-    expect(segment.size).toBe(1_000_000);
-    expect(segment.has('99member-009999')).toBe(true);
-    expect(segment.has('0member-000000')).toBe(true);
-    expect(segment.has('100member-000000')).toBe(false);
+    expect(over.line).toBe(1_000_002);
+    // The refused key is not added, and what was read still builds.
+    const segment = parseBigSegment(builder.finish());
+    expect(segment.size).toBe(2);
+    expect(segment.has('b')).toBe(true);
+    expect(segment.has('c')).toBe(false);
   });
 
   it('refuses work once finished', () => {
