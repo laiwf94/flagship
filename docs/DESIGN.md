@@ -3386,8 +3386,10 @@ security fixes taken on purpose and named in `pnpm-workspace.yaml`:
 Security exceptions to the 14-day rule: zod 4.6.6 (memory exhaustion validating oversized
 collections), fastify 5.12.7 (header validation bypass), fast-uri 3.1.9 / 4.2.3 (URI parsing,
 under fastify's ajv, which we don't use for validation), undici 8.12.2 (dev only, via jsdom),
-glob 14.0.6 (cancelled searches kept walking the filesystem, and `ignore` patterns skipped the
-brace expansion limit; used by @fastify/static and Testcontainers), minimatch 11.0.25 (denial of
+glob 15.0.14 (cancelled searches kept walking the filesystem, `ignore` patterns skipped the
+brace expansion limit, absolute and directory-name `ignore` patterns were dropped or misread, and
+`childrenIgnored()` could be bypassed; used by @fastify/static and Testcontainers; it needs
+minimatch 11.0.26 or later, so 11.0.31 is in the tree too), minimatch 11.0.25 (denial of
 service on crafted patterns, a `__proto__` key that bypassed the matcher cache's weighting, and
 superlinear compile time in `mergeRows` from repeated key recomputation; used by ESLint and
 Testcontainers), with what they need: path-scurry, @isaacs/nonrecursive-glob-match (same
