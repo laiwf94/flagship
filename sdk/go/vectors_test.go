@@ -71,7 +71,9 @@ type vectors struct {
 	}
 	Evaluations []struct {
 		Ruleset string
-		Tests   []struct {
+		// Files holds membership files by SHA-256, to attach to the segments that name them.
+		Files map[string][]byte
+		Tests []struct {
 			Flag    string
 			Context any
 			Result  struct {
@@ -304,6 +306,16 @@ func TestVectors(t *testing.T) {
 			if err != nil {
 				m.report("ruleset refused: %v", err)
 				continue
+			}
+			for _, s := range rs.Segments {
+				if data, ok := e.Files[s.MemberFile]; ok && s.MemberFile != "" {
+					b, err := parseBigSegment(data)
+					if err != nil {
+						m.report("membership file refused: %v", err)
+						continue
+					}
+					s.attachMemberFile(b)
+				}
 			}
 			for _, c := range e.Tests {
 				ctx, _ := c.Context.(map[string]any)

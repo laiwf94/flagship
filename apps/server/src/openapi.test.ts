@@ -240,6 +240,30 @@ describe('ApiCatalog', () => {
     ).rejects.toThrow('is not camelCase');
   });
 
+  it('documents a text body, and refuses one declared alongside a JSON body', async () => {
+    const catalog = await register((api) =>
+      api.put(
+        '/t',
+        { config: { public: true, openapi: op('putT', 'T', { textBody: 'Lines of text' }) } },
+        async () => ({}),
+      ),
+    );
+    expect(catalog.document().paths['/t']?.put?.requestBody).toEqual({
+      required: true,
+      description: 'Lines of text',
+      content: { 'text/plain': { schema: { type: 'string' } } },
+    });
+    await expect(
+      register((api) =>
+        api.put(
+          '/b',
+          { config: { openapi: op('putB', 'B', { body: z.object({}), textBody: 'Text' }) } },
+          async () => ({}),
+        ),
+      ),
+    ).rejects.toThrow('a body is JSON or text, not both');
+  });
+
   it('refuses routes that share one declaration across methods', async () => {
     await expect(
       register((api) =>

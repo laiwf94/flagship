@@ -28,6 +28,8 @@ export interface OperationDoc {
   query?: z.ZodType;
   /** JSON request body. */
   body?: z.ZodType;
+  /** A plain text request body, streamed rather than parsed, described here. */
+  textBody?: string;
   /** The body may be left out entirely. */
   bodyOptional?: boolean;
   /** Success statuses, the usual one first. 204 has no body. Defaults to 200. */
@@ -175,6 +177,9 @@ export class ApiCatalog {
     if (!route.url.startsWith(this.prefix)) {
       throw new Error(`${label} is outside ${this.prefix}`);
     }
+    if (doc.body !== undefined && doc.textBody !== undefined) {
+      throw new Error(`${label}: a body is JSON or text, not both`);
+    }
     const names = [...route.url.matchAll(PATH_PARAM)].map((m) => m[1] ?? '');
     const declared = doc.params === undefined ? [] : objectKeys(doc.params);
     if (names.slice().sort().join(',') !== declared.slice().sort().join(',')) {
@@ -276,6 +281,15 @@ export class ApiCatalog {
         ...(r.doc.description === undefined ? {} : { description: r.doc.description }),
         tags: [r.doc.tag],
         ...(parameters.length === 0 ? {} : { parameters }),
+        ...(r.doc.textBody === undefined
+          ? {}
+          : {
+              requestBody: {
+                required: true,
+                description: r.doc.textBody,
+                content: { 'text/plain': { schema: { type: 'string' } } },
+              },
+            }),
         ...(ref.body === undefined
           ? {}
           : {

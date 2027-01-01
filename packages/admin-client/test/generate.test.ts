@@ -170,6 +170,28 @@ describe('generateClient', () => {
     );
   });
 
+  it('takes text bodies as strings, bytes or blobs, sent as text', () => {
+    const out = generateClient({
+      openapi: '3.1.0',
+      paths: {
+        '/lines': {
+          put: {
+            operationId: 'putLines',
+            requestBody: {
+              required: true,
+              content: { 'text/plain': { schema: { type: 'string' } } },
+            },
+            responses: { '200': {} },
+          },
+        },
+      },
+    });
+    expect(out).toContain('putLines(args: { body: string | Uint8Array | Blob }): Promise<unknown>');
+    expect(out).toContain(
+      "putLines: { method: 'PUT', path: '/lines', params: [], empty: false, text: true },",
+    );
+  });
+
   it('refuses documents it cannot generate a faithful client for', () => {
     expect(() => generateClient({ ...base, openapi: '3.0.3' })).toThrow('expected OpenAPI 3.1');
     const header: Document = {
@@ -191,13 +213,13 @@ describe('generateClient', () => {
         '/f': {
           post: {
             operationId: 'f',
-            requestBody: { content: { 'text/plain': { schema: { type: 'string' } } } },
+            requestBody: { content: { 'multipart/form-data': { schema: { type: 'object' } } } },
             responses: {},
           },
         },
       },
     };
-    expect(() => generateClient(form)).toThrow('only JSON request bodies');
+    expect(() => generateClient(form)).toThrow('only JSON and text request bodies');
     expect(() =>
       generateClient({
         openapi: '3.1.0',

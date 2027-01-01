@@ -16,9 +16,16 @@ export type Evaluation =
   | { reason: Reason; variant: string; value: JsonValue; ruleId?: string }
   | { reason: 'ERROR'; errorCode: ErrorCode; message: string };
 
+/** A parsed membership file (see parseBigSegment in bigsegment.ts). */
+export interface MemberFile {
+  has(key: string): boolean;
+}
+
 interface SegmentIndex {
   included: ReadonlySet<string>;
   excluded: ReadonlySet<string>;
+  /** The file the segment's memberFile names, once attached. */
+  file?: MemberFile;
 }
 
 // Segment member lists can hold 10,000 keys; index them once per segment object.
@@ -34,6 +41,22 @@ function indexOf(segment: Segment): SegmentIndex {
 }
 
 /**
+ * Gives a segment object the membership file its `memberFile` names, once
+ * the caller has checked the file's SHA-256 against it and parsed it. Until
+ * then the file includes nobody, while the lists and rules still apply. Like
+ * the member sets, it belongs to this segment object: a patch that replaces
+ * the segment needs the file attached to the new object.
+ */
+export function attachMemberFile(segment: Segment, file: MemberFile): void {
+  indexOf(segment).file = file;
+}
+
+/** Whether a segment that names a membership file has it attached. */
+export function hasMemberFile(segment: Segment): boolean {
+  return segmentIndexes.get(segment)?.file !== undefined;
+}
+
+/**
  * Exclusion wins over inclusion and over rules: it is the explicit "never
  * this person". The lists hold keys of the segment's context kind, "user"
  * when it names none; a context without that kind is on neither, and only
@@ -44,7 +67,7 @@ export function inSegment(segment: Segment, context: Context): boolean {
   const key = contextOfKind(context, segment.contextKind ?? DEFAULT_CONTEXT_KIND)?.key;
   if (key !== undefined) {
     if (index.excluded.has(key)) return false;
-    if (index.included.has(key)) return true;
+    if (index.included.has(key) || index.file?.has(key) === true) return true;
   }
   return segment.rules.some((rule) => rule.clauses.every((c) => matchAttributeClause(c, context)));
 }

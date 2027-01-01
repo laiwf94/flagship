@@ -72,6 +72,7 @@ const schema = z
     FLAGSHIP_ROLLUP_INTERVAL_MS: int(1000, 3_600_000, 60_000),
     FLAGSHIP_CHANGE_RETENTION: int(10, 1_000_000, 1000),
     FLAGSHIP_IMPORT_MAX_MB: int(1, 1024, 32),
+    FLAGSHIP_SEGMENT_UPLOAD_MAX_MB: int(1, 1024, 256),
     FLAGSHIP_SNAPSHOT_DIR: z.string().min(1).optional(),
     FLAGSHIP_SNAPSHOT_KEEP: int(1, 1000, 8),
     FLAGSHIP_ADMIN_UI_DIR: z.string().min(1).optional(),
@@ -299,6 +300,8 @@ export interface Config {
   changeRetention: number;
   /** Largest project import accepted, in bytes. */
   importMaxBytes: number;
+  /** Largest upload of keys for a large segment, in bytes. */
+  segmentUploadMaxBytes: number;
   /** Keeps snapshots as files in this directory instead of in Postgres. */
   snapshotDir: string | undefined;
   /** Snapshot versions kept per environment, counting back from the newest. */
@@ -377,6 +380,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     rollupIntervalMs: c.FLAGSHIP_ROLLUP_INTERVAL_MS,
     changeRetention: c.FLAGSHIP_CHANGE_RETENTION,
     importMaxBytes: c.FLAGSHIP_IMPORT_MAX_MB * 1024 * 1024,
+    segmentUploadMaxBytes: c.FLAGSHIP_SEGMENT_UPLOAD_MAX_MB * 1024 * 1024,
     snapshotDir:
       c.FLAGSHIP_SNAPSHOT_DIR === undefined ? undefined : resolve(c.FLAGSHIP_SNAPSHOT_DIR),
     snapshotKeep: c.FLAGSHIP_SNAPSHOT_KEEP,

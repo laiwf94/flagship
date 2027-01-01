@@ -539,6 +539,16 @@ export type DeleteSegmentQuery = {
   version: number;
 };
 
+export type DeleteSegmentMembersPath = {
+  project: Key;
+  environment: Key;
+  segment: Key;
+};
+
+export type DeleteSegmentMembersQuery = {
+  version: number;
+};
+
 export type DeleteWebhookPath = {
   project: Key;
   id: string;
@@ -609,6 +619,12 @@ export type GetRulesetPath = {
 };
 
 export type GetSegmentPath = {
+  project: Key;
+  environment: Key;
+  segment: Key;
+};
+
+export type GetSegmentMembersPath = {
   project: Key;
   environment: Key;
   segment: Key;
@@ -900,6 +916,16 @@ export type UploadCodeReferencesPath = {
   project: Key;
 };
 
+export type UploadSegmentMembersPath = {
+  project: Key;
+  environment: Key;
+  segment: Key;
+};
+
+export type UploadSegmentMembersQuery = {
+  version: number;
+};
+
 /** How each operation is sent. */
 export interface OperationSpec {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -909,6 +935,8 @@ export interface OperationSpec {
   params: readonly string[];
   /** The success response has no body. */
   empty: boolean;
+  /** The body is sent as text/plain, as given, rather than as JSON. */
+  text?: boolean;
 }
 
 export const OPERATIONS = {
@@ -994,6 +1022,12 @@ export const OPERATIONS = {
     params: ['project', 'environment', 'segment'],
     empty: true,
   },
+  deleteSegmentMembers: {
+    method: 'DELETE',
+    path: '/projects/{project}/environments/{environment}/segments/{segment}/members',
+    params: ['project', 'environment', 'segment'],
+    empty: false,
+  },
   deleteWebhook: {
     method: 'DELETE',
     path: '/projects/{project}/webhooks/{id}',
@@ -1065,6 +1099,12 @@ export const OPERATIONS = {
   getSegment: {
     method: 'GET',
     path: '/projects/{project}/environments/{environment}/segments/{segment}',
+    params: ['project', 'environment', 'segment'],
+    empty: false,
+  },
+  getSegmentMembers: {
+    method: 'GET',
+    path: '/projects/{project}/environments/{environment}/segments/{segment}/members',
     params: ['project', 'environment', 'segment'],
     empty: false,
   },
@@ -1338,6 +1378,13 @@ export const OPERATIONS = {
     params: ['project'],
     empty: false,
   },
+  uploadSegmentMembers: {
+    method: 'PUT',
+    path: '/projects/{project}/environments/{environment}/segments/{segment}/members',
+    params: ['project', 'environment', 'segment'],
+    empty: false,
+    text: true,
+  },
 } as const satisfies Record<string, OperationSpec>;
 
 export type OperationId = keyof typeof OPERATIONS;
@@ -1547,6 +1594,20 @@ export abstract class AdminOperations {
   }
 
   /**
+   * Stop including the keys of a membership file
+   *
+   * DELETE /projects/{project}/environments/{environment}/segments/{segment}/members
+   *
+   * Token scope: segments:write.
+   */
+  deleteSegmentMembers(args: {
+    path: DeleteSegmentMembersPath;
+    query: DeleteSegmentMembersQuery;
+  }): Promise<unknown> {
+    return this.send(OPERATIONS.deleteSegmentMembers, args);
+  }
+
+  /**
    * Delete a webhook
    *
    * DELETE /projects/{project}/webhooks/{id}
@@ -1699,6 +1760,17 @@ export abstract class AdminOperations {
    */
   getSegment(args: { path: GetSegmentPath }): Promise<unknown> {
     return this.send(OPERATIONS.getSegment, args);
+  }
+
+  /**
+   * The membership file a segment names, if any
+   *
+   * GET /projects/{project}/environments/{environment}/segments/{segment}/members
+   *
+   * Token scope: segments:read.
+   */
+  getSegmentMembers(args: { path: GetSegmentMembersPath }): Promise<unknown> {
+    return this.send(OPERATIONS.getSegmentMembers, args);
   }
 
   /**
@@ -2327,5 +2399,20 @@ export abstract class AdminOperations {
     body: UploadCodeReferencesBody;
   }): Promise<unknown> {
     return this.send(OPERATIONS.uploadCodeReferences, args);
+  }
+
+  /**
+   * Replace the keys a segment includes through its membership file
+   *
+   * PUT /projects/{project}/environments/{environment}/segments/{segment}/members
+   *
+   * Token scope: segments:write.
+   */
+  uploadSegmentMembers(args: {
+    path: UploadSegmentMembersPath;
+    query: UploadSegmentMembersQuery;
+    body: string | Uint8Array | Blob;
+  }): Promise<unknown> {
+    return this.send(OPERATIONS.uploadSegmentMembers, args);
   }
 }

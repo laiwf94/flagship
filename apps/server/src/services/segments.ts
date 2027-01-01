@@ -20,6 +20,12 @@ export interface SegmentView {
   included: string[];
   excluded: string[];
   rules: Segment['rules'];
+  /**
+   * SHA-256 of the membership file whose keys are included too; absent when
+   * there is none. Set through the segment's members upload, and kept by
+   * every other edit.
+   */
+  memberFile?: string;
   version: number;
   updatedAt: string;
 }
@@ -48,6 +54,7 @@ function view(r: SegmentRow): SegmentView {
     included: r.included,
     excluded: r.excluded,
     rules: r.rules,
+    ...(r.member_file === null ? {} : { memberFile: r.member_file }),
     version: r.version,
     updatedAt: r.updated_at.toISOString(),
   };
@@ -132,7 +139,8 @@ export async function getSegment(db: Db, environmentId: string, key: string): Pr
  * deletes the segment `key`, checks the result against the whole ruleset,
  * records the change for SDKs and writes the audit entry. `expectedVersion`
  * is the version the caller saw, 0 meaning the segment didn't exist. The
- * caller holds the environment lock.
+ * caller holds the environment lock. The segment's membership file is not
+ * part of its content: an edit keeps it (see setMemberFile).
  */
 export async function writeSegment(
   trx: Db,

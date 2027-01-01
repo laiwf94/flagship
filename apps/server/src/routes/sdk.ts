@@ -30,6 +30,7 @@ import type { Metrics } from '../metrics.js';
 import type { KeyKind } from '../db/schema.js';
 import { AppError, parse } from '../errors.js';
 import { nativeSha256 } from '../services/rulesets.js';
+import { readMemberFile } from '../services/segmentFiles.js';
 import type { ContextCatalogQueue } from '../services/contextCatalog.js';
 import type { ExperimentEventQueue } from '../services/experimentEvents.js';
 import type { ExposureQueue } from '../services/exposures.js';
@@ -74,6 +75,10 @@ const evaluateQuery = z
   .refine((q) => (q.since === undefined) === (q.base === undefined), {
     message: 'since and base go together',
   });
+
+const segmentFileParams = z.object({
+  sha256: z.string().regex(/^[0-9a-f]{64}$/, 'must be 64 lowercase hex digits'),
+});
 
 export { PROTECTED_HEADER, RULESET_HEADER, etagMatches };
 
@@ -254,6 +259,28 @@ export function sdkRoutes(ctx: Context, deps: SdkDeps) {
         .type('application/json; charset=utf-8');
       if (encoding === 'identity') return reply.send(body.json);
       return reply.header('content-encoding', encoding).send(body[encoding]);
+    });
+
+    /**
+     * A membership file that a segment in the key's environment names, by its
+     * SHA-256 (the segment's `memberFile`). Server keys only: browsers get
+     * evaluated values. A hash names one set of bytes for good, so the body
+     * may be cached for as long as anyone likes; SDKs check the hash anyway.
+     */
+    sdk.get('/segment-files/:sha256', async (request, reply) => {
+      const id = await authenticateSdk(ctx.keys, request, ['server']);
+      const { sha256 } = parse(segmentFileParams, request.params, 'path');
+      const body = await readMemberFile(ctx.db, id.environmentId, sha256);
+      if (body === undefined) {
+        throw new AppError('not_found', 'this environment holds no membership file with that hash');
+      }
+      void reply
+        .header('etag', `"${sha256}"`)
+        .header('cache-control', 'private, max-age=31536000, immutable');
+      if (etagMatches(request.headers['if-none-match'], sha256)) {
+        return reply.status(304).send();
+      }
+      return reply.type('application/octet-stream').send(body);
     });
 
     /**

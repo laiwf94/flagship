@@ -62,6 +62,7 @@ export interface SegmentRow {
   included: string[];
   excluded: string[];
   rules: Segment['rules'];
+  member_file: string | null;
   version: number;
   created_at: Date;
   updated_at: Date;
@@ -107,6 +108,7 @@ export function toFlag(f: FlagPart, c: ConfigPart): Flag {
 export function toSegment(
   s: Pick<SegmentRow, 'key' | 'included' | 'excluded' | 'rules' | 'version'> & {
     context_kind?: string | undefined;
+    member_file?: string | null | undefined;
   },
 ): Segment {
   return {
@@ -117,6 +119,7 @@ export function toSegment(
     included: s.included,
     excluded: s.excluded,
     rules: s.rules,
+    ...(s.member_file === undefined || s.member_file === null ? {} : { memberFile: s.member_file }),
     version: s.version,
   };
 }

@@ -30,6 +30,8 @@ const ACTIONS: Record<string, string> = {
   'segment.update': 'edited segment',
   'segment.delete': 'deleted segment',
   'segment.restore': 'restored an earlier version of segment',
+  'segment.members.upload': 'uploaded the members of segment',
+  'segment.members.remove': 'removed the membership file of segment',
   'segment.change_request.open': 'opened a change request for segment',
   'segment.change_request.approve': 'approved a change request for segment',
   'segment.change_request.request_changes': 'requested changes to a change request for segment',

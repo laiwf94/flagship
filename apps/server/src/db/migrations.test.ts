@@ -54,6 +54,7 @@ describe('migrations', () => {
       '027_audit_chain',
       '028_segment_context_kind',
       '029_context_catalog',
+      '030_segment_files',
     ]);
     await Promise.all(others.map((d) => d.destroy()));
 
@@ -101,6 +102,7 @@ describe('migrations', () => {
       'ruleset_snapshots',
       'scheduled_changes',
       'sdk_instances',
+      'segment_files',
       'segments',
       'sessions',
       'users',

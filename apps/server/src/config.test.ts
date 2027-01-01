@@ -18,6 +18,7 @@ describe('loadConfig', () => {
       metricsToken: undefined,
       maxStreams: 20_000,
       importMaxBytes: 32 * 1024 * 1024,
+      segmentUploadMaxBytes: 256 * 1024 * 1024,
       secretKey: undefined,
       webhookTimeoutMs: 10_000,
       webhookConcurrency: 8,
@@ -146,6 +147,7 @@ describe('loadConfig', () => {
       FLAGSHIP_METRICS_TOKEN: 'a-long-metrics-token',
       FLAGSHIP_ADMIN_UI_DIR: 'admin/dist',
       FLAGSHIP_IMPORT_MAX_MB: '100',
+      FLAGSHIP_SEGMENT_UPLOAD_MAX_MB: '8',
     });
     expect(c).toMatchObject({
       port: 9000,
@@ -156,6 +158,7 @@ describe('loadConfig', () => {
       metricsToken: 'a-long-metrics-token',
       adminUiDir: `${process.cwd()}/admin/dist`,
       importMaxBytes: 100 * 1024 * 1024,
+      segmentUploadMaxBytes: 8 * 1024 * 1024,
     });
   });
 

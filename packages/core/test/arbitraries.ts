@@ -159,15 +159,21 @@ function serve(variants: readonly string[]): fc.Arbitrary<Serve> {
 
 const segmentArb = (key: string): fc.Arbitrary<Segment> =>
   withKind(
-    fc.record({
-      key: fc.constant(key),
-      included: fc.uniqueArray(fc.constantFrom('alice', 'bob', 'carol', 'dave'), { maxLength: 3 }),
-      excluded: fc.uniqueArray(fc.constantFrom('erin', 'frank', 'alice'), { maxLength: 2 }),
-      rules: fc
-        .array(fc.array(attributeClause, { minLength: 1, maxLength: 3 }), { maxLength: 2 })
-        .map((rules) => rules.map((clauses, i) => ({ id: `r${i}`, clauses }))),
-      version: fc.constant(1),
-    }),
+    fc.record(
+      {
+        key: fc.constant(key),
+        included: fc.uniqueArray(fc.constantFrom('alice', 'bob', 'carol', 'dave'), {
+          maxLength: 3,
+        }),
+        excluded: fc.uniqueArray(fc.constantFrom('erin', 'frank', 'alice'), { maxLength: 2 }),
+        rules: fc
+          .array(fc.array(attributeClause, { minLength: 1, maxLength: 3 }), { maxLength: 2 })
+          .map((rules) => rules.map((clauses, i) => ({ id: `r${i}`, clauses }))),
+        memberFile: fc.constantFrom('a'.repeat(64), '0123456789abcdef'.repeat(4)),
+        version: fc.constant(1),
+      },
+      { requiredKeys: ['key', 'included', 'excluded', 'rules', 'version'] },
+    ),
   );
 
 function flagArb(

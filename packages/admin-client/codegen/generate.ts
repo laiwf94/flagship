@@ -209,6 +209,8 @@ interface Planned {
   pathParams: Parameter[];
   queryParams: Parameter[];
   body: { type: string; required: boolean } | undefined;
+  /** The body is sent as text/plain rather than JSON. */
+  text: boolean;
   empty: boolean;
 }
 
@@ -226,8 +228,9 @@ function plan(document: Document): Planned[] {
         }
       }
       const json = op.requestBody?.content['application/json'];
-      if (op.requestBody !== undefined && json === undefined) {
-        throw new Error(`${op.operationId}: only JSON request bodies are supported`);
+      const text = op.requestBody?.content['text/plain'];
+      if (op.requestBody !== undefined && json === undefined && text === undefined) {
+        throw new Error(`${op.operationId}: only JSON and text request bodies are supported`);
       }
       const statuses = Object.keys(op.responses).filter((s) => /^2\d\d$/.test(s));
       planned.push({
@@ -238,9 +241,12 @@ function plan(document: Document): Planned[] {
         pathParams: params.filter((p) => p.in === 'path'),
         queryParams: params.filter((p) => p.in === 'query'),
         body:
-          json === undefined
-            ? undefined
-            : { type: typeOf(json.schema, '    '), required: op.requestBody?.required === true },
+          json !== undefined
+            ? { type: typeOf(json.schema, '    '), required: op.requestBody?.required === true }
+            : text !== undefined
+              ? { type: 'string | Uint8Array | Blob', required: op.requestBody?.required === true }
+              : undefined,
+        text: json === undefined && text !== undefined,
         empty: statuses.length > 0 && statuses.every((s) => s === '204'),
       });
     }
@@ -285,6 +291,8 @@ export function generateClient(document: Document): string {
     '  params: readonly string[];',
     '  /** The success response has no body. */',
     '  empty: boolean;',
+    '  /** The body is sent as text/plain, as given, rather than as JSON. */',
+    '  text?: boolean;',
     '}',
     '',
     'export const OPERATIONS = {',
@@ -293,7 +301,7 @@ export function generateClient(document: Document): string {
     out.push(
       `  ${p.id}: { method: '${p.method}', path: '${p.path}', params: [${p.pathParams
         .map((x) => `'${x.name}'`)
-        .join(', ')}], empty: ${String(p.empty)} },`,
+        .join(', ')}], empty: ${String(p.empty)}${p.text ? ', text: true' : ''} },`,
     );
   }
   out.push(

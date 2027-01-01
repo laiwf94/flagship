@@ -22,6 +22,7 @@ import { changeRequestRoutes } from './routes/changeRequests.js';
 import { codeReferenceRoutes } from './routes/codeReferences.js';
 import { experimentRoutes } from './routes/experiments.js';
 import { flagRoutes } from './routes/flags.js';
+import { segmentFileRoutes } from './routes/segmentFiles.js';
 import { projectRoutes } from './routes/projects.js';
 import { sdkRoutes } from './routes/sdk.js';
 import { sdkInstanceRoutes } from './routes/sdkInstances.js';
@@ -34,6 +35,7 @@ import { SecretBox } from './secretbox.js';
 import { KeyAuthenticator } from './services/apikeys.js';
 import { pruneApiTokens, TokenAuthenticator } from './services/apitokens.js';
 import { ExperimentEventQueue, experimentWriter } from './services/experimentEvents.js';
+import { pruneMemberFiles } from './services/segmentFiles.js';
 import { experimentRollup } from './services/experimentRollup.js';
 import { rolloutGuards } from './services/guards.js';
 import { ExposureQueue, exposureWriter } from './services/exposures.js';
@@ -276,6 +278,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
       await api.register(projectRoutes(ctx));
       await api.register(projectRoleRoutes(ctx));
       await api.register(flagRoutes(ctx));
+      await api.register(segmentFileRoutes(ctx));
       await api.register(auditChainRoutes(ctx));
       await api.register(changeRequestRoutes(ctx));
       await api.register(experimentRoutes(ctx));
@@ -386,6 +389,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     housekeeping: [
       { name: 'login_attempts', everyMs: 60_000, run: (at) => limiter.prune(at) },
       { name: 'oidc_logins', everyMs: 60_000, run: (at) => pruneOidcLogins(db, at) },
+      { name: 'segment_files', everyMs: 3_600_000, run: (at) => pruneMemberFiles(db, at) },
       // Hourly turns, each checking the rows not checked in the last day.
       { name: 'lifecycle', everyMs: 3_600_000, run: lifecycleCheck({ db, metrics, logger }) },
       // Hourly cohorts, each recomputed after new events touch it.

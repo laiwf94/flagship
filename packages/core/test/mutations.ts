@@ -71,7 +71,15 @@ export const mutation: fc.Arbitrary<Mutation> = fc.oneof(
   fc.record({
     kind: fc.constant('extra' as const),
     at: fc.nat(),
-    field: fc.constantFrom('extra', 'negate', 'bucketBy', 'description', 'name', '__proto__'),
+    field: fc.constantFrom(
+      'extra',
+      'negate',
+      'bucketBy',
+      'description',
+      'name',
+      'memberFile',
+      '__proto__',
+    ),
   }),
   fc.record({
     kind: fc.constant('rename' as const),

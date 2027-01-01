@@ -358,7 +358,7 @@ func (s *shape) variant(v any, p path) bool {
 }
 
 func (s *shape) segment(v any, p path) bool {
-	o, ok := s.object(v, p, []string{"key", "included", "excluded", "rules", "version"}, "contextKind")
+	o, ok := s.object(v, p, []string{"key", "included", "excluded", "rules", "version"}, "contextKind", "memberFile")
 	if !ok {
 		return false
 	}
@@ -378,8 +378,15 @@ func (s *shape) segment(v any, p path) bool {
 				s.array(r.vals["clauses"], q.with("clauses"), 1, maxClausesPerRule, s.attributeClause),
 			)
 		}),
+		s.optional(o, "memberFile", func() bool { return s.hex64(o.vals["memberFile"], p.with("memberFile")) }),
 		s.integer(o.vals["version"], p.with("version"), 0, maxSafeInteger),
 	)
+}
+
+// hex64 checks a SHA-256 written as 64 lowercase hex digits.
+func (s *shape) hex64(v any, p path) bool {
+	c, isStr := v.(string)
+	return (isStr && isChecksum(c)) || s.add(p, "must be 64 lowercase hex digits")
 }
 
 func (s *shape) ruleset(v any) bool {
@@ -412,10 +419,7 @@ func (s *shape) ruleset(v any) bool {
 		s.integer(o.vals["version"], path{"version"}, 0, maxSafeInteger),
 		entries("flags", s.flag),
 		entries("segments", s.segment),
-		s.optional(o, "checksum", func() bool {
-			c, isStr := o.vals["checksum"].(string)
-			return (isStr && isChecksum(c)) || s.add(path{"checksum"}, "must be 64 lowercase hex digits")
-		}),
+		s.optional(o, "checksum", func() bool { return s.hex64(o.vals["checksum"], path{"checksum"}) }),
 	)
 }
 
@@ -541,6 +545,7 @@ func toSegment(v any) *Segment {
 		ContextKind: getString(o, "contextKind"),
 		Included:    toStrings(getList(o, "included")),
 		Excluded:    toStrings(getList(o, "excluded")),
+		MemberFile:  getString(o, "memberFile"),
 		Version:     getInt(o, "version"),
 	}
 	for _, x := range getList(o, "rules") {

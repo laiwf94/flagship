@@ -254,6 +254,11 @@ export type SegmentRule = z.infer<typeof segmentRuleSchema>;
 
 const memberSchema = z.string().min(1).max(LIMITS.segmentMemberLength);
 
+/** SHA-256 of some bytes, as 64 lowercase hex digits. */
+export const sha256HexSchema = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/, 'must be 64 lowercase hex digits');
+
 export const segmentSchema = z.strictObject({
   key: keySchema,
   /**
@@ -265,6 +270,12 @@ export const segmentSchema = z.strictObject({
   included: z.array(memberSchema).max(LIMITS.segmentMembers),
   excluded: z.array(memberSchema).max(LIMITS.segmentMembers),
   rules: z.array(segmentRuleSchema).max(LIMITS.segmentRules),
+  /**
+   * SHA-256 of a membership file (see bigsegment.ts) whose keys, of the
+   * segment's context kind, are included like `included`'s. Up to a million
+   * keys stay out of the ruleset this way; SDKs fetch the file by this hash.
+   */
+  memberFile: sha256HexSchema.optional(),
   version: z.int().min(0),
 });
 export type Segment = z.infer<typeof segmentSchema>;
@@ -275,10 +286,7 @@ export const rulesetSchema = z.strictObject({
   flags: z.record(keySchema, flagSchema),
   segments: z.record(keySchema, segmentSchema),
   /** RulesetDigest checksum of flags and segments, sent by the server for SDKs to verify. */
-  checksum: z
-    .string()
-    .regex(/^[0-9a-f]{64}$/, 'must be 64 lowercase hex digits')
-    .optional(),
+  checksum: sha256HexSchema.optional(),
 });
 export type Ruleset = z.infer<typeof rulesetSchema>;
 

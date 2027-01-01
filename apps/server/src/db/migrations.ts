@@ -946,4 +946,22 @@ export const migrations: Record<string, Migration> = {
     )`,
     `CREATE INDEX context_attributes_last_seen_idx ON context_attributes (last_seen_at)`,
   ]),
+  // Large segments: membership files of up to a million keys, stored once per
+  // environment under their SHA-256 and served to SDKs by it. A segment names
+  // at most one through member_file, which the foreign key keeps pointing at
+  // a stored file.
+  '030_segment_files': statements([
+    `CREATE TABLE segment_files (
+      environment_id uuid NOT NULL REFERENCES environments (id) ON DELETE CASCADE,
+      sha256 text NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+      body bytea NOT NULL CHECK (length(body) = 16 + 8 * keys),
+      keys integer NOT NULL CHECK (keys BETWEEN 0 AND 1000000),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (environment_id, sha256)
+    )`,
+    `ALTER TABLE segments ADD COLUMN member_file text
+      CHECK (member_file ~ '^[0-9a-f]{64}$'),
+      ADD FOREIGN KEY (environment_id, member_file)
+        REFERENCES segment_files (environment_id, sha256)`,
+  ]),
 };

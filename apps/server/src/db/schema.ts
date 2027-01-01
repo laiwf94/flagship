@@ -171,9 +171,21 @@ export interface SegmentsTable {
   included: Json<string[]>;
   excluded: Json<string[]>;
   rules: Json<Segment['rules']>;
+  /** SHA-256 of the membership file in segment_files whose keys are included too. */
+  member_file: string | null;
   version: Generated<number>;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
+}
+
+/** A membership file (see bigsegment.ts in @flagship/core), stored once per environment. */
+export interface SegmentFilesTable {
+  environment_id: string;
+  sha256: string;
+  body: Buffer;
+  /** Distinct member hashes in the file. */
+  keys: number;
+  created_at: CreatedAt;
 }
 
 /** A flag's settings, its targeting in one environment, or a segment. */
@@ -583,6 +595,7 @@ export interface Database {
   flags: FlagsTable;
   flag_configs: FlagConfigsTable;
   segments: SegmentsTable;
+  segment_files: SegmentFilesTable;
   audit_log: AuditLogTable;
   audit_chain: AuditChainTable;
   audit_checkpoints: AuditCheckpointsTable;

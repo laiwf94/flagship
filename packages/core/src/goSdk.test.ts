@@ -24,7 +24,7 @@ import {
 } from './bigsegment.js';
 import { bucketOf } from './bucket.js';
 import { CATALOG_LIMITS, ContextCatalog, type PendingReport } from './catalog.js';
-import { evaluate } from './evaluate.js';
+import { attachMemberFile, evaluate } from './evaluate.js';
 import { canonicalContextKey } from './context.js';
 import { murmur3, murmur3Bytes } from './hash.js';
 import { LIMITS } from './limits.js';
@@ -650,17 +650,37 @@ function contextKeyVectors() {
   });
 }
 
+/**
+ * Generated segments name one of two membership files (see arbitraries.ts).
+ * The Go side attaches the files a vector carries, as the TypeScript side
+ * does here; the other file is held by neither and includes nobody.
+ */
+const heldFile = encodeBigSegment(['bob', 'erin', 'frank', 'zed']);
+const heldFiles = { ['a'.repeat(64)]: Buffer.from(heldFile).toString('base64') };
+
 function evaluationVectors() {
   const rulesets = sample(evaluationRuleset, 250, 15);
   const contexts = sample(contextArb, rulesets.length * 12, 16);
-  return rulesets.map((r, i) => {
+  let viaFile = 0;
+  const vectors = rulesets.map((r, i) => {
+    const bare = JSON.parse(JSON.stringify(r)) as Ruleset;
+    for (const s of Object.values(r.segments)) {
+      if (s.memberFile !== undefined && s.memberFile in heldFiles) {
+        attachMemberFile(s, parseBigSegment(heldFile));
+      }
+    }
     const flags = [...Object.keys(r.flags), 'no-such-flag'];
     const tests = contexts.slice(i * 12, i * 12 + 12).flatMap((c) => {
       const context = JSON.parse(JSON.stringify(c)) as unknown;
-      return flags.map((flag) => ({ flag, context, result: evaluate(r, flag, context) }));
+      return flags.map((flag) => {
+        const result = evaluate(r, flag, context);
+        if (JSON.stringify(result) !== JSON.stringify(evaluate(bare, flag, context))) viaFile++;
+        return { flag, context, result };
+      });
     });
-    return { ruleset: JSON.stringify(r), tests };
+    return { ruleset: JSON.stringify(r), files: heldFiles, tests };
   });
+  return { vectors, viaFile };
 }
 
 /**
@@ -935,6 +955,9 @@ describe('the Go SDK in sdk/go', () => {
   it('is gofmt-clean, passes go vet, and reproduces every TypeScript vector', () => {
     const dir = mkdtempSync(join(tmpdir(), 'flagship-go-vectors-'));
     try {
+      const evaluations = evaluationVectors();
+      // Some evaluations come out differently because of a membership file.
+      expect(evaluations.viaFile).toBeGreaterThan(25);
       const vectors = {
         murmur: murmurVectors(),
         buckets: bucketVectors(),
@@ -946,7 +969,7 @@ describe('the Go SDK in sdk/go', () => {
         windows: windowVectors(),
         patterns: patternVectors(),
         validation: validationVectors(),
-        evaluations: evaluationVectors(),
+        evaluations: evaluations.vectors,
         contextKeys: contextKeyVectors(),
         catalogs: catalogVectors(),
         bigSegments: bigSegmentVectors(),

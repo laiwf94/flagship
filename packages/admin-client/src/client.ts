@@ -123,7 +123,10 @@ export class AdminClient extends AdminOperations {
       headers,
       signal: AbortSignal.timeout(this.options.timeoutMs ?? 30_000),
     };
-    if (args.body !== undefined) {
+    if (args.body !== undefined && spec.text === true) {
+      headers['content-type'] = 'text/plain; charset=utf-8';
+      init.body = args.body as string | Uint8Array<ArrayBuffer> | Blob;
+    } else if (args.body !== undefined) {
       headers['content-type'] = 'application/json';
       init.body = JSON.stringify(args.body);
     }

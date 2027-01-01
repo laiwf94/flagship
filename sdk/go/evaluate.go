@@ -56,7 +56,7 @@ func inSegment(s *Segment, ec *evalContext) bool {
 		if s.isExcluded(key) {
 			return false
 		}
-		if s.isIncluded(key) {
+		if s.isIncluded(key) || (s.file != nil && s.file.has(key)) {
 			return true
 		}
 	}

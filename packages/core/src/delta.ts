@@ -144,11 +144,9 @@ export function applyRulesetDelta(
   };
   // Only entries that really differ count as changed: a delta may list an
   // entry that was changed and changed back.
-  const differs = (base: Record<string, unknown>, key: string, value: unknown) =>
-    JSON.stringify(own(base, key)) !== JSON.stringify(value ?? undefined);
   const changed = (base: Record<string, unknown>, delta: Map<string, unknown>) =>
     [...delta]
-      .filter(([k, v]) => differs(base, k, v))
+      .filter(([k, v]) => JSON.stringify(own(base, k)) !== JSON.stringify(v ?? undefined))
       .map(([k]) => k)
       .sort();
   return {

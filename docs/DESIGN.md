@@ -355,9 +355,10 @@ not parse and a window that does not parse are all rejected on write.
 
 Include lists in the ruleset stop at 10,000 keys, because every SDK holds and checksums the
 whole ruleset. A segment of up to 1,000,000 keys keeps them outside it, in a membership file
-that `packages/core/src/bigsegment.ts` writes and reads and `sdk/go/bigsegment.go` reads. The
-format, its builder and both readers are in place; segments don't point at a file yet, and the
-upload endpoint, storage and SDK refresh come next.
+that `packages/core/src/bigsegment.ts` writes and reads and `sdk/go/bigsegment.go` reads. A
+segment names its file by SHA-256 in `memberFile`, so the ruleset checksum covers which file it
+is, and the file's bytes are checked against the hash. The server stores and serves the files;
+the relay and the SDKs fetching them when a ruleset names a new one come next (see below).
 
 ```text
 0   "FSBS"                 magic
@@ -396,6 +397,44 @@ the same error code, size and checksum for each, and answer every one of about 5
 same way. On the development container a 1,000,000-key file builds from 11.9 MB of lines in
 about 0.2 s and parses in 23 ms. A lookup takes about 0.4 µs in Node and 182 ns with no
 allocations in Go (`BenchmarkBigSegmentHas`).
+
+**Evaluation.** A file's keys are included like the include list's: of the segment's context
+kind, after the exclude list, which still wins, and before the rules. An SDK that has checked a
+file's hash and parsed it gives it to the segment object with `attachMemberFile(segment, file)`
+(`attachMemberFile` on the segment in Go), the way the member sets are indexed once per segment
+object, so `evaluate` keeps its arguments and costs a segment without a file nothing. Until a
+file is attached it includes nobody, and the lists and rules still apply. A patch replaces the
+segment object, so the file must be attached to the new one. The edge SDK pays for this in its
+bundle, the `memberFile` check in the zod-free validator and one lookup in `inSegment`: 20 bytes
+gzipped after two small simplifications in the client and the delta code, 20,464 of 20,480. The
+generated rulesets of the evaluation property test and the Go vectors name two files, one held
+and one not, and both SDKs must give the same answers as the reference model.
+
+**On the server.** `PUT /api/projects/:p/environments/:e/segments/:s/members?version=` takes the
+keys as `text/plain` (or `application/octet-stream`) lines. The body reaches the handler as the
+request stream and goes through `BigSegmentBuilder` as it arrives, so the server holds 8 bytes
+per key and never the keys; `FLAGSHIP_SEGMENT_UPLOAD_MAX_MB` (256) caps the body. The version is
+checked before the body is read and again under the environment lock. The file goes into
+`segment_files`, once per environment under its hash, and the segment's `member_file` points at
+it, as a new segment version: a change for SDKs and an audit entry
+(`segment.members.upload`, with the old and new hash and key count). Uploading the same keys
+again changes nothing. `DELETE .../members?version=` stops naming a file
+(`segment.members.remove`). Every other segment edit, change request and restore keeps the file:
+it is not part of the content those compare and write, and a foreign key keeps a named file
+stored. Like other direct segment writes these are refused in protected environments. A bad line
+is a `400` whose details name the builder's code and the line.
+
+`GET /sdk/v1/segment-files/:sha256` serves a file that the key's environment holds (server keys
+only), with the hash as its ETag and `cache-control: private, max-age=31536000, immutable`: a
+hash names one set of bytes for good. An hourly housekeeping turn deletes files no segment names
+once they are a day old and the environment has had no segment change for a day, so an SDK
+still on an older ruleset can fetch the file it names.
+
+**Still to come.** The relay passing files through and caching them; the Node and Go SDKs
+fetching the files a new ruleset names, checking the hash and attaching them before the swap,
+and what the edge SDK does with a segment it cannot hold; the server's own evaluation
+(`/sdk/v1/evaluate`, explanations and previews) reading files; uploads through change requests,
+export and import, the CLI and the admin segment editor.
 
 ## Sticky percentage rollouts
 

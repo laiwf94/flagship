@@ -583,14 +583,13 @@ export class EdgeClient {
     this.ruleset = result.ruleset;
     this.checksumFailures = 0;
     this.deltas++;
-    if (result.flags.length > 0 || result.segments.length > 0) {
-      this.emit('change', {
-        version: result.ruleset.version,
-        flags: result.flags,
-        segments: result.segments,
-      });
-    }
+    this.changed(result.ruleset.version, result.flags, result.segments);
     return true;
+  }
+
+  /** Emits a change event when any flag or segment changed. */
+  private changed(version: number, flags: string[], segments: string[]): void {
+    if (flags.length > 0 || segments.length > 0) this.emit('change', { version, flags, segments });
   }
 
   private fail(err: Error): void {
@@ -637,15 +636,15 @@ export class EdgeClient {
       this.setStatus('ready');
       return;
     }
-    const changed = (a: Record<string, unknown>, b: Record<string, unknown>) =>
-      [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(
+    const diff = (a: Record<string, unknown>, b: Record<string, unknown>) =>
+      Object.keys({ ...a, ...b }).filter(
         (k) => JSON.stringify(own(a, k)) !== JSON.stringify(own(b, k)),
       );
-    const flags = changed(previous.flags, next.flags);
-    const segments = changed(previous.segments, next.segments);
-    if (flags.length > 0 || segments.length > 0) {
-      this.emit('change', { version: next.version, flags, segments });
-    }
+    this.changed(
+      next.version,
+      diff(previous.flags, next.flags),
+      diff(previous.segments, next.segments),
+    );
   }
 
   /** Forgets what the stream and ETag say we have, so the next request fetches it all. */
@@ -702,11 +701,7 @@ export class EdgeClient {
     this.ruleset = next;
     // The ETag names the snapshot before this patch.
     this.etag = undefined;
-    this.emit('change', {
-      version,
-      flags: msg.kind === 'flag' ? [key] : [],
-      segments: msg.kind === 'segment' ? [key] : [],
-    });
+    this.changed(version, msg.kind === 'flag' ? [key] : [], msg.kind === 'segment' ? [key] : []);
     return true;
   }
 

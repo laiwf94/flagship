@@ -646,6 +646,7 @@ Scopes: `flags`, `segments`, `change-requests` and `experiments` each `:read` an
 | `GET /api/projects/:p/experiments/:x`, `POST .../experiments/:x/stop`       | read or stop an experiment                                                                                 |
 | `GET /api/projects/:p/experiments/:x/results?showMismatched=`               | per-variant rates, intervals and lift; hidden behind a warning on a failed SRM check                       |
 | `GET/POST/PUT/DELETE /api/projects/:p/environments/:e/segments[/:s]`        | segments (with `version`)                                                                                  |
+| `GET/PUT/DELETE /api/projects/:p/environments/:e/segments/:s/members`       | a large segment's membership file: upload up to 1,000,000 keys as text lines (with `?version=`)            |
 | `GET /api/projects/:p/environments/:e/ruleset`                              | the environment's ruleset, for tooling and the UI                                                          |
 | `GET /api/projects/:p/environments/:e/sdk-instances?limit=`                 | connected SDK instances from their heartbeats, with stale, lagging and outdated ones marked                |
 | `GET /api/projects/:p/audit?flag=&segment=&actor=&q=&from=&to=&cursor=`     | change history with diffs, searchable, keyset-paged                                                        |
@@ -667,6 +668,7 @@ Scopes: `flags`, `segments`, `change-requests` and `experiments` each `:read` an
 | `GET /sdk/v1/client-stream?key=`                                            | SSE of version numbers for browsers                                                                        |
 | `POST /sdk/v1/events`                                                       | exposure counts, first exposures and conversions; `429` + `Retry-After` when a queue is full               |
 | `POST /sdk/v1/heartbeat`                                                    | SDK instances report their SDK, version, runtime and ruleset version; answers with the interval to keep    |
+| `GET /sdk/v1/segment-files/:sha256`                                         | a membership file a segment names, immutable and cacheable (server keys)                                   |
 | `GET /healthz`, `GET /readyz`, `GET /metrics`                               | liveness, readiness (checks Postgres), Prometheus                                                          |
 
 Errors look like `{"error":{"code":"version_conflict","message":"...","request_id":"...","details":{...}}}`

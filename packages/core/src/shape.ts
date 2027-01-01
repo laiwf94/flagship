@@ -257,7 +257,7 @@ class Shape {
 
   segment(v: unknown, path: Path): v is Segment {
     const fields = ['key', 'included', 'excluded', 'rules', 'version'];
-    if (!this.object(v, path, fields, ['contextKind'])) return false;
+    if (!this.object(v, path, fields, ['contextKind', 'memberFile'])) return false;
     const member = (x: unknown, p: Path) => this.string(x, p, LIMITS.segmentMemberLength, 1);
     return all(
       this.key(v.key, [...path, 'key']),
@@ -275,7 +275,16 @@ class Shape {
           ),
         );
       }),
+      this.optional(v, 'memberFile', () => this.hex64(v.memberFile, [...path, 'memberFile'])),
       this.int(v.version, [...path, 'version'], 0),
+    );
+  }
+
+  /** A SHA-256 as 64 lowercase hex digits. */
+  hex64(v: unknown, path: Path): boolean {
+    return (
+      (typeof v === 'string' && /^[0-9a-f]{64}$/.test(v)) ||
+      this.add(path, 'must be 64 lowercase hex digits')
     );
   }
 
@@ -303,19 +312,12 @@ class Shape {
       this.int(v.version, ['version'], 0),
       entries('flags', (x, p) => this.flag(x, p)),
       entries('segments', (x, p) => this.segment(x, p)),
-      this.optional(
-        v,
-        'checksum',
-        () =>
-          (typeof v.checksum === 'string' && CHECKSUM.test(v.checksum)) ||
-          this.add(['checksum'], 'must be 64 lowercase hex digits'),
-      ),
+      this.optional(v, 'checksum', () => this.hex64(v.checksum, ['checksum'])),
     );
   }
 }
 
 const ATTRIBUTE_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
-const CHECKSUM = /^[0-9a-f]{64}$/;
 
 /** Every argument has already been evaluated, so each check reports its own problems. */
 function all(...results: boolean[]): boolean {

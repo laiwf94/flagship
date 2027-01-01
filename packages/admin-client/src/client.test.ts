@@ -74,6 +74,22 @@ describe('AdminClient', () => {
     expect(f.calls[1]!.url.pathname).toBe('/api/tokens/abc');
   });
 
+  it('sends text bodies as they are', async () => {
+    const f = fake(() => json(200, { version: 2 }));
+    const client = new AdminClient({ baseUrl: 'http://flags.test', token: 't', fetch: f.fetch });
+    await client.uploadSegmentMembers({
+      path: { project: 'web', environment: 'prod', segment: 'big' },
+      query: { version: 1 },
+      body: 'a\nb\n',
+    });
+    const call = f.calls[0]!;
+    expect(call.method).toBe('PUT');
+    expect(call.url.pathname).toBe('/api/projects/web/environments/prod/segments/big/members');
+    expect(call.url.searchParams.get('version')).toBe('1');
+    expect(call.headers['content-type']).toBe('text/plain; charset=utf-8');
+    expect(call.body).toBe('a\nb\n');
+  });
+
   it('signs session requests with the cookie, and unsafe ones with the CSRF token', async () => {
     const f = fake(() => json(200, {}));
     const client = new AdminClient({

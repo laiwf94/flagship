@@ -137,10 +137,15 @@ type Segment struct {
 	Included    []string
 	Excluded    []string
 	Rules       []SegmentRule
-	Version     int64
+	// MemberFile is the SHA-256, as 64 lowercase hex digits, of a membership
+	// file whose keys of ContextKind are included like Included's, or "".
+	MemberFile string
+	Version    int64
 
 	included map[string]struct{}
 	excluded map[string]struct{}
+	// file is the membership file MemberFile names, once attached.
+	file *bigSegment
 }
 
 // SegmentRule matches contexts that pass every clause; clauses are
@@ -184,6 +189,14 @@ func (s *Segment) isIncluded(key string) bool {
 	}
 	_, ok := s.included[key]
 	return ok
+}
+
+// attachMemberFile gives the segment the membership file MemberFile names,
+// once the caller has checked its SHA-256 and parsed it. Until then the file
+// includes nobody, while the lists and rules still apply. Attach before the
+// segment is shared with goroutines that evaluate it.
+func (s *Segment) attachMemberFile(b *bigSegment) {
+	s.file = b
 }
 
 func (s *Segment) isExcluded(key string) bool {

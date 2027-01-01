@@ -2,8 +2,17 @@ import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { rulesetArb, timestampArb } from '../test/arbitraries.js';
 import { booleanFlag, ruleset, segment } from '../test/fixtures.js';
+import { encodeBigSegment, parseBigSegment } from './bigsegment.js';
 import { bucketOf } from './bucket.js';
-import { evaluate, evaluateAll, inSegment, type Evaluation } from './evaluate.js';
+import {
+  attachMemberFile,
+  evaluate,
+  evaluateAll,
+  explain,
+  hasMemberFile,
+  inSegment,
+  type Evaluation,
+} from './evaluate.js';
 import {
   ROLLOUT_TOTAL,
   own,
@@ -174,6 +183,55 @@ describe('evaluate', () => {
     expect(inSegment({ ...users, contextKind: 'user' }, { key: 'shared' })).toBe(true);
   });
 
+  it('includes the keys of an attached membership file, after the exclude list', () => {
+    const file = parseBigSegment(encodeBigSegment(['big-1', 'big-2', 'blocked', 'acme']));
+    const sha = 'f'.repeat(64);
+    const users = segment('users', { memberFile: sha, excluded: ['blocked'] });
+    const orgs = segment('orgs', { memberFile: sha, contextKind: 'organization' });
+    // Not attached yet: the file includes nobody.
+    expect(hasMemberFile(users)).toBe(false);
+    expect(inSegment(users, { key: 'big-1' })).toBe(false);
+    attachMemberFile(users, file);
+    attachMemberFile(orgs, file);
+    expect(hasMemberFile(users)).toBe(true);
+    expect(inSegment(users, { key: 'big-1' })).toBe(true);
+    expect(inSegment(users, { key: 'big-3' })).toBe(false);
+    expect(inSegment(users, { key: 'blocked' })).toBe(false);
+    // The file holds keys of the segment's kind.
+    expect(inSegment(orgs, { key: 'acme' })).toBe(false);
+    expect(inSegment(orgs, { kind: 'multi', organization: { key: 'acme' } })).toBe(true);
+    // A copy of the segment, as a patch delivers it, has no file until one is attached.
+    const patched = { ...users };
+    expect(hasMemberFile(patched)).toBe(false);
+    expect(inSegment(patched, { key: 'big-1' })).toBe(false);
+
+    const rs = ruleset(
+      [
+        booleanFlag('f', {
+          rules: [
+            {
+              id: 'big',
+              clauses: [{ operator: 'inSegment', segments: ['users'] }],
+              serve: { variant: 'on' },
+            },
+          ],
+        }),
+      ],
+      [users],
+    );
+    expect(evaluate(rs, 'f', { key: 'big-2' })).toMatchObject({ variant: 'on', ruleId: 'big' });
+    expect(variantOf(evaluate(rs, 'f', { key: 'other' }))).toBe('off');
+    expect(explain(rs, 'f', { key: 'big-2' }).trace).toContainEqual(
+      expect.objectContaining({
+        step: 'rule',
+        matched: true,
+        clauses: [
+          expect.objectContaining({ segments: [{ key: 'users', found: true, matched: true }] }),
+        ],
+      }),
+    );
+  });
+
   it('supports negated segment clauses and ignores unknown segments', () => {
     const r = ruleset(
       [
@@ -330,6 +388,9 @@ function referenceClause(rs: Ruleset, c: Clause, ctx: Context): boolean {
       const key = referenceKind(ctx, s.contextKind)?.key;
       if (key !== undefined && s.excluded.includes(key)) return false;
       if (key !== undefined && s.included.includes(key)) return true;
+      if (key !== undefined && s.memberFile !== undefined && heldFiles.get(s)?.includes(key)) {
+        return true;
+      }
       return s.rules.some((r) => r.clauses.every((cl) => referenceClause(rs, cl, ctx)));
     });
     return c.negate === true ? !hit : hit;
@@ -465,10 +526,22 @@ const contextArb: fc.Arbitrary<Context> = fc.oneof(
     ),
 );
 
+/** The member keys of the file attached to each segment, for the reference model. */
+const heldFiles = new WeakMap<object, string[]>();
+
+/** Generated segments name one of two files; only the first is held. */
+const FILE_KEYS: Record<string, string[]> = { ['a'.repeat(64)]: ['bob', 'erin', 'zed'] };
+
 describe('evaluate against the reference model', () => {
   it('agrees on every flag of random valid rulesets', () => {
     fc.assert(
       fc.property(rulesetArb, fc.array(contextArb, { minLength: 1, maxLength: 5 }), (rs, ctxs) => {
+        for (const s of Object.values(rs.segments)) {
+          const keys = s.memberFile === undefined ? undefined : FILE_KEYS[s.memberFile];
+          if (keys === undefined) continue;
+          attachMemberFile(s, parseBigSegment(encodeBigSegment(keys)));
+          heldFiles.set(s, keys);
+        }
         for (const ctx of ctxs) {
           for (const key of Object.keys(rs.flags)) {
             const got = evaluate(rs, key, ctx);
