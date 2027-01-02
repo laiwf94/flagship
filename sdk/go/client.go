@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -136,6 +137,10 @@ type Config struct {
 	// AllAttributesPrivate makes every attribute but "key" private: the
 	// catalog gets names and types only.
 	AllAttributesPrivate bool
+	// SegmentFileWait is how long a new ruleset waits for the large segment
+	// membership files it names before it goes into use without the ones
+	// still missing, which include nobody until they arrive [10 s].
+	SegmentFileWait time.Duration
 	// Logger receives warnings and errors [discarded].
 	Logger Logger
 
@@ -161,6 +166,7 @@ func (c *Config) defaults() {
 	setDuration(&c.ReconnectMax, 30*time.Second)
 	setDuration(&c.FlushInterval, 10*time.Second)
 	setDuration(&c.HeartbeatInterval, time.Minute)
+	setDuration(&c.SegmentFileWait, 10*time.Second)
 	setInt(&c.MaxStreamBatch, 256)
 	setInt(&c.MaxMessageBytes, 64<<20)
 	setInt(&c.MaxExposureKeys, 10_000)
@@ -194,6 +200,18 @@ type ChecksumError struct{ Reason string }
 
 func (e *ChecksumError) Error() string { return e.Reason }
 
+// SegmentFileError says a membership file a segment names could not be
+// fetched, did not match its hash or could not be parsed, or that a ruleset
+// went into use without files it names. The client keeps trying for as long
+// as a ruleset names the file.
+type SegmentFileError struct{ Reason string }
+
+func (e *SegmentFileError) Error() string { return e.Reason }
+
+// maxSegmentFileBytes is the largest membership file there can be: a header
+// and a million 8-byte hashes.
+const maxSegmentFileBytes = bigSegmentHeaderBytes + bigSegmentMaxKeys*8
+
 // ChangeEvent lists the flags and segments a batch of changes touched.
 type ChangeEvent struct {
 	Version  int64
@@ -211,10 +229,9 @@ type Detail struct {
 	ErrorCode ErrorCode
 }
 
-// snapshot is what evaluations read: an immutable ruleset and its checksum.
+// snapshot is what evaluations read: an immutable ruleset.
 type snapshot struct {
-	rs       *Ruleset
-	checksum string
+	rs *Ruleset
 }
 
 // Client evaluates flags locally against a ruleset it keeps current. It is
@@ -224,11 +241,14 @@ type Client struct {
 	cfg  Config
 	base string
 
-	snap      atomic.Pointer[snapshot]
-	readyCh   chan struct{}
-	readyOnce sync.Once
-	resyncs   atomic.Int64
-	deltas    atomic.Int64
+	// snap is the ruleset in use, which every evaluation reads.
+	snap atomic.Pointer[snapshot]
+	// latestChecksum is the checksum of the newest verified ruleset.
+	latestChecksum atomic.Pointer[string]
+	readyCh        chan struct{}
+	readyOnce      sync.Once
+	resyncs        atomic.Int64
+	deltas         atomic.Int64
 
 	instanceID string
 	startedAt  int64
@@ -244,6 +264,24 @@ type Client struct {
 		status map[int]func(Status)
 		err    map[int]func(error)
 	}
+
+	// The newest verified ruleset and the membership files, guarded by
+	// pubMu. latest is what patches and deltas apply to; it goes into use
+	// once every file it names is held or has been waited for. Only the
+	// sync goroutine installs a new latest; a file that arrives may replace
+	// it with a copy whose segments hold the file.
+	pubMu           sync.Mutex
+	latest          *Ruleset
+	pendingFlags    map[string]struct{} // what latest changes since the ruleset in use
+	pendingSegments map[string]struct{}
+	files           map[string]*bigSegment // parsed files by SHA-256
+	fetching        map[string]bool        // files being fetched or waiting for a retry
+	overdue         map[string]bool        // files waited for long enough
+	fileWait        *time.Timer
+	fileWaitGen     int
+	filesClosed     bool
+	filesWG         sync.WaitGroup
+	segmentFiles    atomic.Int64
 
 	// Sync state, owned by the sync goroutine.
 	digest           *rulesetDigest
@@ -297,6 +335,10 @@ func NewClient(cfg Config) (*Client, error) {
 		seen:    newSeenSet(cfg.MaxSeenContexts),
 		ctx:     ctx,
 		cancel:  cancel,
+
+		files:    map[string]*bigSegment{},
+		fetching: map[string]bool{},
+		overdue:  map[string]bool{},
 
 		instanceID: newInstanceID(),
 		startedAt:  cfg.now().UnixMilli(),
@@ -374,12 +416,19 @@ func (c *Client) Version() int64 {
 	return -1
 }
 
-// Checksum is the checksum of the ruleset in use, or "" before one has loaded.
+// Checksum is the checksum of the newest verified ruleset, or "" before
+// one has arrived. It is the ruleset in use's unless a newer one is waiting
+// for the membership files it names.
 func (c *Client) Checksum() string {
-	if s := c.snap.Load(); s != nil {
-		return s.checksum
+	if s := c.latestChecksum.Load(); s != nil {
+		return *s
 	}
 	return ""
+}
+
+// SegmentFiles counts the membership files fetched, checked and attached.
+func (c *Client) SegmentFiles() int64 {
+	return c.segmentFiles.Load()
 }
 
 // Resyncs counts full refetches forced by a checksum mismatch or an invalid patch.
@@ -401,9 +450,11 @@ func (c *Client) Dropped() (exposures, events int64) {
 	return c.events.droppedExposures, c.events.droppedEvents
 }
 
-// OnChange calls fn after each batch of changes is applied, with the flags
-// and segments it touched. It returns a function that unsubscribes.
-// Listeners run on the client's sync goroutine: keep them short and don't
+// OnChange calls fn after each batch of changes goes into use, with the
+// flags and segments it touched, and when a membership file that a segment
+// in use was served without arrives. It returns a function that
+// unsubscribes. Listeners run on the client's goroutines (the sync
+// goroutine, or one fetching a membership file): keep them short and don't
 // call Close from one.
 func (c *Client) OnChange(fn func(ChangeEvent)) func() {
 	return subscribe(c, c.listeners.change, fn)
@@ -415,7 +466,7 @@ func (c *Client) OnStatus(fn func(Status)) func() {
 }
 
 // OnError calls fn with each error the client recovers from: an invalid
-// ruleset, a *ChecksumError or an *AuthError.
+// ruleset, a *ChecksumError, a *SegmentFileError or an *AuthError.
 func (c *Client) OnError(fn func(error)) func() {
 	return subscribe(c, c.listeners.err, fn)
 }
@@ -594,16 +645,342 @@ func (c *Client) resync(reason string, kv ...any) {
 	emit(c, c.listeners.err, error(&ChecksumError{Reason: reason}))
 }
 
-// publish makes rs the ruleset evaluations see.
-func (c *Client) publish(rs *Ruleset) {
-	first := c.snap.Load() == nil
-	c.snap.Store(&snapshot{rs: rs, checksum: c.digest.checksum()})
-	if first {
+// install takes a newly verified ruleset: patches and deltas apply to it
+// from now on, and it goes into use as soon as the membership files it
+// names are held (see publishLocked). flags and segments are what it
+// changes from the ruleset installed before it.
+func (c *Client) install(rs *Ruleset, flags, segments []string) {
+	sum := c.digest.checksum()
+	c.latestChecksum.Store(&sum)
+	c.pubMu.Lock()
+	c.latest = rs
+	addKeys(&c.pendingFlags, flags)
+	addKeys(&c.pendingSegments, segments)
+	after := c.publishLocked()
+	c.pubMu.Unlock()
+	after()
+}
+
+func addKeys(set *map[string]struct{}, keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	if *set == nil {
+		*set = map[string]struct{}{}
+	}
+	for _, k := range keys {
+		(*set)[k] = struct{}{}
+	}
+}
+
+// latestRuleset is the ruleset the next batch of changes applies to.
+func (c *Client) latestRuleset() *Ruleset {
+	c.pubMu.Lock()
+	defer c.pubMu.Unlock()
+	return c.latest
+}
+
+func noop() {}
+
+// publishLocked puts latest into use once every membership file it names is
+// held, or has been waited for for SegmentFileWait, fetching the ones
+// missing. Held files are attached to copies of its segments first, so the
+// swap never shows a segment without its members. It returns what to
+// notify, to be called once pubMu is released.
+func (c *Client) publishLocked() func() {
+	cur := c.snap.Load()
+	if c.latest == nil || c.filesClosed || (cur != nil && cur.rs == c.latest) {
+		return noop
+	}
+	waiting := false
+	for h := range namedFiles(c.latest) {
+		if c.files[h] != nil {
+			continue
+		}
+		c.fetchFileLocked(h)
+		if !c.overdue[h] {
+			waiting = true
+		}
+	}
+	if waiting {
+		if c.fileWait == nil {
+			c.fileWaitGen++
+			gen := c.fileWaitGen
+			c.fileWait = time.AfterFunc(c.cfg.SegmentFileWait, func() { c.fileWaitExpired(gen) })
+		}
+		return noop
+	}
+	c.stopFileWaitLocked()
+	next := c.withFilesLocked(c.latest)
+	c.latest = next
+	flags, segments := sortedKeys(c.pendingFlags), sortedKeys(c.pendingSegments)
+	c.pendingFlags, c.pendingSegments = nil, nil
+	c.snap.Store(&snapshot{rs: next})
+	c.dropUnnamedLocked()
+	if cur == nil {
 		// Only a verified ruleset from a working stream or a successful poll
 		// gets here. Say so before WaitForReady returns, so that Status
 		// agrees with it; the poll or stream loop refreshes it afterwards.
-		c.setStatus(StatusReady)
-		c.readyOnce.Do(func() { close(c.readyCh) })
+		return func() {
+			c.setStatus(StatusReady)
+			c.readyOnce.Do(func() { close(c.readyCh) })
+		}
+	}
+	if len(flags) == 0 && len(segments) == 0 {
+		return noop
+	}
+	ev := ChangeEvent{Version: next.Version, Flags: flags, Segments: segments}
+	return func() { emit(c, c.listeners.change, ev) }
+}
+
+func (c *Client) stopFileWaitLocked() {
+	if c.fileWait != nil {
+		c.fileWait.Stop()
+		c.fileWait = nil
+		c.fileWaitGen++
+	}
+}
+
+// fileWaitExpired puts the waiting ruleset into use without the files still
+// missing; rulesets that name them no longer wait for them.
+func (c *Client) fileWaitExpired(gen int) {
+	c.pubMu.Lock()
+	if gen != c.fileWaitGen || c.filesClosed {
+		c.pubMu.Unlock()
+		return
+	}
+	c.fileWait = nil
+	var missing []string
+	for h := range namedFiles(c.latest) {
+		if c.files[h] == nil {
+			c.overdue[h] = true
+			missing = append(missing, shortHash(h))
+		}
+	}
+	after := c.publishLocked()
+	c.pubMu.Unlock()
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		msg := fmt.Sprintf("using a ruleset without %d membership file(s) it names; they are attached when they arrive", len(missing))
+		c.cfg.Logger.Error(msg, "files", strings.Join(missing, ","))
+		emit(c, c.listeners.err, error(&SegmentFileError{Reason: msg}))
+	}
+	after()
+}
+
+// namedFiles is the set of membership files a ruleset names.
+func namedFiles(rs *Ruleset) map[string]struct{} {
+	out := map[string]struct{}{}
+	if rs == nil {
+		return out
+	}
+	for _, s := range rs.Segments {
+		if s != nil && s.MemberFile != "" {
+			out[s.MemberFile] = struct{}{}
+		}
+	}
+	return out
+}
+
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}
+
+// namedLocked says whether the ruleset in use or latest names file h.
+func (c *Client) namedLocked(h string) bool {
+	if _, ok := namedFiles(c.latest)[h]; ok {
+		return true
+	}
+	if cur := c.snap.Load(); cur != nil {
+		_, ok := namedFiles(cur.rs)[h]
+		return ok
+	}
+	return false
+}
+
+// withFilesLocked returns rs, or a copy of it whose segments that name a
+// held file and lack it hold it. Segments are copied rather than changed,
+// because evaluations and the sync goroutine may be reading them.
+func (c *Client) withFilesLocked(rs *Ruleset) *Ruleset {
+	var segments map[string]*Segment
+	for k, s := range rs.Segments {
+		if s == nil || s.MemberFile == "" || s.file != nil {
+			continue
+		}
+		f := c.files[s.MemberFile]
+		if f == nil {
+			continue
+		}
+		if segments == nil {
+			segments = make(map[string]*Segment, len(rs.Segments))
+			for k2, s2 := range rs.Segments {
+				segments[k2] = s2
+			}
+		}
+		copied := *s
+		copied.attachMemberFile(f)
+		segments[k] = &copied
+	}
+	if segments == nil {
+		return rs
+	}
+	next := *rs
+	next.Segments = segments
+	return &next
+}
+
+// dropUnnamedLocked forgets files neither the ruleset in use nor latest names.
+func (c *Client) dropUnnamedLocked() {
+	named := namedFiles(c.latest)
+	if cur := c.snap.Load(); cur != nil {
+		for h := range namedFiles(cur.rs) {
+			named[h] = struct{}{}
+		}
+	}
+	for h := range c.files {
+		if _, ok := named[h]; !ok {
+			delete(c.files, h)
+		}
+	}
+	for h := range c.overdue {
+		if _, ok := named[h]; !ok {
+			delete(c.overdue, h)
+		}
+	}
+}
+
+// fetchFileLocked starts fetching a membership file unless it is held or on
+// its way.
+func (c *Client) fetchFileLocked(h string) {
+	if c.filesClosed || c.files[h] != nil || c.fetching[h] {
+		return
+	}
+	c.fetching[h] = true
+	c.filesWG.Add(1)
+	go c.fetchFile(h)
+}
+
+// fetchFile fetches, checks and parses a membership file, retrying with the
+// reconnect backoff for as long as a ruleset names it.
+func (c *Client) fetchFile(h string) {
+	defer c.filesWG.Done()
+	done := func() {
+		c.pubMu.Lock()
+		delete(c.fetching, h)
+		c.pubMu.Unlock()
+	}
+	for attempt := 0; ; attempt++ {
+		file, err := c.downloadFile(h)
+		if c.ctx.Err() != nil {
+			done()
+			return
+		}
+		c.pubMu.Lock()
+		if c.filesClosed || !c.namedLocked(h) {
+			delete(c.fetching, h)
+			c.pubMu.Unlock()
+			return
+		}
+		if err == nil {
+			delete(c.fetching, h)
+			c.files[h] = file
+			delete(c.overdue, h)
+			c.segmentFiles.Add(1)
+			after := c.fileArrivedLocked(h)
+			c.pubMu.Unlock()
+			after()
+			return
+		}
+		c.pubMu.Unlock()
+		c.cfg.Logger.Warn("could not fetch a membership file", "file", shortHash(h), "error", err.Error())
+		emit(c, c.listeners.err, err)
+		delay := c.cfg.ReconnectInitial << min(attempt, 20)
+		if delay > c.cfg.ReconnectMax || delay <= 0 {
+			delay = c.cfg.ReconnectMax
+		}
+		if !c.sleep(time.Duration(float64(delay) * (0.5 + mrand.Float64()/2))) {
+			done()
+			return
+		}
+	}
+}
+
+// downloadFile makes one request for a membership file and checks it.
+func (c *Client) downloadFile(h string) (*bigSegment, error) {
+	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.RequestTimeout)
+	defer cancel()
+	req, err := c.newRequest(ctx, http.MethodGet, "/sdk/v1/segment-files/"+h, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, &SegmentFileError{Reason: fmt.Sprintf("membership file %s: %v", shortHash(h), err)}
+	}
+	defer res.Body.Close()
+	fail := func(format string, args ...any) (*bigSegment, error) {
+		return nil, &SegmentFileError{Reason: fmt.Sprintf("membership file "+shortHash(h)+" "+format, args...)}
+	}
+	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+		return nil, &AuthError{Status: res.StatusCode}
+	}
+	if res.StatusCode != http.StatusOK {
+		return fail("answered %d", res.StatusCode)
+	}
+	if res.ContentLength > maxSegmentFileBytes {
+		return fail("is too large")
+	}
+	var buf bytes.Buffer
+	if res.ContentLength > 0 {
+		buf.Grow(int(res.ContentLength))
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(res.Body, maxSegmentFileBytes+1)); err != nil {
+		return fail("could not be read: %v", err)
+	}
+	data := buf.Bytes()
+	if len(data) > maxSegmentFileBytes {
+		return fail("is too large")
+	}
+	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != h {
+		return fail("does not match its hash")
+	}
+	file, err := parseBigSegment(data)
+	if err != nil {
+		return fail("is invalid: %v", err)
+	}
+	return file, nil
+}
+
+// fileArrivedLocked attaches an arrived file to the segments in use that
+// were served without it, with a change event for them, and lets the
+// waiting ruleset go into use if it was waiting for it.
+func (c *Client) fileArrivedLocked(h string) func() {
+	notify := noop
+	if cur := c.snap.Load(); cur != nil {
+		var keys []string
+		for k, s := range cur.rs.Segments {
+			if s != nil && s.MemberFile == h && s.file == nil {
+				keys = append(keys, k)
+			}
+		}
+		if len(keys) > 0 {
+			sort.Strings(keys)
+			next := c.withFilesLocked(cur.rs)
+			if c.latest == cur.rs {
+				c.latest = next
+			}
+			c.snap.Store(&snapshot{rs: next})
+			ev := ChangeEvent{Version: next.Version, Segments: keys}
+			notify = func() { emit(c, c.listeners.change, ev) }
+		}
+	}
+	after := c.publishLocked()
+	return func() {
+		notify()
+		after()
 	}
 }
 
@@ -614,7 +991,6 @@ type batch struct {
 	rs       *Ruleset // the working ruleset
 	owned    bool     // rs is a copy no evaluation can see yet
 	dirty    bool
-	first    bool // there was no ruleset before the batch
 	flags    map[string]struct{}
 	segments map[string]struct{}
 }
@@ -778,19 +1154,12 @@ func withKey(order []string, key string) []string {
 	return order
 }
 
-// finish publishes the working ruleset if the batch changed it.
+// finish installs the working ruleset if the batch changed it.
 func (b *batch) finish() {
 	if !b.dirty {
 		return
 	}
-	b.c.publish(b.rs)
-	if b.first {
-		return
-	}
-	ev := ChangeEvent{Version: b.rs.Version, Flags: sortedKeys(b.flags), Segments: sortedKeys(b.segments)}
-	if len(ev.Flags) > 0 || len(ev.Segments) > 0 {
-		emit(b.c, b.c.listeners.change, ev)
-	}
+	b.c.install(b.rs, sortedKeys(b.flags), sortedKeys(b.segments))
 }
 
 func sortedKeys(set map[string]struct{}) []string {
@@ -807,11 +1176,7 @@ func sortedKeys(set map[string]struct{}) []string {
 func (c *Client) applyMessages(msgs []sseMessage) bool {
 	for len(msgs) > 0 {
 		n := min(len(msgs), c.cfg.MaxStreamBatch)
-		cur := c.snap.Load()
-		b := &batch{c: c, first: cur == nil}
-		if cur != nil {
-			b.rs = cur.rs
-		}
+		b := &batch{c: c, rs: c.latestRuleset()}
 		ok := true
 		for _, m := range msgs[:n] {
 			if ok = c.applyMessage(b, m); !ok {
@@ -1035,10 +1400,10 @@ func (c *Client) poll() error {
 var errDeltaRefused = errors.New("delta refused")
 
 func (c *Client) pollOnce(ctx context.Context, useDelta bool) error {
-	cur := c.snap.Load()
+	cur := c.latestRuleset()
 	path := "/sdk/v1/ruleset"
 	if useDelta && cur != nil {
-		path += "?since=" + strconv.FormatInt(cur.rs.Version, 10)
+		path += "?since=" + strconv.FormatInt(cur.Version, 10)
 	}
 	req, err := c.newRequest(ctx, http.MethodGet, path, nil)
 	if err != nil {
@@ -1072,11 +1437,8 @@ func (c *Client) pollOnce(ctx context.Context, useDelta bool) error {
 	if err != nil {
 		return fmt.Errorf("ruleset is not JSON: %w", err)
 	}
-	b := &batch{c: c, first: cur == nil}
+	b := &batch{c: c, rs: cur}
 	if res.Header.Get(rulesetHeader) == "delta" {
-		if cur != nil {
-			b.rs = cur.rs
-		}
 		if !b.delta(v) {
 			return errDeltaRefused
 		}
@@ -1572,6 +1934,11 @@ func (c *Client) Close(ctx context.Context) {
 	}
 	c.cancel()
 	c.wg.Wait()
+	c.pubMu.Lock()
+	c.filesClosed = true
+	c.stopFileWaitLocked()
+	c.pubMu.Unlock()
+	c.filesWG.Wait()
 	c.setStatus(StatusClosed)
 	c.Flush(ctx)
 }

@@ -169,6 +169,15 @@ type fakeServer struct {
 	// by catalogAnswers and then with 202.
 	catalogs       []catalogSeen
 	catalogAnswers []catalogAnswer
+	// segmentFiles are the membership files served by SHA-256, and
+	// fileRequests the hashes asked for. fileAnswer, when set, answers a
+	// request instead (returning true) and fileGate, when set, holds every
+	// answer until it is closed.
+	segmentFiles map[string][]byte
+	fileRequests []string
+	fileHeaders  []http.Header
+	fileAnswer   func(w http.ResponseWriter, sha string, n int) bool
+	fileGate     chan struct{}
 }
 
 type catalogSeen struct {
@@ -195,6 +204,7 @@ func newFakeServer(t *testing.T) *fakeServer {
 	mux.HandleFunc("POST /sdk/v1/events", s.eventsHandler)
 	mux.HandleFunc("POST /sdk/v1/heartbeat", s.heartbeatHandler)
 	mux.HandleFunc("POST /sdk/v1/contexts", s.catalogHandler)
+	mux.HandleFunc("GET /sdk/v1/segment-files/{sha}", s.segmentFileHandler)
 	s.Server = httptest.NewServer(mux)
 	t.Cleanup(func() {
 		s.mu.Lock()

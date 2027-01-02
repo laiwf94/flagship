@@ -358,8 +358,8 @@ whole ruleset. A segment of up to 1,000,000 keys keeps them outside it, in a mem
 that `packages/core/src/bigsegment.ts` writes and reads and `sdk/go/bigsegment.go` reads. A
 segment names its file by SHA-256 in `memberFile`, so the ruleset checksum covers which file it
 is, and the file's bytes are checked against the hash. The server stores and serves the files,
-the relay passes them through and keeps them, and the Node SDK fetches them when a ruleset
-names a new one; the rest comes next (see below).
+the relay passes them through and keeps them, and the Node and Go SDKs fetch them when a
+ruleset names a new one; the rest comes next (see below).
 
 ```text
 0   "FSBS"                 magic
@@ -461,9 +461,27 @@ they arrive, when they are attached in place with a `change` event for their seg
 rulesets no longer wait for them. Files no ruleset in use or waiting names are dropped. Offline
 the client fetches nothing, and a file a saved ruleset names includes nobody.
 
-**Still to come.** The Go SDK fetching the files a new ruleset names, checking the hash and
-attaching them before the swap, and what the edge SDK does with a segment it cannot hold; the
-server's own evaluation (`/sdk/v1/evaluate`, explanations and previews) reading files; uploads
+**In the Go SDK.** The client works the same way. `latest`, the newest verified ruleset, is
+what stream batches and polled deltas apply to and what `Checksum()` reports; the snapshot
+evaluations read is the one in use, and `Version()`, `Ruleset()` and heartbeats report that one.
+A file is fetched by its own goroutine with `RequestTimeout`, refused unless it is at most a
+million-key file, its bytes match the hash and it parses, and retried with the reconnect backoff
+(each failure a `*SegmentFileError`, or an `*AuthError` for `401` and `403`, on `OnError`) for as
+long as a ruleset names it. A stream read never waits for a file: the batch is installed as
+`latest` and goes into use when its files are held, or after `SegmentFileWait` (10 s) without the
+missing ones. Evaluations read segments without locks, so a file is never attached to a segment
+object that may already be shared: the swap, and a late file for the ruleset in use, put a copy
+of the ruleset with copies of the segments that gain the file, and a late file comes with an
+`OnChange` call naming its segments. Change listeners can therefore also run on a fetching
+goroutine. `Close` stops the fetches and waits for them. `SegmentFiles()` counts the files
+attached. Ten tests on the fake server cover the first ruleset, a segment patch waiting while a
+flag patch stacks on top, a held file reused, polled deltas and snapshots, a hash mismatch and a
+`503` retried, refusals (`403`, too large, not a membership file), the wait running out with a
+late file, dropping a file no ruleset names, `Close` during a fetch, and evaluations racing file
+swaps under `-race`.
+
+**Still to come.** What the edge SDK does with a segment it cannot hold; the server's own
+evaluation (`/sdk/v1/evaluate`, explanations and previews) reading files; uploads
 through change requests, export and import, the CLI and the admin segment editor.
 
 ## Sticky percentage rollouts
