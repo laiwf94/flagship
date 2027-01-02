@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -710,8 +711,15 @@ func TestPollsWhileStreamIsDown(t *testing.T) {
 		st := r.statusList()
 		return c.Status() == StatusReady && len(st) > 0 && st[len(st)-1] == StatusReady
 	})
+	// NewClient starts polling at once, so the first ready can come before
+	// record subscribes; it was checked through Status() above. What must be
+	// seen is the client going stale and then ready again.
 	st := r.statusList()
-	if len(st) < 3 || st[0] != StatusReady {
+	stale := slices.Index(st, StatusStale)
+	if stale < 0 || !slices.Contains(st[stale+1:], StatusReady) || slices.Contains(st[:stale], StatusStale) {
+		t.Fatalf("statuses %v", st)
+	}
+	if stale > 0 && st[0] != StatusReady {
 		t.Fatalf("statuses %v", st)
 	}
 }
