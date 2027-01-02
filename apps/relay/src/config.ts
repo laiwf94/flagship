@@ -37,6 +37,7 @@ const schema = z
     FLAGSHIP_RELAY_EVENT_BUFFER_MAX_MB: int(1, 1_000_000, 64),
     FLAGSHIP_RELAY_EVENT_BUFFER_MAX_AGE_HOURS: int(1, 720, 24),
     FLAGSHIP_RELAY_HEARTBEAT_INSTANCES: int(1, 10_000_000, 100_000),
+    FLAGSHIP_RELAY_SEGMENT_FILE_CACHE_MB: int(0, 1_000_000, 64),
   })
   .refine(
     (c) =>
@@ -83,6 +84,11 @@ export interface RelayConfig {
    * the interval kept until the upstream names its own.
    */
   sdkHeartbeats: { limit: number; firstDelayMs: number; intervalSeconds: number };
+  /**
+   * Bytes of large segment membership files kept for SDKs, which also fetches
+   * the files each followed ruleset names ahead of them; 0 passes requests through.
+   */
+  segmentFileCacheBytes: number;
 }
 
 export class ConfigError extends Error {}
@@ -131,5 +137,6 @@ export function loadConfig(env: Record<string, string | undefined>): RelayConfig
       firstDelayMs: 1000,
       intervalSeconds: 60,
     },
+    segmentFileCacheBytes: c.FLAGSHIP_RELAY_SEGMENT_FILE_CACHE_MB * 1024 * 1024,
   };
 }

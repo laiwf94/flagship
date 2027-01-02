@@ -40,6 +40,7 @@ import {
 } from './keys.js';
 import type { Logger } from './log.js';
 import { renderRelayMetrics, type RelayEventStats } from './metrics.js';
+import { SegmentFileCache, SHA256_HEX } from './segmentFiles.js';
 
 const sha256 = (text: string): Uint8Array => createHash('sha256').update(text, 'utf8').digest();
 
@@ -90,6 +91,10 @@ export interface Relay {
   drainEvents: () => Promise<void>;
   /** SDK heartbeats waiting to go upstream, one batch per key per interval. */
   heartbeats: HeartbeatCollector;
+  /** Large segment membership files kept for SDKs. */
+  segmentFiles: SegmentFileCache;
+  /** Resolves once the files the followed rulesets name have been fetched or given up on. */
+  segmentFilesSettled: () => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -199,6 +204,52 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     tracked.delete(environmentId);
     t.feed.stop();
     hub.drop(environmentId);
+    segmentFiles.forgetEnvironment(environmentId);
+  };
+
+  const segmentFiles = new SegmentFileCache({
+    maxBytes: config.segmentFileCacheBytes,
+    fetch: (sha256, raw, ifNoneMatch) =>
+      fetch(new URL(`/sdk/v1/segment-files/${sha256}`, config.upstream), {
+        headers: {
+          authorization: `Bearer ${raw}`,
+          ...(ifNoneMatch ? { 'if-none-match': `"${sha256}"` } : {}),
+        },
+        signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+      }),
+  });
+  const prefetching = new Set<Promise<unknown>>();
+
+  /**
+   * Fetches the files an environment's ruleset names that the relay does not
+   * hold yet, with the key its feed subscribes with, so SDKs that swap to the
+   * ruleset find them here, even if the upstream goes down meanwhile.
+   */
+  const prefetchSegmentFiles = (environmentId: string) => {
+    if (config.segmentFileCacheBytes === 0) return;
+    const t = tracked.get(environmentId);
+    const raw = t?.feed.key;
+    const state = t?.feed.current;
+    if (raw === undefined || state === undefined) return;
+    for (const segment of Object.values(state.ruleset.segments)) {
+      const sha256 = segment.memberFile;
+      if (sha256 === undefined || segmentFiles.holds(environmentId, sha256)) continue;
+      const p = segmentFiles.get(environmentId, sha256, raw).then((result) => {
+        if (result.kind !== 'file') {
+          logger.warn(
+            {
+              environment: environmentId,
+              file: sha256.slice(0, 12),
+              result: result.kind,
+              ...(result.kind === 'unavailable' ? { reason: result.reason } : {}),
+            },
+            'could not fetch a membership file ahead of SDKs',
+          );
+        }
+      });
+      prefetching.add(p);
+      void p.finally(() => prefetching.delete(p));
+    }
   };
 
   const track = (environmentId: string): Tracked => {
@@ -215,6 +266,7 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
           const current = tracked.get(environmentId);
           if (current !== undefined) delete current.bodies;
           hub.notify(environmentId);
+          prefetchSegmentFiles(environmentId);
         },
         onKeyRejected: (rejected) => {
           feedKeyIds.delete(keyId(rejected));
@@ -523,6 +575,58 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     );
   };
 
+  /**
+   * A membership file a segment of the key's environment names (server keys
+   * only), from the relay's cache or the upstream. The bytes are checked
+   * against the hash before they are passed on or kept.
+   */
+  const segmentFile = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    url: URL,
+    sha256: string,
+  ) => {
+    const { raw, info } = await authenticate(req, url, ['server'], false);
+    if (!SHA256_HEX.test(sha256)) {
+      throw new HttpError(400, 'invalid_argument', 'sha256 must be 64 lowercase hex digits');
+    }
+    const result = await segmentFiles.get(info.environmentId, sha256, raw);
+    if (result.kind === 'missing') {
+      throw new HttpError(
+        404,
+        'not_found',
+        'this environment holds no membership file with that hash',
+      );
+    }
+    if (result.kind === 'unavailable') {
+      logger.warn(
+        { file: sha256.slice(0, 12), reason: result.reason },
+        'could not fetch a membership file',
+      );
+      throw unavailable('the relay cannot get this membership file from the upstream right now');
+    }
+    if (result.kind === 'refused') {
+      res.writeHead(result.status, { 'content-type': result.contentType });
+      res.end(result.body);
+      return;
+    }
+    const headers = {
+      etag: `"${sha256}"`,
+      'cache-control': 'private, max-age=31536000, immutable',
+    };
+    if (etagMatches(req.headers['if-none-match'], sha256)) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      ...headers,
+      'content-type': 'application/octet-stream',
+      'content-length': String(result.bytes.length),
+    });
+    res.end(result.bytes);
+  };
+
   const eventStats: RelayEventStats = {
     forwarded: 0,
     buffered: 0,
@@ -799,6 +903,8 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
       heartbeatRequests: requests,
       heartbeatInstances: heartbeats.size,
       eventsBuffered: eventBuffer?.pending ?? 0,
+      segmentFiles: { ...segmentFiles.stats },
+      segmentFileBytes: segmentFiles.bytes,
     });
     res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });
     res.end(body);
@@ -830,6 +936,9 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
       }
     }
     const endpoint = `${method} ${path}`;
+    if (method === 'GET' && path.startsWith('/sdk/v1/segment-files/')) {
+      return segmentFile(req, res, url, path.slice('/sdk/v1/segment-files/'.length));
+    }
     switch (endpoint) {
       case 'GET /sdk/v1/stream':
         return stream(req, res, url, 'server', requestId);
@@ -938,6 +1047,10 @@ export async function startRelay(config: RelayConfig, deps: RelayDeps): Promise<
     eventBuffer,
     drainEvents,
     heartbeats,
+    segmentFiles,
+    segmentFilesSettled: async () => {
+      while (prefetching.size > 0) await Promise.all([...prefetching]);
+    },
     close: async () => {
       clearInterval(sweeper);
       heartbeats.close();

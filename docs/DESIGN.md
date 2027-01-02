@@ -357,8 +357,9 @@ Include lists in the ruleset stop at 10,000 keys, because every SDK holds and ch
 whole ruleset. A segment of up to 1,000,000 keys keeps them outside it, in a membership file
 that `packages/core/src/bigsegment.ts` writes and reads and `sdk/go/bigsegment.go` reads. A
 segment names its file by SHA-256 in `memberFile`, so the ruleset checksum covers which file it
-is, and the file's bytes are checked against the hash. The server stores and serves the files;
-the relay and the SDKs fetching them when a ruleset names a new one come next (see below).
+is, and the file's bytes are checked against the hash. The server stores and serves the files,
+the relay passes them through and keeps them, and the Node SDK fetches them when a ruleset
+names a new one; the rest comes next (see below).
 
 ```text
 0   "FSBS"                 magic
@@ -430,11 +431,40 @@ hash names one set of bytes for good. An hourly housekeeping turn deletes files 
 once they are a day old and the environment has had no segment change for a day, so an SDK
 still on an older ruleset can fetch the file it names.
 
-**Still to come.** The relay passing files through and caching them; the Node and Go SDKs
-fetching the files a new ruleset names, checking the hash and attaching them before the swap,
-and what the edge SDK does with a segment it cannot hold; the server's own evaluation
-(`/sdk/v1/evaluate`, explanations and previews) reading files; uploads through change requests,
-export and import, the CLI and the admin segment editor.
+**In the relay.** `GET /sdk/v1/segment-files/:sha256` on the relay answers like the server's
+(server keys only, the same ETag and cache headers, `304` for a matching `If-None-Match`).
+`apps/relay/src/segmentFiles.ts` keeps files by hash, least recently used first out, within
+`FLAGSHIP_RELAY_SEGMENT_FILE_CACHE_MB` (64 MB, eight files of a million keys; 0 keeps none and
+passes every request through). Bytes are checked against the hash before they are passed on or
+kept, and a body longer than a million-key file is cut off as it arrives. A held file is served
+only to SDKs of an environment the upstream has said holds it: another environment's key costs
+one conditional request, which the server answers with `304` or `404`. Concurrent requests for
+the same file and environment share one upstream request. Whenever a followed ruleset changes,
+the relay fetches the files it names that it does not hold, with the key its feed subscribes
+with, so SDKs that swap to the ruleset, or start while the upstream is down, find them in
+memory. Without the file and without the upstream an SDK gets `503`. Signed offline bundles
+carry no files. `/metrics` counts requests by result
+(`flagship_relay_segment_files_total{result="cached|fetched|missing|failed"}`) and the bytes held
+(`flagship_relay_segment_file_cache_bytes`).
+
+**In the Node SDK.** The client keeps two rulesets: the one in use, which every evaluation reads,
+and the newest verified one, which patches and deltas apply to and whose checksum `checksum`
+reports. A new ruleset from the stream, a poll or a delta goes into use once every file it names
+is held: each missing one is fetched from `/sdk/v1/segment-files/:sha256`, refused unless its
+bytes match the hash and parse, and attached to the new segment objects before the swap, so
+nobody drops out of a segment while its new file downloads. Patches that arrive meanwhile
+apply on top of the waiting ruleset, and one `change` event then names everything that changed.
+A file that can't be had is retried with the reconnect backoff (and reported as a
+`SegmentFileError` on `error`) for as long as a ruleset names it. After `segmentFileWaitMs`
+(10 s) the ruleset goes into use without the files still missing, which include nobody until
+they arrive, when they are attached in place with a `change` event for their segments; later
+rulesets no longer wait for them. Files no ruleset in use or waiting names are dropped. Offline
+the client fetches nothing, and a file a saved ruleset names includes nobody.
+
+**Still to come.** The Go SDK fetching the files a new ruleset names, checking the hash and
+attaching them before the swap, and what the edge SDK does with a segment it cannot hold; the
+server's own evaluation (`/sdk/v1/evaluate`, explanations and previews) reading files; uploads
+through change requests, export and import, the CLI and the admin segment editor.
 
 ## Sticky percentage rollouts
 

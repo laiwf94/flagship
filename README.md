@@ -443,6 +443,11 @@ $ docker run -p 8090:8090 -e FLAGSHIP_UPSTREAM_URL=https://flags.example.com fla
 - **Events through outages.** With `FLAGSHIP_RELAY_EVENT_BUFFER_DIR` set, events the server
   can't take are fsynced to disk, answered `202`, and replayed in order once it is back. They
   survive a relay restart and reach the server once.
+- **Large segment files.** The relay fetches the membership files each ruleset it follows
+  names as soon as the ruleset arrives, checks them against their SHA-256 and keeps up to
+  `FLAGSHIP_RELAY_SEGMENT_FILE_CACHE_MB` (64) of them. SDKs behind it get the files from
+  memory, one upstream request per file however many SDKs ask, and apps that start while the
+  server is down still get them.
 - **SDK heartbeats.** The relay answers SDK heartbeats itself and sends the latest beat of
   every SDK behind it upstream with one request per key per interval, so 1,000 apps behind a
   relay cost the server one heartbeat request a minute per key, not 1,000.

@@ -24,6 +24,9 @@ export interface RelayMetricsSnapshot {
   heartbeatRequests: { delivered: number; retry: number; refused: number };
   heartbeatInstances: number;
   eventsBuffered: number;
+  /** Membership file requests by how they were answered, and the bytes of files held. */
+  segmentFiles: { cached: number; fetched: number; missing: number; failed: number };
+  segmentFileBytes: number;
 }
 
 function family(
@@ -104,6 +107,19 @@ export function renderRelayMetrics(m: RelayMetricsSnapshot): string {
       'gauge',
       'Events requests waiting on disk for the upstream.',
       m.eventsBuffered,
+    ),
+    ...family(
+      'flagship_relay_segment_files_total',
+      'counter',
+      'Membership file requests, SDK and ahead of SDKs, by how they were answered.',
+      m.segmentFiles,
+      'result',
+    ),
+    ...family(
+      'flagship_relay_segment_file_cache_bytes',
+      'gauge',
+      'Bytes of membership files the relay holds.',
+      m.segmentFileBytes,
     ),
     '',
   ].join('\n');

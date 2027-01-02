@@ -7,16 +7,21 @@ import {
   ContextCatalog,
   RulesetDigest,
   applyRulesetDelta,
+  attachMemberFile,
+  BIG_SEGMENT_HEADER_BYTES,
+  BIG_SEGMENT_LIMITS,
   evaluate,
   evaluateAll,
   keySchema,
   own,
+  parseBigSegment,
   parseYaml,
   validateFlag,
   validateRuleset,
   validateSegment,
   type Context,
   type ContextValue,
+  type BigSegment,
   type Flag,
   type Ruleset,
   type Segment,
@@ -77,6 +82,13 @@ export interface ClientOptions {
   pollIntervalMs?: number;
   /** Timeout for one-shot requests (10 s). */
   requestTimeoutMs?: number;
+  /**
+   * How long a new ruleset waits for the large segment membership files it
+   * names before it is used without the ones still missing (10 s). Until
+   * then the ruleset in use stays, so nobody drops out of a segment while its
+   * new file downloads; a file that arrives later is attached when it does.
+   */
+  segmentFileWaitMs?: number;
   /** Reconnect if the stream is silent this long; the server pings every 15 s (60 s). */
   streamIdleTimeoutMs?: number;
   /** First and largest delay between stream reconnects (1 s, 30 s); jittered. */
@@ -172,6 +184,33 @@ export class OverrideRefusedError extends Error {}
 /** An offline or overrides file could not be read or is not valid. */
 export class LocalFileError extends Error {}
 
+/** A membership file a segment names could not be fetched, or did not match its hash. */
+export class SegmentFileError extends Error {}
+
+/** The largest membership file there can be: a header and a million 8-byte hashes. */
+const MAX_SEGMENT_FILE_BYTES = BIG_SEGMENT_HEADER_BYTES + BIG_SEGMENT_LIMITS.keys * 8;
+
+/** What changed between the ruleset in use and the one waiting for its files. */
+interface PendingChange {
+  /** A whole ruleset replaced it: compare the two. */
+  diff: boolean;
+  flags: Set<string>;
+  segments: Set<string>;
+  traceparent?: string;
+}
+
+const noChange = (): PendingChange => ({ diff: false, flags: new Set(), segments: new Set() });
+
+/** The membership files a ruleset names. */
+function namedFiles(ruleset: Ruleset | undefined): Set<string> {
+  const out = new Set<string>();
+  if (ruleset === undefined) return out;
+  for (const segment of Object.values(ruleset.segments)) {
+    if (segment.memberFile !== undefined) out.add(segment.memberFile);
+  }
+  return out;
+}
+
 /** The header the server answers with; `false` is the only value that allows overrides. */
 const PROTECTED_HEADER = 'x-flagship-environment-protected';
 
@@ -207,9 +246,26 @@ interface Events {
  * last good copy is kept for as long as the server is unreachable.
  */
 export class FlagshipClient extends EventEmitter<Events> {
+  /** The ruleset in use: every evaluation reads it. */
   private ruleset: Ruleset | undefined;
-  /** Entry digests of `ruleset`, so each patch is checked without rehashing everything. */
+  /**
+   * The newest verified ruleset, which patches and deltas apply to. It is
+   * `ruleset` unless it names membership files still being fetched.
+   */
+  private latest: Ruleset | undefined;
+  /** What `latest` changes, for the change event sent when it goes into use. */
+  private pending: PendingChange = noChange();
+  /** Entry digests of `latest`, so each patch is checked without rehashing everything. */
   private digest: RulesetDigest | undefined;
+  /** Parsed membership files by SHA-256, for the rulesets in use and waiting. */
+  private readonly files = new Map<string, BigSegment>();
+  /** Files being fetched, and failed attempts of each since it last arrived. */
+  private readonly fetching = new Set<string>();
+  private readonly fileFailures = new Map<string, number>();
+  private readonly fileRetries = new Map<string, NodeJS.Timeout>();
+  /** Files a ruleset waited for long enough: rulesets naming them no longer wait. */
+  private readonly overdue = new Set<string>();
+  private fileWait: NodeJS.Timeout | null = null;
   /** Checksum failures since the last verified snapshot; drives reconnect backoff. */
   private checksumFailures = 0;
   private etag: string | undefined;
@@ -278,6 +334,8 @@ export class FlagshipClient extends EventEmitter<Events> {
   readonly instanceId: string = randomUUID();
   /** Heartbeats the server accepted. */
   heartbeats = 0;
+  /** Membership files fetched, checked and attached. */
+  segmentFiles = 0;
 
   constructor(options: ClientOptions) {
     super();
@@ -303,6 +361,7 @@ export class FlagshipClient extends EventEmitter<Events> {
       pollIntervalMs: 30_000,
       requestTimeoutMs: 10_000,
       streamIdleTimeoutMs: 60_000,
+      segmentFileWaitMs: 10_000,
       reconnectMs: { initial: 1000, max: 30_000 },
       sendExposures: true,
       exposureFlushMs: 10_000,
@@ -408,7 +467,11 @@ export class FlagshipClient extends EventEmitter<Events> {
     return { ...this.overrides };
   }
 
-  /** Checksum of the ruleset in use (see RulesetDigest in @flagship/core). */
+  /**
+   * Checksum of the newest verified ruleset (see RulesetDigest in
+   * @flagship/core), which is the one in use unless it is waiting for
+   * membership files.
+   */
   get checksum(): string | undefined {
     return this.digest?.checksum;
   }
@@ -589,6 +652,9 @@ export class FlagshipClient extends EventEmitter<Events> {
     if (this.pollTimer !== null) clearTimeout(this.pollTimer);
     if (this.flushTimer !== null) clearInterval(this.flushTimer);
     if (this.heartbeatTimer !== null) clearTimeout(this.heartbeatTimer);
+    if (this.fileWait !== null) clearTimeout(this.fileWait);
+    for (const timer of this.fileRetries.values()) clearTimeout(timer);
+    this.fileRetries.clear();
     this.exposureRetryAt = 0;
     await this.flush();
   }
@@ -720,23 +786,213 @@ export class FlagshipClient extends EventEmitter<Events> {
     };
   }
 
-  private replace(next: Ruleset): void {
+  /**
+   * Takes a newly verified ruleset: patches and deltas apply to it from now
+   * on, and it goes into use as soon as the membership files it names are
+   * attached (see `publish`).
+   */
+  private install(
+    next: Ruleset,
+    change: { flags: string[]; segments: string[]; traceparent?: string } | 'diff',
+  ): void {
+    this.latest = next;
+    if (change === 'diff') this.pending.diff = true;
+    else {
+      for (const k of change.flags) this.pending.flags.add(k);
+      for (const k of change.segments) this.pending.segments.add(k);
+      if (change.traceparent !== undefined) this.pending.traceparent = change.traceparent;
+    }
+    this.publish();
+  }
+
+  /**
+   * Puts `latest` into use once every membership file it names is held, or
+   * has been waited for for `segmentFileWaitMs`, fetching the ones missing.
+   * Held files are attached to the new segment objects first, so the swap
+   * never shows a segment without its members.
+   */
+  private publish(): void {
+    const next = this.latest;
+    if (next === undefined || this.isClosed()) return;
+    const named = namedFiles(next);
+    let waiting = false;
+    for (const sha256 of named) {
+      if (this.files.has(sha256)) continue;
+      this.fetchFile(sha256);
+      if (!this.overdue.has(sha256)) waiting = true;
+    }
+    if (waiting) {
+      this.fileWait ??= setTimeout(() => {
+        this.fileWait = null;
+        const missing = [...namedFiles(this.latest)].filter((h) => !this.files.has(h));
+        for (const sha256 of missing) this.overdue.add(sha256);
+        if (missing.length > 0) {
+          const message = `using a ruleset without ${missing.length} membership file(s) it names; they are attached when they arrive`;
+          this.o.logger.error(message, { files: missing.map((h) => h.slice(0, 12)) });
+          this.emit('error', new SegmentFileError(message));
+        }
+        this.publish();
+      }, this.o.segmentFileWaitMs);
+      this.fileWait.unref();
+      return;
+    }
+    if (this.fileWait !== null) {
+      clearTimeout(this.fileWait);
+      this.fileWait = null;
+    }
+    this.attachFiles(next);
     const previous = this.ruleset;
+    const pending = this.pending;
+    this.pending = noChange();
     this.ruleset = next;
+    this.dropUnnamedFiles();
     if (previous === undefined) {
       this.refreshStatus();
       this.emit('ready');
       return;
     }
-    const changed = (a: Record<string, unknown>, b: Record<string, unknown>) =>
-      [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(
-        (k) => JSON.stringify(own(a, k)) !== JSON.stringify(own(b, k)),
-      );
-    const flags = changed(previous.flags, next.flags);
-    const segments = changed(previous.segments, next.segments);
-    if (flags.length > 0 || segments.length > 0) {
-      this.emit('change', { version: next.version, flags, segments });
+    const flags = new Set(pending.flags);
+    const segments = new Set(pending.segments);
+    if (pending.diff) {
+      const changed = (a: Record<string, unknown>, b: Record<string, unknown>) =>
+        [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(
+          (k) => JSON.stringify(own(a, k)) !== JSON.stringify(own(b, k)),
+        );
+      for (const k of changed(previous.flags, next.flags)) flags.add(k);
+      for (const k of changed(previous.segments, next.segments)) segments.add(k);
     }
+    if (flags.size > 0 || segments.size > 0) {
+      this.emit('change', {
+        version: next.version,
+        flags: [...flags],
+        segments: [...segments],
+        ...(pending.traceparent === undefined ? {} : { traceparent: pending.traceparent }),
+      });
+    }
+  }
+
+  /** Gives every segment of `ruleset` that names a held file its file. */
+  private attachFiles(ruleset: Ruleset): void {
+    for (const segment of Object.values(ruleset.segments)) {
+      const file =
+        segment.memberFile === undefined ? undefined : this.files.get(segment.memberFile);
+      if (file !== undefined) attachMemberFile(segment, file);
+    }
+  }
+
+  /** Forgets files neither the ruleset in use nor the one waiting names. */
+  private dropUnnamedFiles(): void {
+    const named = namedFiles(this.ruleset);
+    for (const h of namedFiles(this.latest)) named.add(h);
+    for (const h of this.files.keys()) if (!named.has(h)) this.files.delete(h);
+    for (const h of this.overdue) if (!named.has(h)) this.overdue.delete(h);
+    for (const h of this.fileFailures.keys()) if (!named.has(h)) this.fileFailures.delete(h);
+    for (const [h, timer] of this.fileRetries) {
+      if (!named.has(h)) {
+        clearTimeout(timer);
+        this.fileRetries.delete(h);
+      }
+    }
+  }
+
+  /**
+   * Fetches a membership file unless it is held, on its way or waiting for
+   * a retry; checks its SHA-256 and parses it. A failure is retried with the
+   * reconnect backoff for as long as a ruleset names the file.
+   */
+  private fetchFile(sha256: string): void {
+    if (this.offline || this.isClosed()) {
+      // Nothing is fetched offline: the file includes nobody, as documented.
+      this.overdue.add(sha256);
+      return;
+    }
+    if (this.files.has(sha256) || this.fetching.has(sha256) || this.fileRetries.has(sha256)) return;
+    this.fetching.add(sha256);
+    void this.downloadFile(sha256)
+      .then(
+        (file) => {
+          this.fileFailures.delete(sha256);
+          if (!namedFiles(this.latest).has(sha256) && !namedFiles(this.ruleset).has(sha256)) return;
+          this.files.set(sha256, file);
+          this.overdue.delete(sha256);
+          this.segmentFiles++;
+          this.fileArrived(sha256);
+        },
+        (err: unknown) => {
+          if (this.isClosed()) return;
+          const attempt = this.fileFailures.get(sha256) ?? 0;
+          this.fileFailures.set(sha256, attempt + 1);
+          this.o.logger.warn('could not fetch a membership file', {
+            file: sha256.slice(0, 12),
+            error: String(err),
+          });
+          this.emit('error', err instanceof Error ? err : new SegmentFileError(String(err)));
+          const base = Math.min(
+            this.o.reconnectMs.max,
+            this.o.reconnectMs.initial * 2 ** Math.min(attempt, 20),
+          );
+          const timer = setTimeout(
+            () => {
+              this.fileRetries.delete(sha256);
+              if (namedFiles(this.latest).has(sha256) || namedFiles(this.ruleset).has(sha256)) {
+                this.fetchFile(sha256);
+              }
+            },
+            base * (0.5 + Math.random() / 2),
+          );
+          timer.unref();
+          this.fileRetries.set(sha256, timer);
+        },
+      )
+      .finally(() => {
+        this.fetching.delete(sha256);
+      });
+  }
+
+  private async downloadFile(sha256: string): Promise<BigSegment> {
+    const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/segment-files/${sha256}`, {
+      headers: this.headers(),
+      signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(this.o.requestTimeoutMs)]),
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      if (res.status === 401 || res.status === 403) {
+        throw new AuthError(`the server refused the SDK key (${res.status})`);
+      }
+      throw new SegmentFileError(`membership file ${sha256.slice(0, 12)} answered ${res.status}`);
+    }
+    if (Number(res.headers.get('content-length') ?? 0) > MAX_SEGMENT_FILE_BYTES) {
+      await res.body?.cancel();
+      throw new SegmentFileError(`membership file ${sha256.slice(0, 12)} is too large`);
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.length > MAX_SEGMENT_FILE_BYTES) {
+      throw new SegmentFileError(`membership file ${sha256.slice(0, 12)} is too large`);
+    }
+    if (createHash('sha256').update(bytes).digest('hex') !== sha256) {
+      throw new SegmentFileError(`membership file ${sha256.slice(0, 12)} does not match its hash`);
+    }
+    return parseBigSegment(bytes);
+  }
+
+  /** A file arrived: the waiting ruleset may go into use, or the one in use gets it. */
+  private fileArrived(sha256: string): void {
+    const served = this.ruleset;
+    if (served !== undefined) this.attachArrived(served, sha256);
+    if (this.latest !== served) this.publish();
+  }
+
+  /** Attaches an arrived file to the segments in use that were served without it. */
+  private attachArrived(served: Ruleset, sha256: string): void {
+    const segments = Object.entries(served.segments)
+      .filter(([, s]) => s.memberFile === sha256)
+      .map(([key]) => key);
+    for (const key of segments) {
+      const file = this.files.get(sha256);
+      const segment = own(served.segments, key);
+      if (file !== undefined && segment !== undefined) attachMemberFile(segment, file);
+    }
+    if (segments.length > 0) this.emit('change', { version: served.version, flags: [], segments });
   }
 
   private accept(input: unknown, source: string): boolean {
@@ -761,7 +1017,7 @@ export class FlagshipClient extends EventEmitter<Events> {
     }
     this.digest = digest;
     this.checksumFailures = 0;
-    this.replace(result.value);
+    this.install(result.value, 'diff');
     return true;
   }
 
@@ -782,7 +1038,7 @@ export class FlagshipClient extends EventEmitter<Events> {
 
   /** Applies a patch; false when it forced a resync, so its id must not be resumed from. */
   private patch(data: unknown, version: number): boolean {
-    const current = this.ruleset;
+    const current = this.latest;
     const digest = this.digest;
     const msg = data as {
       kind?: unknown;
@@ -827,13 +1083,11 @@ export class FlagshipClient extends EventEmitter<Events> {
     if (typeof msg.checksum === 'string') next.checksum = msg.checksum;
     else delete next.checksum;
     pending.apply();
-    this.ruleset = next;
     const traceparent =
       typeof msg.traceparent === 'string' && TRACEPARENT.test(msg.traceparent)
         ? msg.traceparent
         : undefined;
-    this.emit('change', {
-      version,
+    this.install(next, {
       flags: msg.kind === 'flag' ? [key] : [],
       segments: msg.kind === 'segment' ? [key] : [],
       ...(traceparent === undefined ? {} : { traceparent }),
@@ -921,7 +1175,7 @@ export class FlagshipClient extends EventEmitter<Events> {
       this.streamConnected = false;
       this.refreshStatus();
       // While the stream is down, fall back to polling so changes still arrive.
-      this.schedulePoll(this.ruleset === undefined ? 0 : this.o.pollIntervalMs);
+      this.schedulePoll(this.latest === undefined ? 0 : this.o.pollIntervalMs);
       // A connection that ended in a checksum failure doesn't reset the backoff,
       // so a server that keeps sending bad data isn't hammered.
       if (received && this.checksumFailures === 0) attempt = 0;
@@ -970,7 +1224,7 @@ export class FlagshipClient extends EventEmitter<Events> {
 
   /** True when the ruleset in use is current; 'fallback' when a delta was refused. */
   private async fetchRuleset(useDelta: boolean): Promise<boolean | 'fallback'> {
-    const current = this.ruleset;
+    const current = this.latest;
     const since = useDelta && current !== undefined ? current.version : undefined;
     const query = since === undefined ? '' : `?since=${since}`;
     const res = await this.o.fetch(`${this.o.baseUrl}/sdk/v1/ruleset${query}`, {
@@ -990,7 +1244,7 @@ export class FlagshipClient extends EventEmitter<Events> {
     if (res.headers.get(RULESET_HEADER) === 'delta') {
       // The stream replaced the ruleset while this request was out: the
       // delta starts from a version no longer in use, and the next poll asks again.
-      if (current !== this.ruleset) return false;
+      if (current !== this.latest) return false;
       if (!this.applyDelta(body, current)) return 'fallback';
       this.etag = etag;
       return true;
@@ -1016,16 +1270,9 @@ export class FlagshipClient extends EventEmitter<Events> {
       return false;
     }
     result.commit();
-    this.ruleset = result.ruleset;
     this.checksumFailures = 0;
     this.deltas++;
-    if (result.flags.length > 0 || result.segments.length > 0) {
-      this.emit('change', {
-        version: result.ruleset.version,
-        flags: result.flags,
-        segments: result.segments,
-      });
-    }
+    this.install(result.ruleset, { flags: result.flags, segments: result.segments });
     return true;
   }
 

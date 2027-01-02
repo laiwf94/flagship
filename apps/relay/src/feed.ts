@@ -90,6 +90,11 @@ export class EnvironmentFeed {
     return this.state;
   }
 
+  /** The server key the feed subscribes with, if it holds one. */
+  get key(): string | undefined {
+    return this.keys[0];
+  }
+
   get hasKey(): boolean {
     return this.keys.length > 0;
   }

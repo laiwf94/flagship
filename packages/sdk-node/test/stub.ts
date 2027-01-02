@@ -44,6 +44,14 @@ export class StubServer {
   checksums = true;
   /** Replaces the checksum sent with snapshots, to simulate a corrupted one. */
   snapshotChecksum: string | undefined;
+  /** Membership files the stub serves, by SHA-256. */
+  readonly segmentFiles = new Map<string, Uint8Array>();
+  /** The hash of every membership file request. */
+  readonly segmentFileRequests: string[] = [];
+  /** While set, membership file answers wait for it. */
+  segmentFileGate: Promise<void> | undefined;
+  /** Replaces the bytes of every membership file answer, to simulate a corrupted one. */
+  segmentFileBody: Uint8Array | undefined;
   private server: http.Server | null = null;
   port = 0;
 
@@ -119,6 +127,24 @@ export class StubServer {
         ? {}
         : { 'x-flagship-environment-protected': String(this.protected) };
     const url = new URL(req.url ?? '/', 'http://stub');
+    if (url.pathname.startsWith('/sdk/v1/segment-files/')) {
+      const sha256 = url.pathname.slice('/sdk/v1/segment-files/'.length);
+      this.segmentFileRequests.push(sha256);
+      await this.segmentFileGate;
+      const bytes = this.segmentFileBody ?? this.segmentFiles.get(sha256);
+      if (bytes === undefined) {
+        res.writeHead(404, { 'content-type': 'application/json' }).end('{}');
+        return;
+      }
+      res
+        .writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': String(bytes.length),
+          etag: `"${sha256}"`,
+        })
+        .end(bytes);
+      return;
+    }
     if (url.pathname === '/sdk/v1/ruleset') {
       this.rulesetRequests++;
       this.rulesetUrls.push(`${url.pathname}${url.search}`);

@@ -106,6 +106,8 @@ function relayFamilies(): Families {
       heartbeatRequests: { delivered: 0, retry: 0, refused: 0 },
       heartbeatInstances: 0,
       eventsBuffered: 0,
+      segmentFiles: { cached: 0, fetched: 0, missing: 0, failed: 0 },
+      segmentFileBytes: 0,
     }),
   );
 }

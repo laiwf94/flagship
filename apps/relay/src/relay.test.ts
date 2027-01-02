@@ -1012,3 +1012,122 @@ describe('relay offline', () => {
     }
   });
 });
+
+describe('large segment membership files through the relay', () => {
+  it('fetches the files a ruleset names ahead of SDKs and serves them while the upstream is down', async () => {
+    const seg = await admin.request('POST', `${P}/environments/production/segments`, {
+      key: 'big-testers',
+      name: 'big-testers',
+      included: [],
+      excluded: [],
+      rules: [],
+    });
+    expect(seg.statusCode, seg.body).toBe(201);
+    const flag = await admin.request('POST', `${P}/flags`, {
+      key: 'big-beta',
+      name: 'big-beta',
+      type: 'boolean',
+    });
+    expect(flag.statusCode, flag.body).toBe(201);
+    const targeting = await admin.request('PUT', `${P}/flags/big-beta/environments/production`, {
+      version: 1,
+      enabled: true,
+      offVariant: 'off',
+      prerequisites: [],
+      rules: [
+        {
+          id: 'big',
+          clauses: [{ operator: 'inSegment', segments: ['big-testers'] }],
+          serve: { variant: 'on' },
+        },
+      ],
+      fallthrough: { variant: 'off' },
+    });
+    expect(targeting.statusCode, targeting.body).toBe(200);
+
+    const proxy = await cuttableProxy(serverUrl);
+    try {
+      const r = await relay({ serverKeys: [serverKey] }, proxy.url);
+      const keys = Array.from({ length: 20_000 }, (_, i) => `member-${i}`).join('\n');
+      const uploaded = await admin.request(
+        'PUT',
+        `${P}/environments/production/segments/big-testers/members?version=${seg.json<{ version: number }>().version}`,
+        keys,
+        { headers: { 'content-type': 'text/plain' } },
+      );
+      expect(uploaded.statusCode, uploaded.body).toBe(200);
+      const { sha256 } = uploaded.json<{ memberFile: { sha256: string } }>().memberFile;
+
+      // The relay fetched the file when its feed brought the segment change.
+      await vi.waitFor(() => {
+        expect(r.segmentFiles.holds(`default/production`, sha256)).toBe(true);
+      });
+      await r.segmentFilesSettled();
+      expect(r.segmentFiles.stats.fetched).toBe(1);
+      expect(r.segmentFiles.bytes).toBe(16 + 20_000 * 8);
+
+      const direct = await fetch(`${serverUrl}/sdk/v1/segment-files/${sha256}`, {
+        headers: bearer(serverKey),
+      });
+      const relayed = await fetch(`${r.url}/sdk/v1/segment-files/${sha256}`, {
+        headers: bearer(serverKey),
+      });
+      expect(relayed.status).toBe(200);
+      expect(relayed.headers.get('etag')).toBe(`"${sha256}"`);
+      expect(relayed.headers.get('cache-control')).toBe('private, max-age=31536000, immutable');
+      expect(Buffer.from(await relayed.arrayBuffer())).toEqual(
+        Buffer.from(await direct.arrayBuffer()),
+      );
+      const again = await fetch(`${r.url}/sdk/v1/segment-files/${sha256}`, {
+        headers: { ...bearer(serverKey), 'if-none-match': `"${sha256}"` },
+      });
+      expect(again.status).toBe(304);
+
+      // Client keys never get files, other environments' keys don't get this one,
+      // and a hash is checked before anything is asked upstream.
+      expect(
+        (await fetch(`${r.url}/sdk/v1/segment-files/${sha256}`, { headers: bearer(clientKey) }))
+          .status,
+      ).toBe(403);
+      const devKey = (await newKey('server', 'development')).secret;
+      expect(
+        (await fetch(`${r.url}/sdk/v1/segment-files/${sha256}`, { headers: bearer(devKey) }))
+          .status,
+      ).toBe(404);
+      expect(
+        (await fetch(`${r.url}/sdk/v1/segment-files/NOT-A-HASH`, { headers: bearer(serverKey) }))
+          .status,
+      ).toBe(400);
+
+      // An SDK that starts while the upstream is down gets the file from the relay.
+      proxy.cut();
+      const sdk = new FlagshipClient({
+        sdkKey: serverKey,
+        baseUrl: r.url,
+        sendExposures: false,
+        sendHeartbeats: false,
+        sendContextCatalog: false,
+      });
+      try {
+        expect(await sdk.ready(5000)).toBe(true);
+        expect(sdk.segmentFiles).toBe(1);
+        expect(sdk.boolVariation('big-beta', { key: 'member-19999' }, false)).toBe(true);
+        expect(sdk.boolVariation('big-beta', { key: 'member-20000' }, false)).toBe(false);
+      } finally {
+        await sdk.close();
+      }
+      const metrics = await (await fetch(`${r.url}/metrics`)).text();
+      expect(metrics).toMatch(/flagship_relay_segment_files_total\{result="cached"\} [1-9]/);
+      expect(metrics).toContain(`flagship_relay_segment_file_cache_bytes ${16 + 20_000 * 8}`);
+
+      // A file it does not hold can't be had while the upstream is down.
+      const other = await fetch(`${r.url}/sdk/v1/segment-files/${'0'.repeat(64)}`, {
+        headers: bearer(serverKey),
+      });
+      expect(other.status).toBe(503);
+    } finally {
+      proxy.restore();
+      await proxy.close();
+    }
+  });
+});
